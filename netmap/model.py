@@ -7,6 +7,7 @@ import re
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic_core import PydanticCustomError
 
 
 Channel = Literal["lan", "sites-vpn", "openvpn", "wg-my", "wg-work", "wan", "internet"]
@@ -51,6 +52,50 @@ class Node(StrictModel):
     @property
     def netwatch_active(self) -> bool:
         return self.netwatch and self.enabled and not self.allow_offline and bool(self.addresses)
+
+    @model_validator(mode="before")
+    @classmethod
+    def reject_conflicting_address_rows(cls, data):
+        if not isinstance(data, dict):
+            return data
+        variants = {}
+        for field in ("address_comments", "address_channels"):
+            metadata = data.get(field)
+            if not isinstance(metadata, dict):
+                continue
+            for raw, value in metadata.items():
+                if not isinstance(raw, str) or not isinstance(value, str):
+                    continue
+                try:
+                    canonical = address(raw)
+                except ValueError:
+                    continue
+                cleaned = value.strip()
+                previous_raw, previous_value = variants.setdefault((field, canonical), (raw, cleaned))
+                if previous_value != cleaned:
+                    raise PydanticCustomError("duplicate_address_metadata", "Conflicting metadata for {rows}",
+                                              {"rows": f"{previous_raw}, {raw}"})
+        addresses = data.get("addresses")
+        comments = data.get("address_comments", {})
+        channels = data.get("address_channels", {})
+        if not isinstance(addresses, list) or not isinstance(comments, dict) or not isinstance(channels, dict):
+            return data
+        seen = {}
+        for raw in addresses:
+            if not isinstance(raw, str):
+                continue
+            try:
+                canonical = address(raw)
+            except ValueError:
+                continue
+            comment = comments.get(raw, comments.get(canonical, ""))
+            pair = (comment.strip() if isinstance(comment, str) else comment,
+                    channels.get(raw, channels.get(canonical)))
+            previous = seen.setdefault(canonical, (raw, pair))
+            if previous[1] != pair:
+                raise PydanticCustomError("duplicate_address_metadata", "Conflicting metadata for {rows}",
+                                          {"rows": f"{previous[0]}, {raw}"})
+        return data
 
     @field_validator("addresses")
     @classmethod

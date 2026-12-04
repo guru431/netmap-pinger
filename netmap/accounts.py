@@ -6,6 +6,7 @@ from contextlib import closing
 from getpass import getpass
 import hashlib
 import hmac
+import json
 import os
 from pathlib import Path
 import re
@@ -102,6 +103,12 @@ class Accounts:
             CREATE TABLE IF NOT EXISTS map_owners (
                 map_id INTEGER PRIMARY KEY REFERENCES topology(id), owner_id INTEGER NOT NULL REFERENCES users(id)
             );
+            CREATE TABLE IF NOT EXISTS map_archives (
+                map_id INTEGER PRIMARY KEY REFERENCES map_owners(map_id)
+            );
+            CREATE TABLE IF NOT EXISTS personal_probe_defaults (
+                id INTEGER PRIMARY KEY CHECK(id=1), networks TEXT NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS map_users (
                 map_id INTEGER NOT NULL REFERENCES topology(id), user_id INTEGER NOT NULL REFERENCES users(id),
                 access INTEGER NOT NULL CHECK(access IN (1, 2)), PRIMARY KEY (map_id, user_id)
@@ -171,26 +178,61 @@ class Accounts:
                 self.conn.execute("DELETE FROM sessions WHERE user_id=?", (user["id"],))
         return changed
 
-    def personal_maps(self, owner_id):
+    def personal_maps(self, owner_id, *, include_archived=False):
         return self.conn.execute("""SELECT t.id, t.body FROM topology t
-            JOIN map_owners o ON o.map_id=t.id WHERE o.owner_id=?""", (owner_id,)).fetchall()
+            JOIN map_owners o ON o.map_id=t.id LEFT JOIN map_archives a ON a.map_id=t.id
+            WHERE o.owner_id=? AND (? OR a.map_id IS NULL)""", (owner_id, include_archived)).fetchall()
+
+    @staticmethod
+    def target_count(graph):
+        return len({a for node in graph.nodes if node.enabled for a in node.addresses})
 
     def check_quota(self, owner_id, *, graph=None, map_id=None, extra=()):
-        maps = self.personal_maps(owner_id)
-        if len(maps) + len(extra) + int(graph is not None and map_id is None) > PERSONAL_MAPS and map_id is None:
+        if map_id is not None and self.archived(map_id):
+            return
+        maps = [*self.personal_maps(owner_id), *extra]
+        if map_id is None and len(maps) + int(graph is not None) > PERSONAL_MAPS:
             raise QuotaExceeded(f"Одному владельцу доступно до {PERSONAL_MAPS} активных личных карт")
-        def targets(current):
-            return len({a for node in current.nodes if node.enabled for a in node.addresses})
-        counts = {row["id"]: targets(Graph.model_validate_json(row["body"])) for row in [*maps, *extra]}
+        counts = {row["id"]: self.target_count(Graph.model_validate_json(row["body"])) for row in maps}
         before = sum(counts.values())
-        count = before - counts.get(map_id, 0) + (targets(graph) if graph is not None else 0)
+        count = before - counts.get(map_id, 0) + (self.target_count(graph) if graph is not None else 0)
         if count > PERSONAL_TARGETS and (map_id is None or count > before):
             raise QuotaExceeded(f"Личные карты владельца могут опрашивать до {PERSONAL_TARGETS} целей")
 
+    def archived(self, map_id):
+        return self.conn.execute("SELECT 1 FROM map_archives WHERE map_id=?", (map_id,)).fetchone() is not None
+
+    def set_archived(self, actor, map_id, archived):
+        with self.conn:
+            self.conn.execute("BEGIN IMMEDIATE")
+            owner = self.conn.execute("SELECT owner_id FROM map_owners WHERE map_id=?", (map_id,)).fetchone()
+            if owner is None or owner["owner_id"] != actor["id"]:
+                raise LookupError("Карта не найдена")
+            if self.archived(map_id) == archived:
+                return
+            if archived:
+                self.conn.execute("INSERT INTO map_archives VALUES (?)", (map_id,))
+            else:
+                self.conn.execute("DELETE FROM map_archives WHERE map_id=?", (map_id,))
+                self.check_quota(actor["id"])
+            self.audit(actor, "archive_private_map" if archived else "restore_private_map", map_id=map_id)
+
+    def monitor_maps(self):
+        rows = self.conn.execute("""SELECT t.id, o.owner_id, a.map_id IS NOT NULL AS archived
+            FROM topology t LEFT JOIN map_owners o ON o.map_id=t.id
+            LEFT JOIN users u ON u.id=o.owner_id LEFT JOIN map_archives a ON a.map_id=t.id
+            WHERE t.id<>1 AND coalesce(u.disabled, 0)=0 ORDER BY t.id""").fetchall()
+        over_quota = set()
+        for owner in {row["owner_id"] for row in rows if row["owner_id"] is not None}:
+            try:
+                self.check_quota(owner)
+            except QuotaExceeded:
+                over_quota.add(owner)
+        return {row["id"]: ("archived" if row["archived"] else
+                            "quota" if row["owner_id"] in over_quota else None) for row in rows}
+
     def active_map_ids(self):
-        return [row[0] for row in self.conn.execute("""SELECT t.id FROM topology t
-            LEFT JOIN map_owners o ON o.map_id=t.id LEFT JOIN users u ON u.id=o.owner_id
-            WHERE t.id<>1 AND coalesce(u.disabled, 0)=0 ORDER BY t.id""")]
+        return [map_id for map_id, reason in self.monitor_maps().items() if reason is None]
 
     def set_disabled(self, actor, user_id, disabled, transfer_to=None):
         with self.conn:
@@ -204,14 +246,16 @@ class Accounts:
                 recipient = self.conn.execute("SELECT disabled FROM users WHERE id=?", (transfer_to,)).fetchone()
                 if not disabled or transfer_to == user_id or recipient is None or recipient["disabled"]:
                     raise ValueError("Выберите другого активного владельца")
-                transferred = self.personal_maps(user_id)
-                self.check_quota(transfer_to, extra=transferred)
+                transferred = self.personal_maps(user_id, include_archived=True)
+                active = [row for row in transferred if not self.archived(row["id"])]
+                # A legacy owner can transfer their existing load to a recipient
+                # with no other active maps. Collection stays paused above quota.
+                if active and self.personal_maps(transfer_to):
+                    self.check_quota(transfer_to, extra=active)
                 self.conn.execute("UPDATE map_owners SET owner_id=? WHERE owner_id=?", (transfer_to, user_id))
                 for row in transferred:
                     self.audit(actor, "transfer_private_map", map_id=row["id"],
                                subject_id=transfer_to, related_id=user_id)
-            elif not disabled:
-                self.check_quota(user_id)
             self.conn.execute("UPDATE users SET disabled=? WHERE id=?", (disabled, user_id))
             if disabled:
                 self.conn.execute("DELETE FROM sessions WHERE user_id=?", (user_id,))
@@ -233,13 +277,34 @@ class Accounts:
             self.conn.execute("BEGIN IMMEDIATE")
             if owner_id is not None:
                 self.check_quota(owner_id, graph=graph)
-            map_id = self.conn.execute("INSERT INTO topology(revision,body) VALUES (0,?)",
-                                       (graph.model_dump_json(),)).lastrowid
-            if owner_id is not None:
-                self.conn.execute("INSERT INTO map_owners VALUES (?,?)", (map_id, owner_id))
+            map_id = self.insert_map(graph, owner_id)
             if actor is not None:
                 self.audit(actor, "create_map", map_id=map_id)
         return map_id
+
+    def insert_map(self, graph, owner_id):
+        """Create a map and its initial policy within the caller's transaction."""
+        map_id = self.conn.execute("INSERT INTO topology(revision,body) VALUES (0,?)",
+                                   (graph.model_dump_json(),)).lastrowid
+        if owner_id is not None:
+            self.conn.execute("INSERT INTO map_owners VALUES (?,?)", (map_id, owner_id))
+            defaults = self.default_probe_policy()
+            if defaults is not None:
+                self.conn.execute("INSERT INTO map_probe_policy VALUES (?,?)", (map_id, json.dumps(defaults)))
+        return map_id
+
+    def default_probe_policy(self):
+        row = self.conn.execute("SELECT networks FROM personal_probe_defaults WHERE id=1").fetchone()
+        return json.loads(row["networks"]) if row else None
+
+    def save_default_probe_policy(self, actor, networks):
+        with self.conn:
+            if networks is None:
+                self.conn.execute("DELETE FROM personal_probe_defaults WHERE id=1")
+            else:
+                self.conn.execute("""INSERT INTO personal_probe_defaults VALUES (1,?)
+                    ON CONFLICT(id) DO UPDATE SET networks=excluded.networks""", (json.dumps(networks),))
+            self.audit(actor, "default_probe_policy")
 
     def shared(self, map_id):
         return self.conn.execute("""SELECT t.id FROM topology t LEFT JOIN map_owners o ON o.map_id=t.id
@@ -252,16 +317,17 @@ class Accounts:
         restrict_map = "WHERE t.id=:map" if map_id is not None else ""
         return self.conn.execute(f"""
             WITH available AS (
-                SELECT t.id, o.owner_id IS NOT NULL AS personal,
+                SELECT t.id, o.owner_id IS NOT NULL AS personal, a.map_id IS NOT NULL AS archived,
                     CASE WHEN o.owner_id IS NOT NULL THEN (o.owner_id=:user)*2
                     WHEN :admin THEN 2 ELSE max(coalesce(u.access,0), coalesce((
                         SELECT max(g.access) FROM map_groups g JOIN group_members m USING(group_id)
                         WHERE g.map_id=t.id AND m.user_id=:user),0)) END AS access
                     {name_column}
                 FROM topology t LEFT JOIN map_owners o ON o.map_id=t.id
+                LEFT JOIN map_archives a ON a.map_id=t.id
                 LEFT JOIN map_users u ON u.map_id=t.id AND u.user_id=:user
                 {restrict_map}
-            ) SELECT * FROM available WHERE access>0 ORDER BY id
+            ) SELECT * FROM available WHERE access>0 ORDER BY archived, id
         """, {"user": user["id"], "admin": user["admin"], "map": map_id})
 
     def directory(self):
@@ -282,10 +348,10 @@ class Accounts:
     def membership(self, group_id, user_id, member, *, actor=None):
         with self.conn:
             if member:
-                self.conn.execute("INSERT OR IGNORE INTO group_members VALUES (?,?)", (group_id, user_id))
+                changed = self.conn.execute("INSERT OR IGNORE INTO group_members VALUES (?,?)", (group_id, user_id))
             else:
-                self.conn.execute("DELETE FROM group_members WHERE group_id=? AND user_id=?", (group_id, user_id))
-            if actor is not None:
+                changed = self.conn.execute("DELETE FROM group_members WHERE group_id=? AND user_id=?", (group_id, user_id))
+            if actor is not None and changed.rowcount:
                 self.audit(actor, "group_member_added" if member else "group_member_removed",
                            subject_id=user_id, related_id=group_id)
 
@@ -300,12 +366,13 @@ class Accounts:
         table, column = ("map_users", "user_id") if kind == "user" else ("map_groups", "group_id")
         with self.conn:
             if access is None:
-                self.conn.execute(f"DELETE FROM {table} WHERE map_id=? AND {column}=?", (map_id, principal_id))
+                changed = self.conn.execute(f"DELETE FROM {table} WHERE map_id=? AND {column}=?", (map_id, principal_id))
             else:
-                self.conn.execute(f"""INSERT INTO {table} VALUES (?,?,?)
-                    ON CONFLICT(map_id,{column}) DO UPDATE SET access=excluded.access""",
+                changed = self.conn.execute(f"""INSERT INTO {table} VALUES (?,?,?)
+                    ON CONFLICT(map_id,{column}) DO UPDATE SET access=excluded.access
+                    WHERE access<>excluded.access""",
                     (map_id, principal_id, access))
-            if actor is not None:
+            if actor is not None and changed.rowcount:
                 action = {None: "revoke", 1: "view", 2: "edit"}[access]
                 self.audit(actor, f"grant_{kind}_{action}", map_id=map_id, subject_id=principal_id)
 

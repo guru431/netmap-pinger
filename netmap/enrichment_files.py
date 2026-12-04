@@ -1,6 +1,9 @@
 """Validate destinations and replace enrichment artifacts atomically."""
 
+from contextlib import ExitStack
 import itertools
+import os
+import shutil
 from pathlib import Path
 import stat
 import tempfile
@@ -14,9 +17,41 @@ def distinct_paths(parser, *paths: Path):
     return resolved
 
 
-def atomic_text(path: Path, text: str):
-    with tempfile.TemporaryDirectory(dir=path.parent) as scratch:
-        temporary = Path(scratch) / path.name
-        temporary.write_text(text, encoding="utf-8")
-        temporary.chmod(stat.S_IMODE(path.stat().st_mode) if path.exists() else 0o600)
-        temporary.replace(path)
+def publish_pair(*artifacts: tuple[Path, str]):
+    previous_files = set()
+    try:
+        with ExitStack() as stack:
+            prepared = []
+            for path, text in artifacts:
+                scratch = Path(stack.enter_context(tempfile.TemporaryDirectory(dir=path.parent)))
+                temporary = scratch / "new"
+                temporary.write_text(text, encoding="utf-8")
+                previous = None
+                if path.exists():
+                    fd, filename = tempfile.mkstemp(prefix=".netmap-previous-", dir=path.parent)
+                    os.close(fd)
+                    previous = Path(filename)
+                    previous_files.add(previous)
+                    shutil.copy2(path, previous)
+                temporary.chmod(stat.S_IMODE(previous.stat().st_mode) if previous is not None else 0o600)
+                prepared.append((path, temporary, previous))
+
+            installed = []
+            try:
+                for path, temporary, previous in prepared:
+                    temporary.replace(path)
+                    installed.append((path, previous))
+            except BaseException:
+                for path, previous in reversed(installed):
+                    if previous is None:
+                        path.unlink()
+                    else:
+                        try:
+                            previous.replace(path)
+                        except OSError as exc:
+                            previous_files.remove(previous)
+                            raise RuntimeError(f"Could not restore {path}. Previous result: {previous}") from exc
+                raise
+    finally:
+        for previous in previous_files:
+            previous.unlink(missing_ok=True)

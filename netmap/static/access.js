@@ -32,6 +32,7 @@ function applyAccountState(data){
   $('settings-map-tab').disabled=!data.graph||!canEditMap();
   $('watch-section').hidden=!data.watch_navigation;
   $('detail-netwatch').hidden=data.map_id!==1;
+  $('poll-now').disabled=!!data.monitoring_paused;
   document.body.classList.toggle('map-unavailable',!data.graph);
   document.body.classList.toggle('map-readonly',!canEditMap());
   $('map-export').href=mapEndpoint('api/export');
@@ -90,24 +91,47 @@ bindAccessForm('login-form','login-error',async()=>{
 
 const accessLabel=level=>level==='edit'?tr('Редактирование'):tr('Просмотр');
 
+async function loadMaps(){
+  const {maps}=await api('api/maps');
+  $('available-maps').replaceChildren(...maps.map(map=>{
+    const row=html('div','access-row');
+    const status=map.archived?tr('В архиве'):map.personal?tr('Личная карта'):accessLabel(map.access);
+    const button=html('button','',`${map.name} · ${status}`);
+    if(map.id===activeMapId)button.setAttribute('aria-current','page');
+    button.addEventListener('click',()=>{
+      if(map.id===activeMapId)$('maps-dialog').close();
+      else openMap(map.id);
+    });
+    row.append(button);
+    if(map.personal){
+      const label=map.archived?tr('Вернуть из архива'):tr('Архивировать');
+      const archive=html('button','',label);
+      archive.setAttribute('aria-label',`${label} · ${map.name}`);
+      archive.addEventListener('click',async()=>{
+        archive.disabled=true;notice('maps-error');
+        try{
+          await api(`api/maps/${map.id}/archive`,jsonOptions('PUT',{archived:!map.archived}));
+          await loadMaps();
+          $('available-maps').querySelector(`[data-map-archive="${map.id}"]`)?.focus();
+          if(map.id===activeMapId)await refresh();
+        }catch(error){notice('maps-error',error.message);}
+        finally{archive.disabled=false;}
+      });
+      archive.dataset.mapArchive=map.id;
+      row.append(archive);
+    }
+    return row;
+  }));
+}
+
 async function openMaps(){
   if(!state?.account)return;
   $('new-map-type-field').hidden=!state.account.admin;
   $('available-maps').replaceChildren();
   notice('maps-error');
   $('maps-dialog').showModal();
-  try{
-    const {maps}=await api('api/maps');
-    $('available-maps').replaceChildren(...maps.map(map=>{
-      const button=html('button','',`${map.name} · ${map.personal?tr('Личная карта'):accessLabel(map.access)}`);
-      if(map.id===activeMapId)button.setAttribute('aria-current','page');
-      button.addEventListener('click',()=>{
-        if(map.id===activeMapId)$('maps-dialog').close();
-        else openMap(map.id);
-      });
-      return button;
-    }));
-  }catch(error){notice('maps-error',error.message);}
+  try{await loadMaps();}
+  catch(error){notice('maps-error',error.message);}
 }
 
 $('maps-button').addEventListener('click',openMaps);
@@ -251,6 +275,8 @@ const auditActions={
   transfer_private_map:tr('Передана личная карта'),create_map:tr('Создана карта'),edit_map:tr('Изменена карта'),
   import:tr('Импорт карты'),create_group:tr('Создана группа'),group_member_added:tr('Добавлен участник группы'),
   group_member_removed:tr('Исключён участник группы'),probe_policy:tr('Изменены направления опроса'),
+  default_probe_policy:tr('Изменены направления для новых личных карт'),
+  archive_private_map:tr('Личная карта архивирована'),restore_private_map:tr('Личная карта возвращена из архива'),
   grant_user_view:tr('Пользователю выдан просмотр'),grant_group_view:tr('Группе выдан просмотр'),
   grant_user_edit:tr('Пользователю выдано редактирование'),grant_group_edit:tr('Группе выдано редактирование'),
   grant_user_revoke:tr('Доступ пользователя отозван'),grant_group_revoke:tr('Доступ группы отозван')
@@ -280,12 +306,13 @@ $('audit-more').addEventListener('click',loadAudit);
 
 let policyLoad=0;
 const policyMap=$('probe-policy-map'), policyOn=$('probe-policy-on'), policyNetworks=$('probe-policy-networks');
+const probePolicyPath=value=>value==='default'?'api/admin/personal-probe-policy':`api/admin/maps/${value}/probe-policy`;
 async function loadProbePolicy(){
   const generation=++policyLoad, save=$('probe-policy-form').querySelector('[type=submit]');
   save.disabled=true;policyOn.disabled=policyNetworks.disabled=true;notice('probe-policy-status');
   if(!policyMap.value)return;
   try{
-    const {networks}=await api(`api/admin/maps/${policyMap.value}/probe-policy`);
+    const {networks}=await api(probePolicyPath(policyMap.value));
     if(generation!==policyLoad)return;
     policyOn.checked=networks!==null;
     policyNetworks.value=(networks||[]).join('\n');
@@ -296,7 +323,8 @@ $('probe-policy-button').addEventListener('click',async()=>{
   policyMap.replaceChildren();await loadProbePolicy();$('probe-policy-dialog').showModal();
   try{
     const {maps}=await api('api/admin/probe-maps');
-    setOptions('probe-policy-map',maps.map(map=>new Option(map.name||tr('Личная карта {0} · {1}',map.id,map.owner),map.id)),activeMapId);
+    setOptions('probe-policy-map',[new Option(tr('Новые личные карты'),'default'),
+      ...maps.map(map=>new Option(map.name||tr('Личная карта {0} · {1}',map.id,map.owner),map.id))],activeMapId||'default');
     await loadProbePolicy();
   }catch(error){notice('probe-policy-status',error.message);}
 });
@@ -306,7 +334,7 @@ bindAccessForm('probe-policy-form','probe-policy-status',async()=>{
   const mapId=policyMap.value;
   policyMap.disabled=true;
   try{
-    const {networks}=await api(`api/admin/maps/${mapId}/probe-policy`,jsonOptions('PUT',{
+    const {networks}=await api(probePolicyPath(mapId),jsonOptions('PUT',{
       networks:policyOn.checked?policyNetworks.value.split(/\s+/).filter(Boolean):null
     }));
     policyNetworks.value=(networks||[]).join('\n');notice('probe-policy-status',tr('Настройки сохранены'));

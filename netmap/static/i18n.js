@@ -10,6 +10,8 @@ function tr(source, ...values) {
 
 function serverMessage(value) {
   const source = String(value ?? '');
+  const duplicate = /^Эти строки адресов обозначают одну цель: (.+)$/.exec(source);
+  if(duplicate)return tr("Эти строки адресов обозначают одну цель: {0}",duplicate[1]);
   const limit = /^Остановлено по лимиту (\d+) с$/.exec(source);
   return limit ? tr("Остановлено по лимиту {0} с", limit[1]) : tr(source);
 }

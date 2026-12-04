@@ -226,7 +226,7 @@
     <div class="history-table-wrap"><table class="history-table"><thead><tr><th data-i18n>Узел</th><th data-i18n>IP / имя</th><th data-i18n>Состояние</th><th data-i18n>Начало, МСК</th><th data-i18n>Конец, МСК</th><th data-i18n>Полная длительность</th></tr></thead><tbody id="history-rows"></tbody></table></div>
     <p id="history-empty" class="muted" hidden></p><button id="history-more" hidden data-i18n>Ещё события</button>
   </dialog>
-  <dialog id="node-dialog"><form id="node-form">
+  <dialog id="node-dialog" aria-labelledby="node-dialog-title"><form id="node-form">
     <div class="dialog-title"><h2 id="node-dialog-title" data-i18n>Узел</h2><button type="button" data-close aria-label="Закрыть" data-i18n-attrs="aria-label">×</button></div>
     <label for="node-name" data-i18n>Название</label><input id="node-name" required maxlength="500">
     <label for="node-kind" data-i18n>Тип устройства</label><input id="node-kind" list="device-types" maxlength="100">
@@ -240,9 +240,11 @@
     <p class="muted" data-i18n>Для планово выключаемых и переносимых устройств: при недоступности узел серый. Опрос и история сохраняются.</p>
     <div data-netwatch-settings><label class="check"><input id="node-netwatch" type="checkbox" checked aria-describedby="node-netwatch-help"> Netwatch</label>
     <p id="node-netwatch-help" class="muted" data-i18n>Письма об обрыве и восстановлении для опрашиваемых узлов с обязательной доступностью. Адрес и задержка задаются в настройках карты.</p></div>
+    <p id="node-edit-error" class="access-error" role="alert"></p>
+    <div id="node-conflict" hidden></div>
     <div class="dialog-actions"><button type="button" id="delete-node" class="danger" data-i18n>Удалить узел</button><button type="button" data-close data-i18n>Отмена</button><button type="submit" class="primary" data-i18n>Сохранить</button></div>
   </form></dialog>
-  <dialog id="edge-dialog"><form id="edge-form"><div class="dialog-title"><h2 data-i18n>Связь узлов</h2><button type="button" data-close aria-label="Закрыть" data-i18n-attrs="aria-label">×</button></div><label for="edge-from" data-i18n>От узла</label><select id="edge-from"></select><label for="edge-to" data-i18n>К узлу</label><select id="edge-to"></select><label for="edge-label" data-i18n>Подпись</label><input id="edge-label" maxlength="500"><label for="edge-color" data-i18n>Цвет линии</label><input id="edge-color" type="color" value="#7894a5"><div class="dialog-actions"><button type="button" id="delete-edge" class="danger" data-i18n>Удалить связь</button><button type="button" data-close data-i18n>Отмена</button><button type="submit" class="primary" data-i18n>Сохранить</button></div></form></dialog>
+  <dialog id="edge-dialog" aria-labelledby="edge-dialog-title"><form id="edge-form"><div class="dialog-title"><h2 id="edge-dialog-title" data-i18n>Связь узлов</h2><button type="button" data-close aria-label="Закрыть" data-i18n-attrs="aria-label">×</button></div><label for="edge-from" data-i18n>От узла</label><select id="edge-from"></select><label for="edge-to" data-i18n>К узлу</label><select id="edge-to"></select><label for="edge-label" data-i18n>Подпись</label><input id="edge-label" maxlength="500"><label for="edge-color" data-i18n>Цвет линии</label><input id="edge-color" type="color" value="#7894a5"><p id="edge-edit-error" class="access-error" role="alert"></p><div class="dialog-actions"><button type="button" id="delete-edge" class="danger" data-i18n>Удалить связь</button><button type="button" data-close data-i18n>Отмена</button><button type="submit" class="primary" data-i18n>Сохранить</button></div></form></dialog>
   <dialog id="settings-dialog" aria-labelledby="settings-title">
     <div class="dialog-title"><h2 id="settings-title" data-i18n>Настройки</h2><button type="button" data-close aria-label="Закрыть" data-i18n-attrs="aria-label">×</button></div>
     <div class="settings-sections" role="group" aria-label="Разделы настроек" data-i18n-attrs="aria-label">
@@ -294,6 +296,7 @@
       <p><button id="operations-button" type="button" data-i18n>Состояние мониторинга</button></p>
       <p><button type="button" id="password-button" hidden data-i18n>Сменить пароль</button></p>
       <p id="settings-source" class="muted"></p><div id="import-notes" class="muted"></div>
+      <p id="map-settings-error" class="access-error" role="alert"></p>
       <div class="dialog-actions"><button type="button" data-close data-i18n>Отмена</button><button type="submit" class="primary" data-i18n>Сохранить</button></div>
     </form>
     <section id="settings-account" hidden>
@@ -387,7 +390,7 @@
       <div class="dialog-title"><h2 id="import-title" data-i18n>Замена карты из JSON</h2><button type="button" data-close aria-label="Закрыть" data-i18n-attrs="aria-label">×</button></div>
       <p id="import-revision" class="muted"></p>
       <div id="import-changes"></div>
-      <p id="import-error" role="alert" hidden></p>
+      <p id="import-error" class="access-error" role="alert"></p>
       <div class="dialog-actions"><a href="api/export" download data-i18n>Скачать текущую карту</a><button type="button" data-close data-i18n>Отмена</button><button id="apply-import" type="submit" class="primary" data-i18n>Заменить карту</button></div>
     </form>
   </dialog>

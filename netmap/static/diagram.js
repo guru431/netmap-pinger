@@ -304,46 +304,54 @@ function diagramSiteLinks(links, siteOf, blocks) {
   for (const pair of list) for (const cellIndex of [...reserve(pair.from),...reserve(pair.to)]) used[cellIndex] |= 2;
 
   // A* over grid cells with a direction per state: bends cost extra, running along another link is avoided.
-  const moves = [[0,-1],[1,0],[0,1],[-1,0]];
+  const dx = [0,1,0,-1], dy = [-1,0,1,0], offsets = [-columns,1,columns,-1];
+  const cost = new Float64Array(columns*rows*4), previous = new Int32Array(cost.length);
+  const heapStates = [], heapScores = [];
   function route(from, to, strict) {
     const own = [...reserve(from),...reserve(to)];
     for (const cellIndex of own) used[cellIndex] &= ~2;
-    const start = index(from.column,from.row+from.side), goal = index(to.column,to.row+to.side), total = columns*rows*4;
+    const start = index(from.column,from.row+from.side), goal = index(to.column,to.row+to.side);
     // Leave a port away from its site and enter the other port towards its site.
     const away = from.side<0 ? 0 : 2, towards = to.side<0 ? 2 : 0;
-    const cost = new Float64Array(total).fill(Infinity), previous = new Int32Array(total).fill(-1), heap = [];
+    cost.fill(Infinity);
+    let heapSize = 0;
     const push = (state,score) => {
-      heap.push([score,state]);
-      for (let i=heap.length-1; i>0;) { const parent = (i-1)>>1; if (heap[parent][0]<=heap[i][0]) break; [heap[parent],heap[i]] = [heap[i],heap[parent]]; i = parent; }
-    };
-    const pop = () => {
-      const top = heap[0], last = heap.pop();
-      if (heap.length) {
-        heap[0] = last;
-        for (let i=0;;) {
-          const l = i*2+1, r = l+1; let smallest = i;
-          if (l<heap.length && heap[l][0]<heap[smallest][0]) smallest = l;
-          if (r<heap.length && heap[r][0]<heap[smallest][0]) smallest = r;
-          if (smallest===i) break;
-          [heap[smallest],heap[i]] = [heap[i],heap[smallest]]; i = smallest;
-        }
+      let i = heapSize++;
+      while (i>0) {
+        const parent = (i-1)>>1;
+        if (heapScores[parent]<=score) break;
+        heapScores[i] = heapScores[parent]; heapStates[i] = heapStates[parent];
+        i = parent;
       }
-      return top;
+      heapScores[i] = score; heapStates[i] = state;
     };
-    const goalColumn = goal%columns, goalRow = Math.floor(goal/columns);
-    const guess = cellIndex => Math.abs(cellIndex%columns-goalColumn)+Math.abs(Math.floor(cellIndex/columns)-goalRow);
-    cost[start*4+away] = 0; push(start*4+away,guess(start));
+    const goalColumn = to.column-minColumn, goalRow = to.row+to.side-minRow;
+    const startState = start*4+away;
+    cost[startState] = 0; previous[startState] = -1;
+    push(startState,Math.abs(from.column-minColumn-goalColumn)+Math.abs(from.row+from.side-minRow-goalRow));
     let found = -1;
-    while (heap.length) {
-      const [score,state] = pop(), cellIndex = state>>2, direction = state&3;
-      if (score-guess(cellIndex)>cost[state]+1e-9) continue;
-      if (cellIndex===goal && direction!==(towards+2)%4) { found = state; break; }
+    while (heapSize) {
+      const score = heapScores[0], state = heapStates[0], cellIndex = state>>2, direction = state&3;
+      const lastScore = heapScores[--heapSize], lastState = heapStates[heapSize];
+      if (heapSize) {
+        let i = 0;
+        while (2*i+1<heapSize) {
+          const left = 2*i+1, right = left+1;
+          const child = right<heapSize && heapScores[right]<heapScores[left] ? right : left;
+          if (lastScore<=heapScores[child]) break;
+          heapScores[i] = heapScores[child]; heapStates[i] = heapStates[child];
+          i = child;
+        }
+        heapScores[i] = lastScore; heapStates[i] = lastState;
+      }
       const column = cellIndex%columns, row = Math.floor(cellIndex/columns);
+      if (score-Math.abs(column-goalColumn)-Math.abs(row-goalRow)>cost[state]+1e-9) continue;
+      if (cellIndex===goal && direction!==((towards+2)&3)) { found = state; break; }
       for (let turn=0; turn<4; turn++) {
-        if (turn===(direction+2)%4) continue;
-        const nextColumn = column+moves[turn][0], nextRow = row+moves[turn][1];
+        if (turn===((direction+2)&3)) continue;
+        const nextColumn = column+dx[turn], nextRow = row+dy[turn];
         if (nextColumn<0 || nextRow<0 || nextColumn>=columns || nextRow>=rows) continue;
-        const next = nextRow*columns+nextColumn;
+        const next = cellIndex+offsets[turn];
         if (blocked[next]) continue;
         const axis = turn%2 ? 1 : 2;
         if (strict && used[next]&axis) continue;
@@ -351,7 +359,7 @@ function diagramSiteLinks(links, siteOf, blocks) {
         const nextState = next*4+turn;
         if (cost[state]+step<cost[nextState]) {
           cost[nextState] = cost[state]+step; previous[nextState] = state;
-          push(nextState,cost[nextState]+guess(next));
+          push(nextState,cost[nextState]+Math.abs(nextColumn-goalColumn)+Math.abs(nextRow-goalRow));
         }
       }
     }

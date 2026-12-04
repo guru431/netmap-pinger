@@ -329,10 +329,11 @@ def test_import_nested_names_scalar_names_and_geometric_links():
     assert graph.edges[0].points == [(42, 36), (80, 45), (110, 36)]
     assert graph.edges[0].color == "#80FFFF"
     assert not graph.import_notes
+    assert graph.name == Graph().name
 
 
 def test_ambiguous_import_keeps_line_and_requests_manual_attachment():
-    text = "[Device0]\n ID=1\n Left=0\n Top=0\n[Device1]\n ID=2\n Left=0\n Top=0\n[Line0]\n Nodes=[10;10][900;900]\n"
+    text = "[Device0]\n ID=1\n Left=0\n Top=0\n[Device1]\n ID=2\n Left=40\n Top=0\n[Line0]\n Nodes=[34;10][900;900]\n"
     graph = convert({"map": base64.b64encode(text.encode()).decode(), "config": ""})
     assert len(graph.edges) == 1
     assert graph.edges[0].from_id is None and graph.edges[0].to_id is None
@@ -589,3 +590,9 @@ def test_ping_parsing_uses_argv_and_reaps_cancelled_children(monkeypatch):
             await ping("server.example", 3)
         assert process.killed and process.waited
     asyncio.run(scenario())
+
+
+def test_friendly_import_rejects_bad_middle_point():
+    source = "[Line27]\n Nodes=[1;2][bad;3][4;5]\n"
+    with pytest.raises(ValueError, match=r"Line27:.*bad;3"):
+        convert({"map": base64.b64encode(source.encode()).decode(), "config": ""})

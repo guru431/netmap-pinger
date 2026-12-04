@@ -8,7 +8,6 @@ from __future__ import annotations
 import argparse
 import base64
 import json
-import math
 import re
 from pathlib import Path
 
@@ -81,19 +80,24 @@ def convert(bundle: dict) -> Graph:
         rectangles[ident] = (left, top, left + width, top + height)
 
     def endpoint(point):
-        ranked = sorted((math.hypot(max(l - point[0], 0, point[0] - r),
-                                   max(t - point[1], 0, point[1] - b)), ident)
-                        for ident, (l, t, r, b) in rectangles.items())
-        if ranked and ranked[0][0] <= 8 and (len(ranked) == 1 or ranked[1][0] - ranked[0][0] > 1):
-            return ranked[0][1]
-        return None
+        candidates = [ident for ident, (l, t, r, b) in rectangles.items()
+                      if max(l - point[0], 0, point[0] - r)**2
+                      + max(t - point[1], 0, point[1] - b)**2 <= 8**2]
+        return candidates[0] if len(candidates) == 1 else None
 
+    coordinate = re.compile(r"\s*\[(-?\d+(?:\.\d+)?);(-?\d+(?:\.\d+)?)\]")
     edges = []
     for key, value in source.items():
         if not re.fullmatch(r"Line\d+", key):
             continue
-        points = [(float(x), float(y)) for x, y in re.findall(
-            r"\[(-?\d+(?:\.\d+)?);(-?\d+(?:\.\d+)?)\]", value.get("Nodes", ""))]
+        raw_points = value.get("Nodes", "").rstrip()
+        points, offset = [], 0
+        while offset < len(raw_points):
+            match = coordinate.match(raw_points, offset)
+            if match is None:
+                raise ValueError(f"{key}: повреждённые координаты около {raw_points[offset:offset+40]!r}")
+            points.append(tuple(map(float, match.groups())))
+            offset = match.end()
         if len(points) < 2:
             raise ValueError(f"{key}: не удалось прочитать линию")
         start, end = endpoint(points[0]), endpoint(points[-1])
@@ -102,7 +106,7 @@ def convert(bundle: dict) -> Graph:
         edges.append(Edge(id="fp-" + key.lower(), from_id=start, to_id=end, points=points,
                           color=color(value.get("Color", ""))))
     cfg = config.get("Config", {})
-    return Graph(name="Moscow", nodes=nodes, edges=edges,
+    return Graph(nodes=nodes, edges=edges,
                  settings=Settings(interval=float(cfg.get("PingPeriod", 15)),
                                    timeout=float(cfg.get("PingTimeOut", 3))),
                  source=bundle.get("source", "Friendly Pinger"), import_notes=notes)

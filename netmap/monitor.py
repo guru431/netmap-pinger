@@ -42,23 +42,24 @@ class WindowsDNS:
         self.slots = asyncio.Semaphore(limit)
 
     async def __call__(self, target, timeout):
-        await self.slots.acquire()
         try:
-            request = asyncio.get_running_loop().run_in_executor(
-                self.pool, lambda: socket.getaddrinfo(target, None, type=socket.SOCK_DGRAM))
-        except BaseException:
-            self.slots.release()
-            raise
+            async with asyncio.timeout(timeout):
+                await self.slots.acquire()
+                try:
+                    request = asyncio.get_running_loop().run_in_executor(
+                        self.pool, lambda: socket.getaddrinfo(target, None, type=socket.SOCK_DGRAM))
+                except BaseException:
+                    self.slots.release()
+                    raise
 
-        def finished(future):
-            self.slots.release()
-            if not future.cancelled():
-                future.exception()
+                def finished(future):
+                    self.slots.release()
+                    if not future.cancelled():
+                        future.exception()
 
-        request.add_done_callback(finished)
-        try:
-            answers = await asyncio.wait_for(asyncio.shield(request), timeout)
-            return next((a[4][0] for a in answers if a[0] == socket.AF_INET), answers[0][4][0])
+                request.add_done_callback(finished)
+                answers = await asyncio.shield(request)
+                return next((a[4][0] for a in answers if a[0] == socket.AF_INET), answers[0][4][0])
         except (OSError, TimeoutError, IndexError):
             return None
 

@@ -5,7 +5,7 @@ import argparse
 import asyncio
 from contextlib import asynccontextmanager, suppress
 from functools import partial
-from ipaddress import ip_address, ip_network
+from ipaddress import ip_address
 import json
 import logging
 import os
@@ -16,16 +16,19 @@ from urllib.parse import urlsplit
 from email.utils import make_msgid
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.routing import APIRoute
 from fastapi.staticfiles import StaticFiles
+from starlette.concurrency import run_in_threadpool
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from pydantic import BaseModel, Field
 
-from .access import MAX_ID, LEVELS, LoginAttempts, PasswordWorkers, require_admin, require_user, router
+from .access import MAX_ID, LEVELS, LoginAttempts, PasswordWorkers, probe_network, require_admin, require_user, router
 from .accounts import Accounts, QuotaExceeded, password_bytes
 from .model import Channel, Graph, Node, Settings, address, replacement_preview
 from .diagnostics import Diagnostics
+from .history import History
 from .monitor import Monitor, WindowsDNS, resolve_host
 from .netwatch import send_email
 from .password import PasswordFile
@@ -61,7 +64,7 @@ class BodyLimit:
             return await self.app(scope, receive, send)
         path = scope["path"]
         large = path in LARGE_BODY_PATHS or path.removeprefix(scope.get("root_path", "")) in LARGE_BODY_PATHS
-        limit = self.limit if large else min(self.limit, 8192 if path.endswith("/probe-policy") else 4096)
+        limit = self.limit if large else min(self.limit, 8192 if path.endswith("probe-policy") else 4096)
         consumed = 0
 
         async def limited_receive():
@@ -115,7 +118,14 @@ class MapBodyRoute(APIRoute):
                 except ValueError:
                     raise HTTPException(422, "Некорректный ID карты") from None
                 await editable_map(resolve_map(request, map_id))
-            return await handler(request)
+            try:
+                return await handler(request)
+            except RequestValidationError as exc:
+                for error in exc.errors():
+                    if error["type"] == "duplicate_address_metadata":
+                        return JSONResponse({"detail": "Эти строки адресов обозначают одну цель: "
+                                             + error["ctx"]["rows"]}, status_code=422)
+                raise
 
         return authorized
 
@@ -149,12 +159,16 @@ def export_map(graph):
     return graph.model_dump_json().encode("utf-8")
 
 
+def revision_conflict(message):
+    return HTTPException(409, message, headers={"X-Netmap-Error": "revision-conflict"})
+
+
 def validate_replacement(graph, monitor, user, entry, accounts, body_limit, import_revision):
     if import_revision is not None:
         graph.revision = import_revision
     current = monitor.store.graph()
     if graph.revision != current.revision:
-        raise HTTPException(409, "Карта изменена в другом окне. Обновите страницу и повторите правку.")
+        raise revision_conflict("Карта изменена в другом окне. Обновите страницу и повторите правку.")
     preserve_netwatch(graph, current, user, entry)
     if len(export_map(graph.model_copy(update={"revision": graph.revision + 1}))) > body_limit:
         # Existing larger maps can still be reduced without an all-or-nothing rewrite.
@@ -228,8 +242,17 @@ def create_app(db_path=DEFAULT_DB, *, monitoring=True, probe=None, body_limit=MA
             app.state.mailer = mailer
             app.state.test_mail_busy = False
             app.state.monitors = {}
-            app.state.policies = {row["map_id"]: tuple(map(ip_network, json.loads(row["networks"])))
-                                  for row in store.conn.execute("SELECT * FROM map_probe_policy")}
+            app.state.policies = {}
+            app.state.paused_maps = {}
+
+            def load_policy(map_id):
+                row = store.conn.execute("SELECT networks FROM map_probe_policy WHERE map_id=?", (map_id,)).fetchone()
+                if row is not None:
+                    app.state.policies[map_id] = tuple(dict.fromkeys(map(probe_network, json.loads(row["networks"]))))
+
+            for row in store.conn.execute("SELECT map_id FROM map_probe_policy"):
+                load_policy(row["map_id"])
+            app.state.load_policy = load_policy
             monitor_tasks = {}
             limits = {}
             for original, probes, dns in ((True, 48, 3), (False, 16, 2)):
@@ -245,7 +268,7 @@ def create_app(db_path=DEFAULT_DB, *, monitoring=True, probe=None, body_limit=MA
                 task.add_done_callback(tasks.discard)
                 return task
 
-            def start_monitor(map_id):
+            def make_monitor(map_id):
                 def permits(target):
                     networks = app.state.policies.get(map_id)
                     ip = ip_address(target)
@@ -255,24 +278,32 @@ def create_app(db_path=DEFAULT_DB, *, monitoring=True, probe=None, body_limit=MA
                 monitor = Monitor(store.for_map(map_id), netwatch_mail=map_id == 1 and mailer is not None,
                                   check_ping=probe is None and map_id == 1, permits=permits,
                                   **limits[map_id == 1], **({"probe": probe} if probe else {}))
-                app.state.monitors[map_id] = monitor
-                if monitoring:
-                    monitor_tasks[map_id] = start_task(monitor.run())
                 return monitor
 
             def sync_monitors():
-                active = set(accounts.active_map_ids())
-                for map_id in app.state.monitors.keys() - active - {1}:
+                eligible = accounts.monitor_maps()
+                paused = {map_id: reason for map_id, reason in eligible.items() if reason}
+                for map_id in app.state.monitors.keys() - eligible.keys() - {1}:
                     del app.state.monitors[map_id]
                     task = monitor_tasks.pop(map_id, None)
                     if task is not None:
                         task.cancel()
-                for map_id in active - app.state.monitors.keys():
-                    start_monitor(map_id)
+                for map_id in eligible:
+                    previously_paused = map_id in app.state.paused_maps
+                    if map_id in app.state.monitors and previously_paused == (map_id in paused):
+                        continue
+                    task = monitor_tasks.pop(map_id, None)
+                    if task is not None:
+                        task.cancel()
+                    monitor = app.state.monitors[map_id] = make_monitor(map_id)
+                    if monitoring and map_id not in paused:
+                        monitor_tasks[map_id] = start_task(monitor.run())
+                app.state.paused_maps = paused
 
-            app.state.start_monitor = start_monitor
             app.state.sync_monitors = sync_monitors
-            app.state.monitor = start_monitor(1)
+            app.state.monitor = app.state.monitors[1] = make_monitor(1)
+            if monitoring:
+                monitor_tasks[1] = start_task(app.state.monitor.run())
             if app.state.accounts_mode:
                 sync_monitors()
             if mailer is not None:
@@ -336,6 +367,8 @@ def create_app(db_path=DEFAULT_DB, *, monitoring=True, probe=None, body_limit=MA
     async def state(request: Request, map_id: MapId = None):
         monitor, user, entry = resolve_map(request, map_id, allow_empty=True)
         snapshot = monitor.snapshot() if monitor else {"graph": None}
+        snapshot["netwatch_ready"] = bool(monitor and monitor.netwatch_mail
+                                         and snapshot["graph"]["settings"]["netwatch_recipient"])
         if user is None:
             snapshot["password_change"] = password_file is not None and request.url.scheme == "https"
             return snapshot
@@ -343,6 +376,7 @@ def create_app(db_path=DEFAULT_DB, *, monitoring=True, probe=None, body_limit=MA
         snapshot["map_id"] = entry["id"] if entry else None
         snapshot["access"] = LEVELS[entry["access"]] if entry else None
         snapshot["personal"] = bool(entry and entry["personal"])
+        snapshot["monitoring_paused"] = request.app.state.paused_maps.get(entry["id"]) if entry else None
         snapshot["netwatch_settings"] = bool(entry and can_configure_netwatch(user, entry))
         snapshot["probe_restricted"] = bool(entry and request.app.state.policies.get(entry["id"]) is not None)
         snapshot["watch_navigation"] = bool(entry and entry["id"] == 1 and watch_index)
@@ -395,7 +429,7 @@ def create_app(db_path=DEFAULT_DB, *, monitoring=True, probe=None, body_limit=MA
         return JSONResponse(info, status_code=200 if info["ready"] else 503)
 
     @app.get("/api/history")
-    async def history(since: float | None = None, until: float | None = None,
+    async def history(request: Request, since: float | None = None, until: float | None = None,
                       node_id: str | None = Query(None, max_length=100),
                       node_ids: list[str] | None = Query(None, max_length=200),
                       target: str | None = Query(None, max_length=253),
@@ -406,11 +440,14 @@ def create_app(db_path=DEFAULT_DB, *, monitoring=True, probe=None, body_limit=MA
         now = monitor.now()
         end = until if until is not None else now
         start = since if since is not None else end - 86400
+        query = dict(since=start, until=end, now=now, stale_after=monitor.stale_after(),
+                     node_id=node_id, node_ids=node_ids, target=target, level=level, problems=problems,
+                     cursor=cursor, limit=limit)
         try:
-            return monitor.store.history.query(
-                since=start, until=end, now=now, stale_after=monitor.stale_after(),
-                node_id=node_id, node_ids=node_ids, target=target, level=level, problems=problems,
-                cursor=cursor, limit=limit)
+            database = request.app.state.store.path
+            if database == ":memory:":
+                return monitor.store.history.query(**query)
+            return await run_in_threadpool(History.read_database, database, monitor.store.map_id, **query)
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
 
@@ -455,14 +492,17 @@ def create_app(db_path=DEFAULT_DB, *, monitoring=True, probe=None, body_limit=MA
             saved = monitor.store.save(graph, gap_after=monitor.stale_after(),
                                        observed_at=monitor.now(), audit=audit)
         except Conflict as exc:
-            raise HTTPException(409, str(exc)) from exc
+            raise revision_conflict(str(exc)) from exc
         monitor.settings = saved.settings
         monitor.wake.set()
+        if request.app.state.paused_maps.get(entry["id"]) == "quota":
+            request.app.state.sync_monitors()
         return map_payload(saved, user, entry)
 
     @app.post("/api/poll")
-    async def poll(scope=Depends(editable_map)):
-        monitor, _, _ = scope
+    async def poll(request: Request, scope=Depends(editable_map)):
+        monitor, _, entry = scope
+        ensure_polling(request, entry)
         monitor.wake.set()
         return {"scheduled": True}
 
@@ -480,9 +520,14 @@ def create_app(db_path=DEFAULT_DB, *, monitoring=True, probe=None, body_limit=MA
         return {"status": "unresolved" if resolved is None else
                 "allowed" if monitor.permits(resolved) else "denied"}
 
+    def ensure_polling(request, entry):
+        if request.app.state.paused_maps.get(entry["id"]):
+            raise HTTPException(409, "Опрос карты приостановлен")
+
     @app.post("/api/diagnostics")
     async def diagnostic(body: DiagnosticRequest, request: Request, scope=Depends(editable_map)):
         monitor, _, entry = scope
+        ensure_polling(request, entry)
         node = next((n for n in monitor.store.graph().nodes if n.id == body.node_id), None)
         if node is None or body.target not in node.addresses:
             raise HTTPException(404, "Адрес не найден у выбранного узла")
@@ -492,6 +537,7 @@ def create_app(db_path=DEFAULT_DB, *, monitoring=True, probe=None, body_limit=MA
             raise HTTPException(422, "Не удалось разрешить DNS-имя")
         if not numeric_target(body.target):
             monitor, _, entry = await editable_map(resolve_map(request, entry["id"]))
+            ensure_polling(request, entry)
             node = next((n for n in monitor.store.graph().nodes if n.id == body.node_id), None)
             if node is None or body.target not in node.addresses:
                 raise HTTPException(404, "Адрес не найден у выбранного узла")

@@ -49,14 +49,20 @@ async function api(path, options = {}) {
   if (!response.ok) {
     let message = tr("Ошибка сервера ({0})", response.status);
     try { const data = await response.json(); message = typeof data.detail === 'string' ? serverMessage(data.detail) : tr("Проверьте адреса и значения полей"); } catch (_) { /* HTTP errors without JSON */ }
-    throw Object.assign(new Error(message),{status:response.status});
+    throw Object.assign(new Error(message),{status:response.status,code:response.headers.get("X-Netmap-Error")});
   }
   return response.json();
 }
-async function change(mutator, revision = graph?.revision, importedBody = null) {
+async function change(mutator, revision = graph?.revision, importedBody = null, {errorId, onConflict} = {}) {
+  const report=errorId?message=>$(errorId).textContent=message:toast;
+  if(errorId)report('');
   if(!canEditMap())return false;
-  if (saving || !graph || !online) { toast(tr("Дождитесь подключения и завершения сохранения")); return false; }
-  if (revision !== graph.revision) { toast(tr("Карта изменилась. Закройте редактор и откройте его заново.")); return false; }
+  if (saving || !graph || !online) { report(tr("Дождитесь подключения и завершения сохранения")); return false; }
+  if (revision !== graph.revision) {
+    if(onConflict)onConflict();
+    else report(tr("Карта изменилась. Закройте редактор и откройте его заново."));
+    return false;
+  }
   saving = true;
   try {
     let path='api/map', body=importedBody;
@@ -68,7 +74,11 @@ async function change(mutator, revision = graph?.revision, importedBody = null) 
     const saved = await api(path, {method:'PUT', headers:{'Content-Type':'application/json'}, body});
     graph = saved; if (state) state.graph = saved;
     drawGraph(); updateState(); toast(tr("Карта сохранена")); return true;
-  } catch (error) { toast(error.message); return false; }
+  } catch (error) {
+    if(error.code==='revision-conflict'&&onConflict)onConflict();
+    else report(error.message);
+    return false;
+  }
   finally { saving = false; flushKeyboardMoves(); }
 }
 function rawStatusFor(id) {
@@ -346,7 +356,7 @@ function drawDetails() {
   $('detail-offline-policy').hidden=!node.allow_offline;
   const netwatchActive=node.netwatch!==false&&node.enabled&&!node.allow_offline&&node.addresses.length>0;
   $('detail-netwatch').textContent=!netwatchActive?tr("Netwatch выключен"):
-    state?.netwatch_mail&&graph.settings.netwatch_recipient?tr("Netwatch включён"):tr("Netwatch: почта не настроена");
+    state?.netwatch_ready?tr("Netwatch включён"):tr("Netwatch: почта не настроена");
   $('address-count').textContent = `(${node.addresses.length})`;
   const samples = new Map((state?.nodes[node.id]?.addresses || []).map(a=>[a.target,a]));
   const addressSignature=`${graph.revision}:${selected}`;
@@ -366,7 +376,7 @@ function drawDetails() {
         const button=html('button','',label);button.setAttribute('aria-label',`${label}: ${target}`);button.dataset.mapEdit='';
         button.addEventListener('click',()=>runDiagnostic(node,target,kind));actions.append(button);
       }
-      actions.append(historyButton,statisticsButton);row.append(dot,body,actions);addressElements.set(target,{dot,statusText});return row;
+      actions.append(historyButton,statisticsButton);row.append(dot,body,actions);addressElements.set(target,{dot,statusText,diagnosticButtons:actions.querySelectorAll('[data-map-edit]')});return row;
     }));
     $('address-results').dataset.signature=addressSignature;
   }
@@ -375,6 +385,7 @@ function drawDetails() {
     const s = !online && ['up','partial','down'].includes(sample.status)?'stale':sample.status;
     const refs=addressElements.get(target);refs.dot.className=`dot ${displayStatus(node,s)}`;
     const time = sample.checked_at ? new Date(sample.checked_at*1000).toLocaleTimeString(uiLocale,{timeZone:'Europe/Moscow'})+tr(" МСК") : '';
+    for(const button of refs.diagnosticButtons)button.disabled=!!state?.monitoring_paused;
     refs.statusText.textContent=[labels[s],sample.rtt_ms!=null?tr("{0} мс", Number(sample.rtt_ms.toFixed(2))):'',time,serverMessage(sample.detail)].filter(Boolean).join(' · ');
   }
   const edges = graph.edges.filter(e=>e.from_id===node.id||e.to_id===node.id);
@@ -451,7 +462,8 @@ async function refresh() {
     const info=data.monitor, age=info.last_completed?Math.max(0,Math.round(data.server_time-info.last_completed)):null;
     const stale=age!==null&&age>data.stale_after;
     $('connection').classList.toggle('error',!!info.last_error||info.clock_error||info.ping_error||stale||!info.running);
-    $('connection').textContent=(info.clock_error?tr("Часы сервера переведены назад"):info.ping_error?tr("Сервер не может выполнить ping"):'') ||
+    $('connection').textContent=(data.monitoring_paused==='archived'?tr("Карта в архиве. Опрос приостановлен."):
+      data.monitoring_paused==='quota'?tr("Опрос приостановлен. Уменьшите число активных карт или целей."):'') || (info.clock_error?tr("Часы сервера переведены назад"):info.ping_error?tr("Сервер не может выполнить ping"):'') ||
       serverMessage(info.last_error) || (!info.running?tr("Сборщик остановлен"):
       tr("{0} · {1}/{2} адресов · период {3} с{4}", info.last_completed?tr("Последний цикл: {0} с назад · {1} с", age, info.duration.toFixed(1)):tr("Первый опрос"), info.completed, info.targets, data.graph.settings.interval, stale?tr(" · данные устарели"):''));
     updateState();
@@ -546,9 +558,46 @@ function addAddress(target='',comment='',channel='') {
   actions.append(remove);fields.append(addressLabel,commentLabel,channelLabel);row.append(fields,actions);$('node-addresses').append(row);
   return input;
 }
+let draftBase=null,draftReview=null;
+const nodeFields={name:tr("Название"),kind:tr("Тип устройства"),site:tr("Площадка"),notes:tr("Заметки"),
+  enabled:tr("Мониторить этот узел"),allow_offline:tr("Допускается недоступность"),netwatch:'Netwatch',
+  addresses:tr("Адреса, комментарии и каналы")};
+const draftValue=(node,key)=>key==='addresses'?node?.addresses.map(target=>
+  [target,node.address_comments?.[target]||'',node.address_channels?.[target]||'']):node?.[key];
+const different=(a,b)=>JSON.stringify(a)!==JSON.stringify(b);
+
+function clearDraftReview(){
+  draftReview=null;
+  $('node-conflict').hidden=true;
+  $('node-form').querySelector('[type=submit]').textContent=tr("Сохранить");
+}
+
+function reviewNodeDraft(node, current, merged){
+  const review=$('node-conflict'),submit=$('node-form').querySelector('[type=submit]');
+  const fields=value=>Object.fromEntries(Object.keys(nodeFields).map(key=>[key,draftValue(value,key)]));
+  const remote=draftBase&&current?importFields(fields(draftBase),fields(current),nodeFields):null;
+  const local=importFields(fields(current),fields(merged),nodeFields);
+  review.replaceChildren();
+  if(remote){
+    remote.querySelector('summary').textContent=tr("Что изменилось на сервере");
+    remote.open=true;review.append(remote);
+  }
+  if(local){
+    local.querySelector('summary').textContent=tr("Что будет сохранено из черновика");
+    local.open=true;review.append(local);
+  }
+  $('node-edit-error').textContent=draftBase&&!current?tr("Узел удалён в другом окне. Можно сохранить черновик как новый узел."):
+    tr("Карта изменилась. Проверьте изменения и подтвердите сохранение черновика.");
+  submit.textContent=draftBase&&!current?tr("Сохранить как новый узел"):tr("Подтвердить сохранение");
+  review.hidden=false;
+  draftReview={revision:graph.revision,node};
+}
+
 function openNode(id=null, duplicate=false) {
   if(!graph||!canEditMap())return;
   const node=graph.nodes.find(n=>n.id===id);if(duplicate&&!node)return;
+  draftBase=(!duplicate&&node)?structuredClone(node):null;
+  clearDraftReview();$('node-edit-error').textContent='';
   const dialog=$('node-dialog');dialog.dataset.id=duplicate?'':id||'';dialog.dataset.revision=graph.revision;
   dialog.dataset.templateId=duplicate?node.id:'';
   $('node-dialog-title').textContent=duplicate?tr("Копия узла"):node?tr("Изменить узел"):tr("Новый узел");$('node-name').value=duplicate?tr("{0} (копия)", node.name.slice(0,492)):node?.name||'';$('node-kind').value=node?.kind||'Server';
@@ -577,6 +626,7 @@ function openEdge(id=null) {
     select.replaceChildren(new Option(hasGeometry?tr("Свободный конец"):tr("Выберите узел"),''),...nodes.map(n=>new Option(n.name,n.id)));
   }
   $('edge-from').value=(edge?edge.from_id:selected)||'';$('edge-to').value=edge?.to_id||'';$('edge-label').value=edge?.label||'';$('edge-color').value=edge?.color||'#7894a5';
+  $('edge-edit-error').textContent='';
   $('delete-edge').hidden=!edge;dialog.showModal();
 }
 const settingsTabs=document.querySelectorAll('[data-settings-section]');
@@ -590,6 +640,7 @@ function showSettingsSection(section) {
 }
 function openSettings() {
   const dialog=$('settings-dialog');
+  $('map-settings-error').textContent='';
   const edit=!!graph&&canEditMap();
   $('settings-map-tab').disabled=!edit;
   showSettingsSection(edit ? 'map' : 'appearance');
@@ -647,13 +698,20 @@ $('diagnostic-stop').addEventListener('click',stopDiagnostic);
 $('diagnostic-dialog').addEventListener('close',stopDiagnostic);
 for(const close of document.querySelectorAll('[data-close]'))close.addEventListener('click',()=>close.closest('dialog').close());
 $('node-form').addEventListener('submit',async event=>{
-  event.preventDefault();const dialog=$('node-dialog'),id=dialog.dataset.id||newId();
-  const addresses=[],comments={},channels={};
+  event.preventDefault();
+  if(saving||!graph)return;
+  const dialog=$('node-dialog'),id=dialog.dataset.id||draftReview?.node.id||newId();
+  $('node-edit-error').textContent='';
+  const addresses=[],comments=Object.create(null),channels=Object.create(null);
   for(const row of $('node-addresses').children){
     const target=row.querySelector('.address-input').value.trim(),comment=row.querySelector('.comment-input').value.trim();
     if(!target)continue;
     const key=target.toLowerCase().replace(/\.$/,'');
-    if(addresses.some(a=>a.toLowerCase().replace(/\.$/,'')===key)){toast(tr("Этот адрес уже указан"));return;}
+    const duplicate=addresses.find(a=>a.toLowerCase().replace(/\.$/,'')===key);
+    if(duplicate){
+      $('node-edit-error').textContent=tr("Эти строки адресов обозначают одну цель: {0}",[duplicate,target].join(', '));
+      return;
+    }
     addresses.push(target);comments[target]=comment;
     const channel=row.querySelector('.address-channel').value;
     if(channel)channels[target]=channel;
@@ -665,7 +723,40 @@ $('node-form').addEventListener('submit',async event=>{
   const node={id,name:$('node-name').value.trim(),kind:$('node-kind').value.trim(),addresses,address_comments:comments,site,address_channels:channels,notes:$('node-notes').value,enabled:$('node-enabled').checked,allow_offline:$('node-allow-offline').checked,
     x:old?.x??(anchor?offset(anchor.x):view.x+view.w/2),y:old?.y??(anchor?offset(anchor.y):view.y+view.h/2)};
   node.netwatch=$('node-netwatch').checked;
-  if(await change(g=>{const index=g.nodes.findIndex(n=>n.id===id);if(index<0)g.nodes.push(node);else g.nodes[index]=node;},Number(dialog.dataset.revision))){dialog.close();selectNode(id);}
+  const revision=Number(dialog.dataset.revision);
+  const merge=current=>{
+    if(!current||!draftBase)return node;
+    const merged={...current};
+    for(const key of Object.keys(nodeFields)){
+      if(!different(draftValue(node,key),draftValue(draftBase,key)))continue;
+      merged[key]=node[key];
+      if(key==='addresses'){
+        merged.address_comments=node.address_comments;
+        merged.address_channels=node.address_channels;
+      }
+    }
+    return merged;
+  };
+  if((revision!==graph.revision||draftReview)&&
+      (draftReview?.revision!==graph.revision||different(draftReview.node,node))){
+    reviewNodeDraft(node,old,merge(old));
+    return;
+  }
+  const next=merge(old);
+  if(draftBase&&!old)next.id=newId();
+  let conflict=false;
+  const saved=await change(g=>{
+    const index=g.nodes.findIndex(n=>n.id===next.id);
+    if(index<0)g.nodes.push(next);else g.nodes[index]=next;
+  },draftReview?.revision??revision,null,{errorId:'node-edit-error',onConflict:()=>conflict=true});
+  if(saved){dialog.close();selectNode(next.id);}
+  else if(conflict){
+    await refresh();
+    if(dialog.open&&graph){
+      const current=graph.nodes.find(n=>n.id===id);
+      reviewNodeDraft(node,current,merge(current));
+    }
+  }
 });
 $('add-address').addEventListener('click',()=>{const input=addAddress();updateAddressOrder();updateEditorAddressStates();input.focus();});
 $('node-allow-offline').addEventListener('change',updateEditorAddressStates);
@@ -673,12 +764,12 @@ $('node-allow-offline').addEventListener('change',updateNetwatchControl);
 $('node-enabled').addEventListener('change',updateNetwatchControl);
 $('delete-node').addEventListener('click',async()=>{
   const dialog=$('node-dialog'),id=dialog.dataset.id;
-  if(confirm(tr("Удалить узел и все привязанные к нему связи?"))&&await change(g=>{g.nodes=g.nodes.filter(n=>n.id!==id);g.edges=g.edges.filter(e=>e.from_id!==id&&e.to_id!==id);},Number(dialog.dataset.revision))){dialog.close();selected=null;drawDetails();}
+  if(confirm(tr("Удалить узел и все привязанные к нему связи?"))&&await change(g=>{g.nodes=g.nodes.filter(n=>n.id!==id);g.edges=g.edges.filter(e=>e.from_id!==id&&e.to_id!==id);},Number(dialog.dataset.revision),null,{errorId:'node-edit-error'})){dialog.close();selected=null;drawDetails();}
 });
 $('edge-form').addEventListener('submit',async event=>{
   event.preventDefault();const dialog=$('edge-dialog'),id=dialog.dataset.id||newId(),old=graph.edges.find(e=>e.id===id);
   const from=$('edge-from').value||null,to=$('edge-to').value||null;
-  if(from&&from===to){toast(tr("Выберите два разных узла"));return;}
+  if(from&&from===to){$('edge-edit-error').textContent=tr("Выберите два разных узла");return;}
   const points=structuredClone(old?.points||[]);
   if(points.length>=2){
     for(const [before,after,index] of [[old.from_id,from,0],[old.to_id,to,points.length-1]]){
@@ -688,10 +779,10 @@ $('edge-form').addEventListener('submit',async event=>{
     }
   }
   const edge={id,from_id:from,to_id:to,label:$('edge-label').value,color:$('edge-color').value,points};
-  if(await change(g=>{const i=g.edges.findIndex(e=>e.id===id);if(i<0)g.edges.push(edge);else g.edges[i]=edge;},Number(dialog.dataset.revision)))dialog.close();
+  if(await change(g=>{const i=g.edges.findIndex(e=>e.id===id);if(i<0)g.edges.push(edge);else g.edges[i]=edge;},Number(dialog.dataset.revision),null,{errorId:'edge-edit-error'}))dialog.close();
 });
 $('delete-edge').addEventListener('click',async()=>{
-  const dialog=$('edge-dialog');if(confirm(tr("Удалить эту связь?"))&&await change(g=>g.edges=g.edges.filter(e=>e.id!==dialog.dataset.id),Number(dialog.dataset.revision)))dialog.close();
+  const dialog=$('edge-dialog');if(confirm(tr("Удалить эту связь?"))&&await change(g=>g.edges=g.edges.filter(e=>e.id!==dialog.dataset.id),Number(dialog.dataset.revision),null,{errorId:'edge-edit-error'}))dialog.close();
 });
 $('settings-form').addEventListener('submit',async event=>{
   event.preventDefault();const dialog=$('settings-dialog');
@@ -701,7 +792,7 @@ $('settings-form').addEventListener('submit',async event=>{
     g.settings.timeout=Number($('settings-timeout').value);
     g.settings.netwatch_recipient=$('settings-netwatch-recipient').value.trim();
     g.settings.netwatch_minutes=$('settings-netwatch-minutes').valueAsNumber;
-  },Number(dialog.dataset.revision)))dialog.close();
+  },Number(dialog.dataset.revision),null,{errorId:'map-settings-error'}))dialog.close();
 });
 for(const button of settingsTabs){
   button.addEventListener('click',()=>showSettingsSection(button.dataset.settingsSection));
@@ -1080,19 +1171,18 @@ $('import-file').addEventListener('change',async event=>{
     const preview=await api(`api/map/preview?import_revision=${current.revision}`,{method:'POST',headers:{'Content-Type':'application/json'},body});
     if(preview.revision!==graph.revision)throw new Error(tr("Карта изменилась. Выберите JSON-копию заново."));
     pendingImport={revision:current.revision,body};drawImportPreview(preview);
-    $('import-error').hidden=true;$('apply-import').disabled=false;
+    $('import-error').textContent='';$('apply-import').disabled=false;
     $('import-dialog').showModal();
   }catch(e){toast(e.message);}finally{event.target.value='';}
 });
 $('import-form').addEventListener('submit',async event=>{
   event.preventDefault();
-  const proposed=pendingImport,button=$('apply-import'),error=$('import-error');
+  const proposed=pendingImport,button=$('apply-import');
   if(!proposed||button.disabled)return;
   button.disabled=true;
-  if(await change(null,proposed.revision,proposed.body)){
+  if(await change(null,proposed.revision,proposed.body,{errorId:'import-error'})){
     $('import-dialog').close();fit();
   }else{
-    error.textContent=$('toast').textContent;error.hidden=false;
     button.disabled=graph.revision!==proposed.revision;
   }
 });

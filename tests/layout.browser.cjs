@@ -2,12 +2,13 @@
 
 // Isolated browser checks: real UI with an in-memory API, no probes or production data.
 const assert = require('node:assert/strict');
+const {spawn} = require('node:child_process');
 const fs = require('node:fs/promises');
 const path = require('node:path');
-const {chromium, firefox, webkit} = require(process.argv[2] || 'playwright');
+const playwrightPath = process.argv[2] || 'playwright';
+const {chromium, firefox, webkit} = require(playwrightPath);
 const {checkDiagramQuality} = require('./diagram-quality.cjs');
 const staticRoot = path.resolve(__dirname, '../netmap/static');
-setTimeout(()=>{console.error('Browser layout checks exceeded 90 seconds');process.exit(1);},90000).unref();
 const fixture = () => ({revision:1,name:'Layout test',source:'',import_notes:[],
   settings:{interval:15,timeout:1,concurrency:32,netwatch_recipient:'alerts@example.org',netwatch_minutes:10},
   nodes:[['a',100,100],['b',260,100],['c',550,240],['d',100,400]].map(([id,x,y])=>({
@@ -25,9 +26,17 @@ const fixture = () => ({revision:1,name:'Layout test',source:'',import_notes:[],
   ]});
 
 async function check(browserType, mobile=false) {
-  console.log(`Checking ${browserType.name()} ${mobile?'touch':'desktop'}...`);
-  const browser = await browserType.launch({headless:true});
+  const label=`${browserType.name()} ${mobile?'touch':'desktop'}`;
+  console.log(`Checking ${label}...`);
+  const started=Date.now();
+  // Individual actions and measured layouts keep their own tighter deadlines.
+  const deadline=setTimeout(()=>{
+    console.error(`Browser layout checks exceeded 120 seconds for ${label}`);
+    process.exit(1);
+  },120000).unref();
+  let browser,passed=false;
   try {
+    browser=await browserType.launch({headless:true});
     const context = await browser.newContext({viewport:mobile?{width:390,height:844}:{width:1366,height:900},hasTouch:mobile});
     const page = await context.newPage();
     page.setDefaultTimeout(5000);
@@ -42,11 +51,15 @@ async function check(browserType, mobile=false) {
     });
     const errors=[];page.on('pageerror',error=>errors.push(error.message));
     let stored=fixture(),writes=0,rejectSave=false,diagnosticCalls=0,statisticsQuery;
+    let availableWatch=null,watchRequests=0,remoteRevisions=0;
     const historyQueries=[];
     let account=null;
     const directory={users:[{id:1,username:'fixture-admin',admin:true}],groups:[],members:[]};
     const maps=[{id:1,name:'Initial map',personal:false,access:'edit'},{id:2,name:'Shared map',personal:false,access:'edit'}];
     const grants=new Map();
+    const assets=new Map(await Promise.all((await fs.readdir(staticRoot,{recursive:true}))
+      .filter(file=>/\.(?:js|css|html|webmanifest)$/.test(file))
+      .map(async file=>[file.replaceAll(path.sep,'/'),await fs.readFile(path.join(staticRoot,file))])));
     await page.route('http://netmap.test/**',async route=>{
       const url=new URL(route.request().url()),name=url.pathname;
       if(name==='/api/state'){
@@ -55,6 +68,10 @@ async function check(browserType, mobile=false) {
           a:{status:'up',addresses:[{target:'192.0.2.1',status:'up',checked_at:100,rtt_ms:1}]}},server_time:100,stale_after:45,
           monitor:{last_completed:100,running:true,duration:0,completed:0,targets:0},
           ...(map&&{account,map_id:map.id,personal:map.personal,access:account.admin||map.personal?'edit':'view'})}});
+      }
+      if(name==='/watch/navigation.json'||name==='/api/watch'){
+        watchRequests++;
+        return availableWatch?route.fulfill({json:availableWatch}):route.fulfill({status:503,body:'Fixture outage'});
       }
       if(name==='/api/maps'){
         if(route.request().method()==='GET')return route.fulfill({json:{maps}});
@@ -81,7 +98,15 @@ async function check(browserType, mobile=false) {
         return route.fulfill({json:{access:grant.access}});
       }
       if(name==='/api/map'){
-        if(rejectSave){rejectSave=false;return route.fulfill({status:409,json:{detail:'Test conflict'}});}
+        if(rejectSave){
+          if(rejectSave==='node'){
+            remoteRevisions++;
+            stored={...stored,revision:stored.revision+1,
+              nodes:stored.nodes.map(n=>n.id==='a'?{...n,notes:'New note from another window'}:n)};
+          }
+          rejectSave=false;
+          return route.fulfill({status:409,headers:{'X-Netmap-Error':'revision-conflict'},json:{detail:'Test conflict'}});
+        }
         const next=route.request().postDataJSON();
         assert.equal(next.revision,stored.revision);
         stored={...next,revision:next.revision+1};writes++;
@@ -132,12 +157,20 @@ async function check(browserType, mobile=false) {
             summary:measurement,points:[{...measurement,time:600},{...measurement,time:1200}]}]}});
       }
       const file=name==='/'?'index.html':/^\/static\/(?:[a-z0-9.]+|pwa\/manifest(?:\.en)?\.webmanifest)$/.test(name)?name.slice(8):null;
-      if(file)return route.fulfill({body:await fs.readFile(path.join(staticRoot,file)),
+      if(file&&assets.has(file))return route.fulfill({body:assets.get(file),
         headers:name==='/'?{'Content-Security-Policy':"default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'"}:{},
         contentType:file.endsWith('.js')?'application/javascript':file.endsWith('.css')?'text/css':
           file.endsWith('.webmanifest')?'application/manifest+json':'text/html'});
       return route.fulfill({status:404,body:'Not found'});
     });
+    const reloadMap=async selector=>{
+      const started=Date.now();
+      await page.reload({waitUntil:'domcontentloaded'});
+      await page.waitForFunction(()=>typeof loading!=='undefined'&&!loading);
+      await page.evaluate(async()=>{if(!online)await refresh();});
+      await page.locator(selector).first().waitFor();
+      return Date.now()-started;
+    };
     const selection=()=>page.locator('.map-node[aria-pressed="true"]').evaluateAll(nodes=>nodes.map(n=>n.dataset.id).sort());
     const point=(x,y)=>page.locator('#map').evaluate((svg,[x,y])=>{
       const p=new DOMPoint(x,y).matrixTransform(svg.getScreenCTM());return {x:p.x,y:p.y};
@@ -157,7 +190,7 @@ async function check(browserType, mobile=false) {
       await page.mouse.up();
     }
     const waitWrites=async count=>{
-      await page.waitForFunction(count=>graph?.revision===count+1&&!saving,count);
+      await page.waitForFunction(revision=>graph?.revision===revision&&!saving,count+1+remoteRevisions);
       assert.equal(writes,count);
     };
     await page.goto('http://netmap.test/');
@@ -241,7 +274,7 @@ async function check(browserType, mobile=false) {
     assert.equal(await page.locator('#history-target').inputValue(),'192.0.2.1');
     await page.locator('#history-dialog [data-close]').first().click();
     const arranged=await page.locator('.diagram .map-node').evaluateAll(nodes=>nodes.map(node=>node.getAttribute('transform')));
-    await page.reload();await page.locator('.diagram-address').first().waitFor();
+    await reloadMap('.diagram-address');
     assert.equal(await page.locator('#view-diagram').getAttribute('aria-pressed'),'true');
     assert.deepEqual(await page.locator('.diagram .map-node').evaluateAll(nodes=>nodes.map(node=>node.getAttribute('transform'))),arranged);
     const screenshotDir=process.env.NETMAP_BROWSER_OUTPUT_DIR;
@@ -255,15 +288,28 @@ async function check(browserType, mobile=false) {
     assert.deepEqual(stored,fixture());assert.equal(writes,0);
     // Invalid report URLs neither consume the ten visible slots nor inflate the remainder.
     await page.waitForFunction(()=>watchNavigationError);
-    const watchLinks=await page.evaluate(()=>{
-      const valid=Array.from({length:12},(_,i)=>({url:'/watch/2026-11-15.html#object-'+i.toString(16).padStart(16,'0'),day:'2026-11-15',start:1,end:2,sources:['check']}));
-      watchNavigation={identities:{'192.0.2.1':['test-router'],'router.example':['test-router']},objects:{'test-router':[{...valid[0],url:'javascript:alert(1)'},...valid]}};
-      drawWatchLinks(graph.nodes[0]);
-      const box=$('watch-links');
-      return {count:box.querySelectorAll('a').length,text:box.textContent};
+    const valid=Array.from({length:12},(_,i)=>({url:'/watch/2026-11-15.html#object-'+i.toString(16).padStart(16,'0'),
+      day:'2026-11-15',start:1,end:2,sources:['check']}));
+    availableWatch={version:1,identities:{'192.0.2.1':['test-router'],'router.example':['test-router']},
+      objects:{'test-router':[{...valid[0],url:'javascript:alert(1)'},...valid]}};
+    const beforeRetry=watchRequests;
+    await page.evaluate(async()=>{
+      watchRetryAt=0;
+      selectNode('a');
+      await Promise.all([loadWatchNavigation(),loadWatchNavigation()]);
     });
-    assert.equal(watchLinks.count,10);
-    assert.ok(watchLinks.text.includes('Ещё сводок: 2'));
+    assert.equal(watchRequests,beforeRetry+1);
+    const watchBox=page.locator('#watch-links');
+    assert.equal(await watchBox.locator('a').count(),10);
+    await watchBox.getByRole('button',{name:'Показать ещё (2)'}).click();
+    assert.equal(await watchBox.locator('a').count(),12);
+    const focused=await page.evaluate(()=>document.activeElement.getAttribute('href'));
+    assert.equal(focused,valid[10].url);
+    await page.evaluate(async()=>{await refresh();await refresh();});
+    assert.equal(await page.evaluate(()=>document.activeElement.getAttribute('href')),focused);
+    assert.equal(await watchBox.locator('a').count(),12);
+    await page.locator('#close-details').click();
+    availableWatch=null;
     const incidentSources=await page.evaluate(()=>{
       const row={day:'2026-11-15',url:'/watch/2026-11-15.html#object-0000000000000000',observed_from:0,observed_until:86400};
       const index=readWatchNavigation({version:2,identities:{},objects:{host:[
@@ -379,7 +425,7 @@ async function check(browserType, mobile=false) {
     await page.locator('#view-classic').click();
     assert.equal(await page.locator('#edit-layout').isDisabled(),false);
     assert.equal(writes,3);
-    await page.reload();await page.locator('.map-node').first().waitFor();
+    await reloadMap('.map-node');
     assert.equal(await page.locator('.map-node[data-id="b"]').getAttribute('transform'),`translate(${bx} ${by})`);
     assert.equal(await page.locator('#edge-layer .edge-path').first().getAttribute('d'),
       stored.edges[0].points.map(([x,y],i)=>`${i?'L':'M'}${x} ${y}`).join(' '));
@@ -419,7 +465,8 @@ async function check(browserType, mobile=false) {
     await page.locator('#node-netwatch').uncheck();
     rejectSave=true;
     await page.locator('#node-dialog button[type="submit"]').click();
-    await page.locator('#toast').filter({hasText:'Test conflict'}).waitFor();
+    await page.locator('#node-dialog').getByRole('alert').filter({hasText:'Проверьте изменения'}).waitFor();
+    assert.match(await page.locator('#node-dialog').ariaSnapshot(),/Проверьте изменения/);
     assert.equal(await page.locator('#node-dialog').isVisible(),true);
     assert.equal(await page.locator('#node-name').inputValue(),'New router');
     assert.deepEqual(stored,beforeDuplicate);
@@ -435,13 +482,21 @@ async function check(browserType, mobile=false) {
     assert.equal(await page.locator('#detail-name').textContent(),copy.name);
     assert.equal(await page.locator('#detail-status').textContent(),'Ещё не проверен');
     assert.equal(await page.locator('#detail-netwatch').textContent(),'Netwatch выключен');
-    await page.reload();await page.locator(`.map-node[data-id="${copy.id}"]`).waitFor();
+    await reloadMap(`.map-node[data-id="${copy.id}"]`);
     await clickNode('a',null,mobile);await page.locator('#edit-node').click();
     assert.equal(await page.locator('#node-name').inputValue(),original.name);
     assert.equal(await page.locator('#delete-node').isVisible(),true);
     await page.locator('#node-name').fill('Original renamed');
-    await page.locator('#node-dialog button[type="submit"]').click();await waitWrites(5);
-    assert.deepEqual(stored.nodes[0],{...original,name:'Original renamed',netwatch:true});
+    await page.locator('.address-input').nth(1).fill('192.0.2.1');
+    await page.locator('#node-dialog button[type="submit"]').click();
+    await page.locator('#node-dialog').getByRole('alert').filter({hasText:'обозначают одну цель'}).waitFor();
+    await page.locator('.address-input').nth(1).fill('router.example');
+    rejectSave='node';
+    await page.locator('#node-dialog button[type="submit"]').click();
+    await page.locator('#node-conflict').getByText('Стало — New note from another window').waitFor();
+    assert.equal(await page.locator('#node-notes').inputValue(),original.notes);
+    await page.locator('#node-dialog').getByRole('button',{name:'Подтвердить сохранение'}).click();await waitWrites(5);
+    assert.deepEqual(stored.nodes[0],{...original,name:'Original renamed',notes:'New note from another window',netwatch:true});
     assert.deepEqual(stored.nodes.at(-1),copy);
     await page.locator('#add-node').click();
     assert.equal(await page.locator('#node-name').inputValue(),'');
@@ -515,7 +570,7 @@ async function check(browserType, mobile=false) {
     await minutes.fill('3');
     await page.locator('#settings-dialog').getByRole('button',{name:'Сохранить'}).click();
     await waitWrites(9);
-    await page.reload();await page.locator('.map-node').first().waitFor();
+    await reloadMap('.map-node');
     await page.locator('#settings-button').click();
     assert.equal(await recipient.inputValue(),'alerts+map@example.org');
     assert.equal(await minutes.inputValue(),'3');
@@ -637,8 +692,7 @@ async function check(browserType, mobile=false) {
     for (const site of Object.keys(firstOf)) if (site!=='Core') dense.edges.push({id:`up-${site}`,from_id:firstOf[site],to_id:firstOf.Core,points:[],label:'uplink',color:'#3b82f6'});
     dense.edges.push({id:'loose',from_id:firstOf.North,to_id:null,points:[[100,100],[140,140]],label:'',color:'#7894a5'});
     stored = dense;
-    await page.reload();
-    await page.locator('.diagram .map-node').first().waitFor();
+    const firstLoad=await reloadMap('.diagram .map-node');
     const separate=(a,b)=>a[2]<=b[0]||b[2]<=a[0]||a[3]<=b[1]||b[3]<=a[1];
     const diagramBoxes=()=>page.locator('.diagram .map-node').evaluateAll(nodes=>nodes.map(node=>{
       const box=node.getBBox(), {e:x,f:y}=node.transform.baseVal.getItem(0).matrix;
@@ -658,8 +712,8 @@ async function check(browserType, mobile=false) {
     assert.equal(await page.locator('#site-layer .diagram-site').count(),6);
     assert.equal(await page.locator('#edge-layer > g').count(),dense.edges.filter(edge=>edge.from_id&&edge.to_id).length);
     if(screenshotDir)await page.screenshot({path:path.join(screenshotDir,`${browserType.name()}-${mobile?'touch':'desktop'}-diagram-dense.png`)});
-    await page.reload();
-    await page.locator('.diagram .map-node').first().waitFor();
+    const secondLoad=await reloadMap('.diagram .map-node');
+    console.log(`  dense map reloads: ${firstLoad} ms, ${secondLoad} ms`);
     assert.deepEqual(await diagramBoxes(),placed);
     const layoutTime=await page.evaluate(()=>{
       const nodes=Array.from({length:500},(_,i)=>({id:`p${i}`,name:`Perf node ${i}`,kind:'Server',site:`Site ${i%8}`,
@@ -670,6 +724,7 @@ async function check(browserType, mobile=false) {
     console.log(`  diagram layout of 500 nodes: ${Math.round(layoutTime)} ms`);
     assert.ok(layoutTime<1500,`diagram layout took ${layoutTime} ms`);
     for (const {name,problems,time,used} of await page.evaluate(checkDiagramQuality)) {
+      if(name==='many-singles')console.log(`  many-singles layout: ${time} ms`);
       assert.deepEqual(problems,[],`diagram rules broken on the "${name}" map (${time} ms, ${used}% filled)`);
     }
     await page.locator('#view-classic').click();
@@ -730,14 +785,39 @@ async function check(browserType, mobile=false) {
     assert.deepEqual(errors,[]);
     console.log(`${browserType.name()} ${mobile?'390px touch':'1366px'}: layout, appearance, settings and current map access OK`);
     await context.close();
-  } finally {await browser.close();}
+    passed=true;
+    console.log(`  ${label} scenario: ${Date.now()-started} ms`);
+  } catch(error) {
+    console.error(label, error);
+    throw error;
+  } finally {
+    clearTimeout(deadline);
+    // Playwright's process-exit handler cleans up if its browser stops answering during close.
+    const closing=setTimeout(()=>{
+      console.warn(`Browser close timed out for ${label}; cleaning up the test process`);
+      process.exit(passed?0:1);
+    },10000);
+    try{await browser?.close();}finally{clearTimeout(closing);}
+  }
 }
 (async()=>{
+  const browsers={firefox,chromium,webkit};
   const names=(process.argv[3]||'firefox,chromium,webkit').split(',');
-  assert.ok(names.every(name=>['firefox','chromium','webkit'].includes(name)));
-  const results=await Promise.allSettled([firefox,chromium,webkit].filter(type=>names.includes(type.name())).map(async type=>{
-    await check(type);
-    if(type!==firefox)await check(type,true);
-  }));
-  for(const result of results)if(result.status==='rejected')throw result.reason;
+  assert.ok(names.every(name=>Object.hasOwn(browsers,name)));
+  const viewport=process.argv[4];
+  if(viewport){
+    assert.ok(names.length===1&&['desktop','touch'].includes(viewport));
+    await check(browsers[names[0]],viewport==='touch');
+    return;
+  }
+  // Start one Playwright driver at a time with a fresh process for each viewport.
+  for(const name of names){
+    for(const viewport of name==='firefox'?['desktop']:['desktop','touch']){
+      await new Promise((resolve,reject)=>{
+        const child=spawn(process.execPath,[__filename,playwrightPath,name,viewport],{stdio:'inherit'});
+        child.once('error',reject);
+        child.once('exit',code=>code===0?resolve():reject(new Error(`${name} ${viewport} failed (${code})`)));
+      });
+    }
+  }
 })().catch(error=>{console.error(error);process.exitCode=1;});

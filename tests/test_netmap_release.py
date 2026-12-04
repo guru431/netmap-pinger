@@ -129,3 +129,79 @@ def test_verify_waits_for_progress_and_checks_first_completed_cycle(tmp_path, mo
     monkeypatch.setattr(release, "command", lambda *args: b'{"ready":false,"status":"ping_error"}')
     with pytest.raises(RuntimeError, match="ping_error"):
         release.verify(args, tmp_path)
+
+
+def test_unreadable_candidate_is_saved_and_original_database_restored(deployment, monkeypatch):
+    args, current, previous, candidate = deployment
+    original = release.database_schema(args.database)
+    monkeypatch.setattr(release, "preflight", lambda *args: {
+        "before": original, "after": original, "guarded": True,
+    })
+    starts = []
+
+    def service(*command):
+        if command[1] == "start":
+            starts.append(current.resolve())
+            if starts[-1] == candidate:
+                args.database.write_bytes(b"damaged database")
+
+    def verify(args, path):
+        if path == candidate:
+            raise RuntimeError("failed acceptance")
+        with closing(sqlite3.connect(args.database)) as conn:
+            assert conn.execute("SELECT * FROM state").fetchall() == [(42,)]
+
+    monkeypatch.setattr(release, "command", service)
+    monkeypatch.setattr(release, "verify", verify)
+    with pytest.raises(RuntimeError, match="failed acceptance"):
+        release.deploy(args)
+    assert starts == [candidate, previous]
+    assert not Path(str(args.database) + ".deploying").exists()
+    report, = args.backup_dir.glob("*.json")
+    result = json.loads(report.read_text())
+    assert result["result"] == "rolled_back"
+    assert (args.backup_dir / result["candidate_backup"] / args.database.name).read_bytes() == b"damaged database"
+
+
+def test_repeating_active_release_requires_clear_guard(deployment, monkeypatch):
+    args, _, previous, _ = deployment
+    monkeypatch.setattr(release, "stage_release", lambda *_: previous)
+    monkeypatch.setattr(release, "verify", lambda *_: pytest.fail("guarded release reported as verified"))
+    guard = Path(str(args.database) + ".deploying")
+    guard.touch()
+    with pytest.raises(RuntimeError, match="still guarded"):
+        release.deploy(args)
+    assert guard.exists()
+
+
+def test_repeating_active_release_validates_requested_environment(deployment, monkeypatch):
+    args, _, previous, _ = deployment
+    args.venv = args.root / "other-venv"
+    monkeypatch.setattr(release, "stage_release", lambda *_: previous)
+    monkeypatch.setattr(release, "verify", lambda *_: pytest.fail("environment requirement bypassed"))
+    with pytest.raises(RuntimeError, match="requires the service"):
+        release.deploy(args)
+
+
+def test_failed_first_install_reports_stopped_service(deployment, monkeypatch):
+    args, _, _, _ = deployment
+    schema = release.database_schema(args.database)
+    monkeypatch.setattr(Path, "is_symlink", lambda path: False)
+    monkeypatch.setattr(release, "activate", lambda link, target: link.touch())
+    monkeypatch.setattr(release, "preflight", lambda *_: {"before": schema, "after": schema, "guarded": True})
+    commands = []
+    monkeypatch.setattr(release, "command", lambda *command: commands.append(command[1]))
+
+    def rejected(*_):
+        raise RuntimeError("acceptance failed")
+
+    monkeypatch.setattr(release, "verify", rejected)
+    with pytest.raises(RuntimeError, match="acceptance failed"):
+        release.deploy(args)
+    assert commands == ["stop", "start", "stop"]
+    assert not (args.root / "current").exists()
+    assert not Path(str(args.database) + ".deploying").exists()
+    report, = args.backup_dir.glob("*.json")
+    result = json.loads(report.read_text())
+    assert result["result"] == "first_install_failed" and result["service_state"] == "stopped"
+    assert "previous unit" in result["recovery"]

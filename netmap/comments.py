@@ -6,7 +6,7 @@ import ipaddress
 import json
 from pathlib import Path
 
-from .enrichment_files import atomic_text, distinct_paths
+from .enrichment_files import distinct_paths, publish_pair
 from .inventory import IP_FIELDS, explicit_site, ip_value, match, records, target_sites, values
 from .model import Graph
 
@@ -103,8 +103,8 @@ def main():
     network = yaml.safe_load(args.network.read_text(encoding="utf-8-sig"))
     graph = Graph.model_validate_json(args.map.read_text(encoding="utf-8-sig"))
     updated, report = annotate(graph, network)
-    atomic_text(args.output, updated.model_dump_json(indent=2))
-    atomic_text(args.report, json.dumps(report, ensure_ascii=False, indent=2))
+    publish_pair((args.output, updated.model_dump_json(indent=2)),
+                 (args.report, json.dumps(report, ensure_ascii=False, indent=2)))
     print(f"Nodes: {len(updated.nodes)}, added address comments: {report['added']}")
 
 

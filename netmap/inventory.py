@@ -11,7 +11,7 @@ import json
 import re
 from pathlib import Path
 
-from .enrichment_files import atomic_text, distinct_paths
+from .enrichment_files import distinct_paths, publish_pair
 from .model import Graph, address
 
 SECTIONS = ("routers", "servers-windows", "servers-windows-srv", "servers-windows-hnm",
@@ -122,6 +122,10 @@ def match(node, candidates: list[dict]) -> dict | None:
 
 def enrich(graph: Graph, network: dict, dns: dict) -> tuple[Graph, dict]:
     updated = graph.model_copy(deep=True)
+    normalized_dns = {}
+    for key, answers in dns.items():
+        for alias in names(key):
+            normalized_dns.setdefault(alias, set()).update(ip for value in answers if (ip := ip_value(value)))
     candidates = records(network)
     ip_owners, name_owners = {}, {}
     for candidate in candidates:
@@ -152,7 +156,7 @@ def enrich(graph: Graph, network: dict, dns: dict) -> tuple[Graph, dict]:
         domain_probe = not record and node.addresses and not any(ip_value(a) for a in node.addresses)
         if domain_probe:
             for alias in node.addresses:
-                owned.update(ip for value in dns.get(alias, []) if (ip := ip_value(value)))
+                owned.update(normalized_dns.get(alias, ()))
             proposed.extend(sorted(owned))
         if not record:
             owned.update(ip for a in node.addresses if (ip := ip_value(a)))
@@ -168,8 +172,7 @@ def enrich(graph: Graph, network: dict, dns: dict) -> tuple[Graph, dict]:
             matched_owners.setdefault(ip, set()).add(node.id)
     records_by_node = {node.id: identity(record) for node, record, _ in prepared if record}
     aliases_by_node, ambiguous_dns = {}, []
-    for alias, answers in sorted(dns.items()):
-        resolved = {ip for value in answers if (ip := ip_value(value))}
+    for alias, resolved in sorted(normalized_dns.items()):
         nodes = {node_id for ip in resolved for node_id in matched_owners.get(ip, ())}
         inventory_owners = {owner for ip in resolved for owner in ip_owners.get(ip, ())}
         declared = name_owners.get(alias, set())
@@ -213,8 +216,8 @@ def main():
     graph = Graph.model_validate_json(args.map.read_text(encoding="utf-8-sig"))
     dns = json.loads(args.dns.read_text(encoding="utf-8-sig"))
     updated, report = enrich(graph, network, dns)
-    atomic_text(args.output, updated.model_dump_json(indent=2))
-    atomic_text(args.report, json.dumps(report, ensure_ascii=False, indent=2))
+    publish_pair((args.output, updated.model_dump_json(indent=2)),
+                 (args.report, json.dumps(report, ensure_ascii=False, indent=2)))
     print(json.dumps({"nodes": len(updated.nodes), "before": report["before"],
                       "after": report["after"], "changed_nodes": len(report["changed_nodes"])}))
 

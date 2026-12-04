@@ -1,9 +1,12 @@
 """Authentication, authorization and persistence across Netmap maps."""
+import asyncio
 from contextlib import closing
+import threading
 import sqlite3
 from types import SimpleNamespace
 
 import bcrypt
+import httpx
 from fastapi.testclient import TestClient
 import pytest
 
@@ -120,7 +123,7 @@ def test_personal_map_and_measurements_are_private_even_from_admin(managed_db, m
             monitor.clock = lambda: NOW
         assert client.get(f"/api/export{path}", headers=admin).status_code == 404
         assert client.get("/api/maps", headers=admin).json()["maps"] == [
-            {"id": 1, "personal": False, "name": "Original map", "access": "edit"},
+            {"id": 1, "personal": False, "archived": False, "name": "Original map", "access": "edit"},
         ]
         for headers, suffix, status, name, received in (
             (admin, "?map_id=1", "up", "Original node", 1), (owner, path, "down", "Private node", 0),
@@ -324,3 +327,152 @@ def test_direct_external_binding_requires_explicit_accounts(monkeypatch, tmp_pat
     with TestClient(calls[0][0], base_url="https://testserver") as client:
         assert calls[0][1]["host"] == "0.0.0.0"
         assert client.get("/api/state").status_code == 401
+
+
+@pytest.mark.parametrize("endpoint", ["login", "account/password"])
+def test_failed_password_budget_reserves_overlapping_checks(managed_db, monkeypatch, endpoint):
+    app = create_app(managed_db, monitoring=False)
+    done = threading.Event()
+
+    def delayed_failure(*_args):
+        assert done.wait(timeout=2)
+        return None
+
+    async def scenario():
+        async with app.router.lifespan_context(app):
+            state = app.state
+            state.password_workers = access.PasswordWorkers(1, 10)
+            admin = state.accounts.user("admin")
+            cookie = state.accounts.start_session(admin, NOW)
+            headers = REQUEST | {"Cookie": f"{access.COOKIE}={cookie}"}
+            body = ({"username": "admin", "password": "no"} if endpoint == "login" else
+                    {"current": "no", "replacement": "synthetic-replacement"})
+            limit = state.login_attempts if endpoint == "login" else state.password_attempts
+            workers = state.login_workers if endpoint == "login" else state.password_workers
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
+                                         base_url="https://testserver") as client:
+                tasks = [asyncio.create_task(client.post(f"/api/{endpoint}", headers=headers, json=body))
+                         for _ in range(5)]
+                try:
+                    async with asyncio.timeout(1):
+                        while workers.pending < 5:
+                            await asyncio.sleep(0)
+                    assert limit.pending[("pair", "127.0.0.1", "admin")] == 5
+                    response = await client.post(f"/api/{endpoint}", headers=headers, json=body)
+                    assert response.status_code == 429
+                    assert "через минуту" in response.json()["detail"]
+                finally:
+                    done.set()
+                    responses = await asyncio.gather(*tasks)
+                assert [r.status_code for r in responses] == [401 if endpoint == "login" else 400] * 5
+
+    monkeypatch.setattr(access, "verify_password", delayed_failure)
+    monkeypatch.setattr(access, "password_replacement", delayed_failure)
+    asyncio.run(scenario())
+
+
+def test_initial_probe_policy_is_saved_with_personal_map(managed_db):
+    with TestClient(create_app(managed_db, monitoring=False), base_url="https://testserver") as client:
+        admin = sign_in(client, "admin")
+        create_user(client, admin, "owner")
+        owner = sign_in(client, "owner")
+        defaults = "/api/admin/personal-probe-policy"
+        assert client.get(defaults, headers=owner).status_code == 403
+        assert client.put(defaults, headers=admin, json={
+            "networks": ["::ffff:192.0.2.0/120", "192.0.2.0/24", "2001:db8::/32"]
+        }).json() == {"networks": ["192.0.2.0/24", "2001:db8::/32"]}
+        personal = client.post("/api/maps", headers=owner, json={"name": "Private"}).json()["id"]
+        monitor = client.app.state.monitors[personal]
+        assert all(monitor.permits(target) for target in ["::ffff:192.0.2.1", "192.0.2.1", "2001:db8::1"])
+        assert all(not monitor.permits(target) for target in ["::ffff:192.0.3.1", "2001:db9::1"])
+        assert client.put(defaults, headers=admin, json={"networks": []}).status_code == 200
+        assert monitor.permits("192.0.2.1")
+        second = client.post("/api/maps", headers=owner, json={"name": "Blocked"}).json()["id"]
+        assert not client.app.state.monitors[second].permits("192.0.2.1")
+        policy = f"/api/admin/maps/{personal}/probe-policy"
+        assert client.put(policy, headers=admin, json={"networks": None}).status_code == 200
+        assert monitor.permits("192.0.3.1")
+
+
+def test_over_quota_owner_can_regain_access_transfer_and_reduce_load(managed_db, monkeypatch):
+    monkeypatch.setattr(accounts, "PERSONAL_TARGETS", 1)
+    with closing(Store(managed_db)) as store:
+        directory = accounts.Accounts(store.conn)
+        digest = accounts.hash_password(PASSWORD.encode())
+        owner_id = directory.create_user("owner", digest)
+        recipient_id = directory.create_user("recipient", digest)
+        personal = directory.create_map("Legacy", owner_id)
+        store.for_map(personal).save(Graph(name="Legacy", nodes=[
+            Node(id="legacy", name="Legacy", x=0, y=0, addresses=[TARGET, "192.0.2.8"])]))
+    with TestClient(create_app(managed_db, monitoring=False), base_url="https://testserver") as client:
+        admin = sign_in(client, "admin")
+        state = f"/api/admin/users/{owner_id}/state"
+        suffix = f"?map_id={personal}"
+        assert client.put(state, headers=admin, json={"disabled": True}).status_code == 200
+        assert client.put(state, headers=admin, json={"disabled": False}).status_code == 200
+        owner = sign_in(client, "owner")
+        assert client.get("/api/state" + suffix, headers=owner).json()["monitoring_paused"] == "quota"
+        assert client.post("/api/poll" + suffix, headers=owner).status_code == 409
+        assert client.put(state, headers=admin, json={"disabled": True, "transfer_to": recipient_id}).status_code == 200
+        assert client.get("/api/state" + suffix, headers=owner).status_code == 401
+        recipient = sign_in(client, "recipient")
+        data = client.get("/api/state" + suffix, headers=recipient).json()
+        assert data["monitoring_paused"] == "quota"
+        data["graph"]["nodes"][0]["addresses"].pop()
+        assert client.put("/api/map" + suffix, headers=recipient, json=data["graph"]).status_code == 200
+        assert client.get("/api/state" + suffix, headers=recipient).json()["monitoring_paused"] is None
+        assert client.post("/api/poll" + suffix, headers=recipient).status_code == 200
+
+
+def test_archived_map_frees_slot_and_stays_private_and_editable(managed_db, monkeypatch):
+    monkeypatch.setattr(accounts, "PERSONAL_MAPS", 1)
+    with TestClient(create_app(managed_db, monitoring=False), base_url="https://testserver") as client:
+        admin = sign_in(client, "admin")
+        create_user(client, admin, "owner")
+        owner = sign_in(client, "owner")
+        personal = client.post("/api/maps", headers=owner, json={"name": "Private"}).json()["id"]
+        path = f"/api/maps/{personal}/archive"
+        suffix = f"?map_id={personal}"
+        assert client.put(path, headers=admin, json={"archived": True}).status_code == 404
+        assert client.put(path, headers=owner, json={"archived": True}).status_code == 200
+        assert client.get("/api/maps", headers=owner).json()["maps"][0]["archived"]
+        assert client.get("/api/state" + suffix, headers=owner).json()["monitoring_paused"] == "archived"
+        assert client.get("/api/history" + suffix, headers=owner).status_code == 200
+        assert client.post("/api/poll" + suffix, headers=owner).status_code == 409
+        second = client.post("/api/maps", headers=owner, json={"name": "New"}).json()["id"]
+        assert client.put(path, headers=owner, json={"archived": False}).status_code == 409
+        assert client.put(f"/api/maps/{second}/archive", headers=owner, json={"archived": True}).status_code == 200
+        assert client.put(path, headers=owner, json={"archived": False}).status_code == 200
+        assert client.get("/api/state" + suffix, headers=owner).json()["monitoring_paused"] is None
+
+
+def test_netwatch_readiness_does_not_disclose_recipient(managed_db):
+    with TestClient(create_app(managed_db, monitoring=False), base_url="https://testserver") as client:
+        admin = sign_in(client, "admin")
+        graph = client.get("/api/state", headers=admin).json()["graph"]
+        graph["settings"]["netwatch_recipient"] = "test@example.test"
+        assert client.put("/api/map", headers=admin, json=graph).status_code == 200
+        client.app.state.monitor.netwatch_mail = True
+        assert client.get("/api/state", headers=admin).json()["netwatch_ready"]
+        for role in ("view", "edit"):
+            ident = create_user(client, admin, role)
+            assert client.put("/api/admin/maps/1/access", headers=admin, json={
+                "kind": "user", "principal_id": ident, "access": role
+            }).status_code == 200
+            state = client.get("/api/state", headers=sign_in(client, role)).json()
+            assert state["netwatch_ready"] and state["graph"]["settings"]["netwatch_recipient"] == ""
+
+
+def test_audit_omits_repeated_removal_of_access_and_membership(managed_db):
+    with closing(Store(managed_db)) as store:
+        directory = accounts.Accounts(store.conn)
+        admin = directory.user("admin")
+        user = directory.create_user("viewer", "fixture")
+        group = directory.create_group("Viewers")
+        directory.grant(1, "user", user, 1, actor=admin)
+        directory.membership(group, user, True, actor=admin)
+        for _ in range(2):
+            directory.grant(1, "user", user, None, actor=admin)
+            directory.membership(group, user, False, actor=admin)
+        assert [row["action"] for row in directory.audit_entries()] == [
+            "group_member_removed", "grant_user_revoke", "group_member_added", "grant_user_view"]

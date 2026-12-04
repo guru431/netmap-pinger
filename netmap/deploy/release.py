@@ -7,6 +7,8 @@ import json
 import os
 import re
 import shlex
+import shutil
+import stat
 import sqlite3
 import subprocess
 import sys
@@ -69,6 +71,36 @@ def backup_database(database, backup_dir, label="before"):
         temporary.rename(backup)
     print(f"Verified SQLite backup: {backup}", flush=True)
     return backup
+
+
+def database_files(database):
+    return [database.with_name(database.name + suffix) for suffix in ("", "-wal", "-shm", "-journal")]
+
+
+def preserve_unreadable(database, backup_dir):
+    with tempfile.TemporaryDirectory(dir=backup_dir) as scratch:
+        staging = Path(scratch) / "candidate"
+        staging.mkdir(mode=0o700)
+        for file in database_files(database):
+            if file.exists():
+                preserved = staging / file.name
+                shutil.copyfile(file, preserved)
+                preserved.chmod(0o600)
+        target = backup_dir / f"netmap-unreadable-candidate-{time.time_ns()}"
+        staging.rename(target)
+    return target
+
+
+def restore_database(backup, database, permissions):
+    with tempfile.TemporaryDirectory(dir=database.parent) as scratch:
+        restored = Path(scratch) / database.name
+        copy_database(backup, restored)
+        if hasattr(os, "chown"):
+            os.chown(restored, permissions.st_uid, permissions.st_gid)
+        restored.chmod(stat.S_IMODE(permissions.st_mode))
+        for sidecar in database_files(database)[1:]:
+            sidecar.unlink(missing_ok=True)
+        restored.replace(database)
 
 
 def database_schema(database):
@@ -201,9 +233,12 @@ def save_report(args, release, report):
 
 def deploy(args):
     current = args.root / "current"
+    guard = Path(str(args.database) + ".deploying")
+    if guard.exists():
+        raise RuntimeError(f"Previous deployment is still guarded: {guard}. Check its report and recover the service.")
     release = stage_release(args.root, args.sha)
     previous = current.resolve(strict=True) if current.is_symlink() else None
-    if previous == release:
+    if previous == release and args.venv is None:
         verify(args, release)
         return
     if current.exists() and previous is None:
@@ -215,6 +250,9 @@ def deploy(args):
         if not venv_link.is_symlink() or python != venv_link / "bin/python":
             raise RuntimeError("--venv requires the service to use the root/venv symlink")
         previous_venv = venv_link.resolve(strict=True)
+        if previous == release and args.venv == previous_venv:
+            verify(args, release)
+            return
         python = args.venv / "bin/python"
     try:
         schema = preflight(args, release, python, args.database)
@@ -228,14 +266,12 @@ def deploy(args):
         raise RuntimeError("Candidate changes SQLite schema and cannot block edits during verification")
 
     socket_unit = args.socket_unit
-    guard = Path(str(args.database) + ".deploying")
-    if guard.exists():
-        raise RuntimeError(f"Previous deployment is still guarded: {guard}")
     guard.touch(mode=0o644, exist_ok=False)
     backup = None
     changed = False
     try:
         command("systemctl", "stop", args.service, socket_unit)
+        permissions = args.database.stat()
         backup = backup_database(args.database, args.backup_dir)
         report["backup"] = backup.name
         if database_schema(backup) != schema["before"]:
@@ -251,22 +287,38 @@ def deploy(args):
         report["result"] = "rollback_failed"
         try:
             command("systemctl", "stop", args.service, socket_unit)
-            if changed and database_schema(args.database) != schema["before"]:
-                failed = backup_database(args.database, args.backup_dir, label="failed-candidate")
-                report["candidate_backup"] = failed.name
-                copy_database(backup, args.database)
+            if changed:
+                try:
+                    candidate_schema = database_schema(args.database)
+                except (sqlite3.Error, OSError):
+                    candidate_schema = None
+                if candidate_schema != schema["before"]:
+                    if candidate_schema is None:
+                        failed = preserve_unreadable(args.database, args.backup_dir)
+                    else:
+                        try:
+                            failed = backup_database(args.database, args.backup_dir, label="failed-candidate")
+                        except (sqlite3.Error, RuntimeError):
+                            failed = preserve_unreadable(args.database, args.backup_dir)
+                    report["candidate_backup"] = failed.name
+                    restore_database(backup, args.database, permissions)
             if previous_venv is not None:
                 activate(venv_link, previous_venv)
             if previous is None:
                 if changed:
                     current.unlink()
+                report.update(result="first_install_failed", service_state="stopped",
+                              recovery="For a migration, restore the previous unit or drop-in and start the service.")
             else:
                 activate(current, previous)
                 command("systemctl", "start", socket_unit, args.service)
                 verify(args, previous)
-            report["result"] = "rolled_back"
+                report["result"] = "rolled_back"
+        except BaseException as exc:
+            report["rollback_error"] = str(exc)
+            raise
         finally:
-            if report["result"] == "rolled_back":
+            if report["result"] in {"rolled_back", "first_install_failed"}:
                 guard.unlink()
             save_report(args, release, report)
         raise

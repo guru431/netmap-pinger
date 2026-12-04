@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import asyncio
+from collections import Counter
+from functools import partial
 from ipaddress import ip_address, ip_network
 import json
 import sqlite3
@@ -57,8 +59,31 @@ class AccountState(BaseModel):
     transfer_to: int | None = Field(default=None, ge=1, le=MAX_ID)
 
 
+class ArchiveRequest(BaseModel):
+    archived: bool
+
+
 class ProbePolicy(BaseModel):
     networks: list[Annotated[str, StringConstraints(max_length=60)]] | None = Field(max_length=100)
+
+
+def probe_network(value):
+    network = ip_network(value.strip(), strict=True)
+    mapped = getattr(network.network_address, "ipv4_mapped", None)
+    if mapped is not None and network.prefixlen >= 96:
+        return ip_network((mapped, network.prefixlen - 96))
+    return network
+
+
+def parse_policy(networks):
+    try:
+        return None if networks is None else tuple(dict.fromkeys(map(probe_network, networks)))
+    except ValueError:
+        raise HTTPException(422, "Укажите адреса или сети в формате CIDR") from None
+
+
+def policy_payload(networks):
+    return {"networks": [str(network) for network in networks] if networks is not None else None}
 
 
 class PrivateValidationRoute(APIRoute):
@@ -86,11 +111,12 @@ router = APIRouter(prefix="/api", route_class=PrivateValidationRoute)
 
 
 class LoginAttempts:
-    """Track failed checks in a bounded window."""
+    """Track failed and in-flight checks independently."""
 
     def __init__(self, *, source_limit=60, account_limit=10):
         self.window = 0
-        self.counts = {}
+        self.counts = Counter()
+        self.pending = Counter()
         self.source_limit, self.account_limit = source_limit, account_limit
 
     def _refresh(self):
@@ -101,17 +127,29 @@ class LoginAttempts:
 
     def check(self, source, username=None):
         self._refresh()
-        if (self.counts.get(("source", source), 0) >= self.source_limit
-                or (username is not None and self.counts.get(("user", username), 0) >= self.account_limit)
-                or (username is not None and self.counts.get(("pair", source, username), 0) >= 5)):
+        limits = [(("source", source), self.source_limit)]
+        if username is not None:
+            limits.extend([(("user", username), self.account_limit), (("pair", source, username), 5)])
+        if any(self.counts[key] + self.pending[key] >= limit for key, limit in limits):
             raise HTTPException(429, "Слишком много попыток. Повторите через минуту.")
 
-    def failed(self, source, username):
-        self._refresh()
-        for key in (("source", source), ("user", username), ("pair", source, username)):
-            if key not in self.counts and len(self.counts) >= 4096:
-                self.counts.pop(next(iter(self.counts)))
-            self.counts[key] = self.counts.get(key, 0) + 1
+    def reserve(self, source, username):
+        self.check(source, username)
+        keys = (("source", source), ("user", username), ("pair", source, username))
+        self.pending.update(keys)
+
+        def finish(result):
+            self._refresh()
+            for key in keys:
+                self.pending[key] -= 1
+                if not self.pending[key]:
+                    del self.pending[key]
+                if not result:
+                    if key not in self.counts and len(self.counts) >= 4096:
+                        self.counts.pop(next(iter(self.counts)))
+                    self.counts[key] += 1
+
+        return finish
 
 
 class PasswordWorkers:
@@ -119,17 +157,22 @@ class PasswordWorkers:
         self.slots = asyncio.Semaphore(workers)
         self.limit, self.pending = workers + queue, 0
 
-    async def run(self, function, *args):
+    async def run(self, function, *args, reserve=None):
         if self.pending >= self.limit:
             raise HTTPException(429, "Слишком много одновременных запросов. Повторите позже.")
+        finish = reserve() if reserve is not None else None
         self.pending += 1
 
         async def work():
+            result = None
             try:
                 async with self.slots:
-                    return await asyncio.to_thread(function, *args)
+                    result = await asyncio.to_thread(function, *args)
+                    return result
             finally:
                 self.pending -= 1
+                if finish is not None:
+                    finish(result)
 
         # A disconnected client must not release a slot while the thread still hashes.
         task = asyncio.create_task(work())
@@ -201,13 +244,14 @@ async def login(body: AccountRequest, request: Request):
     password = valid_password(body.password)
     client, username = client_address(request), body.username.lower()
     attempts = request.app.state.login_attempts
-    attempts.check(client, username)
     user = accounts.user(body.username)
+    if user is not None and user["disabled"]:
+        user = None
     verified = await request.app.state.login_workers.run(
-        verify_password, password, user["password_hash"] if user else FAKE_HASH)
+        verify_password, password, user["password_hash"] if user else FAKE_HASH,
+        reserve=partial(attempts.reserve, client, username))
     token = accounts.start_session(user, time.time()) if user and verified else None
     if token is None:
-        attempts.failed(client, username)
         raise HTTPException(401, "Неверный логин или пароль")
     accounts.end_session(request.cookies.get(COOKIE))
     response = JSONResponse({"signed_in": True})
@@ -233,11 +277,10 @@ async def change_password(body: PasswordRequest, request: Request):
         raise HTTPException(400, "Введите другой пароль длиной не менее 12 символов")
     client = client_address(request)
     attempts = request.app.state.password_attempts
-    attempts.check(client, user["username"])
     digest = await request.app.state.password_workers.run(
-        password_replacement, current, replacement, user["password_hash"])
+        password_replacement, current, replacement, user["password_hash"],
+        reserve=partial(attempts.reserve, client, user["username"]))
     if digest is None:
-        attempts.failed(client, user["username"])
         raise HTTPException(400, "Текущий пароль неверен")
     if not request.app.state.accounts.change_password(user, digest):
         raise HTTPException(409, "Пароль уже изменён. Войдите снова.")
@@ -247,7 +290,8 @@ async def change_password(body: PasswordRequest, request: Request):
 @router.get("/maps")
 async def list_maps(request: Request):
     user = require_user(request)
-    return {"maps": [dict(row) | {"access": LEVELS[row["access"]], "personal": bool(row["personal"])}
+    return {"maps": [dict(row) | {"access": LEVELS[row["access"]], "personal": bool(row["personal"]),
+                                  "archived": bool(row["archived"])}
                      for row in request.app.state.accounts.map_access(user, names=True)]}
 
 
@@ -260,8 +304,22 @@ async def create_map(body: MapRequest, request: Request):
         map_id = request.app.state.accounts.create_map(body.name, user["id"] if body.personal else None, user)
     except QuotaExceeded as exc:
         raise HTTPException(409, str(exc)) from None
-    request.app.state.start_monitor(map_id)
+    request.app.state.load_policy(map_id)
+    request.app.state.sync_monitors()
     return {"id": map_id}
+
+
+@router.put("/maps/{map_id}/archive")
+async def archive_map(map_id: Identifier, body: ArchiveRequest, request: Request):
+    user = require_user(request)
+    try:
+        request.app.state.accounts.set_archived(user, map_id, body.archived)
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from None
+    except QuotaExceeded as exc:
+        raise HTTPException(409, str(exc)) from None
+    request.app.state.sync_monitors()
+    return {"archived": body.archived}
 
 
 @router.get("/admin/directory")
@@ -340,13 +398,25 @@ async def grant(map_id: Identifier, body: GrantRequest, request: Request):
     return {"access": body.access}
 
 
+@router.get("/admin/personal-probe-policy")
+async def default_policy(request: Request):
+    return {"networks": require_admin(request).default_probe_policy()}
+
+
+@router.put("/admin/personal-probe-policy")
+async def save_default_policy(body: ProbePolicy, request: Request):
+    accounts = require_admin(request)
+    payload = policy_payload(parse_policy(body.networks))
+    accounts.save_default_probe_policy(require_user(request), payload["networks"])
+    return payload
+
+
 @router.get("/admin/maps/{map_id}/probe-policy")
 async def policy(map_id: Identifier, request: Request):
     accounts = require_admin(request)
     if accounts.conn.execute("SELECT id FROM topology WHERE id=?", (map_id,)).fetchone() is None:
         raise HTTPException(404, "Карта не найдена")
-    networks = request.app.state.policies.get(map_id)
-    return {"networks": [str(network) for network in networks] if networks is not None else None}
+    return policy_payload(request.app.state.policies.get(map_id))
 
 
 @router.put("/admin/maps/{map_id}/probe-policy")
@@ -354,11 +424,7 @@ async def save_policy(map_id: Identifier, body: ProbePolicy, request: Request):
     accounts = require_admin(request)
     if accounts.conn.execute("SELECT id FROM topology WHERE id=?", (map_id,)).fetchone() is None:
         raise HTTPException(404, "Карта не найдена")
-    try:
-        networks = None if body.networks is None else tuple(dict.fromkeys(
-            ip_network(value.strip(), strict=True) for value in body.networks))
-    except ValueError:
-        raise HTTPException(422, "Укажите адреса или сети в формате CIDR") from None
+    networks = parse_policy(body.networks)
     with accounts.conn:
         if networks is None:
             accounts.conn.execute("DELETE FROM map_probe_policy WHERE map_id=?", (map_id,))
@@ -371,7 +437,7 @@ async def save_policy(map_id: Identifier, body: ProbePolicy, request: Request):
     monitor = request.app.state.monitors.get(map_id)
     if monitor is not None:
         monitor.wake.set()
-    return {"networks": [str(network) for network in networks] if networks is not None else None}
+    return policy_payload(networks)
 
 
 @router.get("/admin/probe-maps")

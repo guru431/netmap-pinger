@@ -1,0 +1,54 @@
+"""Selected map backup round trips and rejects invalid measurement references."""
+from contextlib import closing
+import sqlite3
+
+import pytest
+
+from netmap.accounts import Accounts
+from netmap.map_backup import export_backup, restore_backup
+from netmap.model import Graph, Node, Settings
+from netmap.store import Store
+
+
+def test_map_backup_is_scoped_and_restores_history_details_and_aggregates(tmp_path):
+    source, destination, archive = (tmp_path / name for name in ("source.db", "target.db", "map.db"))
+    target = "192.0.2.1"
+    with closing(Store(source)) as store:
+        accounts = Accounts(store.conn)
+        owner = accounts.create_user("old", "old-only-fixture")
+        personal = store.for_map(accounts.create_map("Selected", owner))
+        node = Node(id="one", name="One", x=1, y=2, addresses=[target])
+        personal.save(Graph(name="Selected", nodes=[node], settings=Settings(netwatch_recipient="test@example.test")))
+        personal.result(target, "up", 1201, 4, "first", nodes=[node])
+        personal.result(target, "up", 1202, 6, "second", nodes=[node])
+        store.result(target, "down", 1201, None, "outside", nodes=[node])
+        export_backup(source, personal.map_id, archive)
+    with closing(sqlite3.connect(archive)) as copy:
+        assert {row[0] for row in copy.execute("SELECT name FROM sqlite_schema WHERE type='table'")} == {
+            "map_data", "history", "history_detail", "probe_statistics"}
+        assert copy.execute("SELECT detail FROM history").fetchall() == [("second",)]
+        assert "test@example.test" not in copy.execute("SELECT graph FROM map_data").fetchone()[0]
+    with closing(Store(destination)) as store:
+        accounts = Accounts(store.conn)
+        owner = accounts.create_user("new", "new-only-fixture")
+        accounts.save_default_probe_policy({"username": "admin"}, ["192.0.2.0/24"])
+        store.result(target, "down", 1200, None, nodes=[node])
+    map_id = restore_backup(destination, archive, "new")
+    with closing(Store(destination)) as store:
+        accounts = Accounts(store.conn)
+        assert accounts.archived(map_id)
+        assert accounts.personal_maps(owner, include_archived=True)[0]["id"] == map_id
+        assert store.conn.execute("SELECT networks FROM map_probe_policy WHERE map_id=?", (map_id,)).fetchone()[0]
+        restored = store.for_map(map_id)
+        assert restored.graph().name == "Selected" and restored.revision() == 0
+        history = restored.history.query(since=1200, until=1203, now=1203, stale_after=20)["items"]
+        assert history[0]["id"] != 1 and history[0]["detail"] == "first"
+        assert history[0]["detail_changes"] == [{"observed_at": 1202, "detail": "second"}]
+        assert restored.statistics.series(target, 1200, 1203, 300)["summary"]["received"] == 2
+
+    with closing(sqlite3.connect(archive)) as copy, copy:
+        copy.execute("INSERT INTO history_detail VALUES (999,1202,'orphan')")
+    with pytest.raises(ValueError, match="detail reference"):
+        restore_backup(destination, archive, "new")
+    with closing(Store(destination)) as store:
+        assert store.conn.execute("SELECT COUNT(*) FROM topology").fetchone()[0] == 2

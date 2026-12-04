@@ -1,3 +1,4 @@
+from contextlib import closing
 """History survives restarts/edits, separates missing observations, and enriches only known devices."""
 import asyncio
 import json
@@ -325,3 +326,23 @@ def test_dns_aliases_need_unique_owner_even_if_shared_ip_is_already_on_map():
     assert [n.addresses for n in updated.nodes] == [["192.0.2.1", "172.17.0.1", "one.test"],
                                                    ["192.0.2.2", "172.17.0.1"]]
     assert [entry["alias"] for entry in report["ambiguous_dns"]] == ["bridge.test", "pool.test"]
+
+
+def test_narrow_recent_window_skips_old_closed_intervals():
+    with closing(Store(":memory:")) as store:
+        with store.conn:
+            store.conn.executemany("""INSERT INTO history
+                (node_id,node_name,target,status,started_at,last_at,ended_at)
+                VALUES ('node','Node','192.0.2.1','down',?,?,?)""",
+                ((i, i, i+1) for i in range(50_000)))
+            store.history.record("node", "Node", "192.0.2.1", "down", 50_000, 10)
+        steps = []
+
+        def count_progress():
+            steps.append(None)
+            return 0
+
+        store.conn.set_progress_handler(count_progress, 100)
+        result = store.history.query(since=50_001, until=50_004, now=50_050, stale_after=10, limit=1)
+        assert [row["status"] for row in result["items"]] == ["gap"]
+        assert len(steps) < 20

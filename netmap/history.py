@@ -4,6 +4,9 @@ from __future__ import annotations
 import base64
 import json
 import math
+import sqlite3
+from contextlib import closing
+from pathlib import Path
 
 STATES = {"up", "down", "partial", "error", "unknown", "stale", "gap", "paused", "unmonitored"}
 INACTIVE = {"paused", "unmonitored"}
@@ -12,6 +15,14 @@ INACTIVE = {"paused", "unmonitored"}
 class History:
     def __init__(self, conn, map_id):
         self.conn, self.map_id = conn, map_id
+
+    @classmethod
+    def read_database(cls, database, map_id, **query):
+        uri = Path(database).resolve().as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True)) as conn:
+            conn.row_factory = sqlite3.Row
+            conn.execute("BEGIN")
+            return cls(conn, map_id).query(**query)
 
     @staticmethod
     def initialize(conn):
@@ -154,8 +165,11 @@ class History:
         # without mutating the database or claiming that the last observed state continued.
         rows = self.conn.execute("""
             WITH observations AS (
-                SELECT *, (ended_at IS NULL AND status NOT IN ('paused','unmonitored')
-                           AND last_at<?) AS interrupted FROM history WHERE map_id=?
+                SELECT *, 0 AS interrupted FROM history INDEXED BY history_end
+                WHERE map_id=? AND ended_at>=? AND started_at<=?
+                UNION ALL
+                SELECT *, (status NOT IN ('paused','unmonitored') AND last_at<?) AS interrupted
+                FROM history INDEXED BY history_open WHERE map_id=? AND ended_at IS NULL AND started_at<=?
             ), intervals AS (
                 SELECT id,node_id,node_name,target,status,started_at,last_at,
                        CASE WHEN interrupted THEN last_at ELSE ended_at END AS ended_at,
@@ -172,7 +186,8 @@ class History:
                     ) END AS next_status
             FROM intervals WHERE """ + " AND ".join(where)
             + " ORDER BY started_at DESC,id DESC LIMIT ?",
-            [now - stale_after, self.map_id, now, self.map_id, *params, limit + 1],
+            [self.map_id, since, min(until, now), now - stale_after, self.map_id,
+             min(until, now), now, self.map_id, *params, limit + 1],
         ).fetchall()
         items = []
         by_id = {}

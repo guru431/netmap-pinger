@@ -47,23 +47,53 @@ function watchLinks(navigation,canonical,window){
   return [...issues.values()].map(row=>({...row,sources:[...row.sources].sort()}));
 }
 function drawWatchLinks(node){
-  const box=$('watch-links');if(!box)return;box.replaceChildren();
-  if(!watchNavigation){box.append(html('p','muted',watchNavigationError?tr("Связи watch недоступны: не удалось получить индекс сводок."):tr("Связи watch загружаются…")));return;}
+  const box=$('watch-links');if(!box)return;
+  function show(key,message){
+    const signature=JSON.stringify([node.id,key,message]);
+    if(box.dataset.signature===signature)return;
+    box.dataset.signature=signature;box.replaceChildren(html('p','muted',message));
+  }
+  if(!watchNavigation){
+    show('loading',watchNavigationError?tr("Связи watch недоступны: не удалось получить индекс сводок."):tr("Связи watch загружаются…"));
+    return;
+  }
   const identity=watchIdentity(node);
   if(!identity.canonical){
-    box.append(html('p','muted',identity.owners.length?tr("Неоднозначное соответствие: ")+identity.owners.join(', '):tr("Нет подтверждённого соответствия aliases/сетевому реестру.")));return;
+    show('identity',identity.owners.length?tr("Неоднозначное соответствие: ")+identity.owners.join(', '):tr("Нет подтверждённого соответствия aliases/сетевому реестру."));
+    return;
   }
   if(watchIncidentWindow&&watchNavigation.version===1){
-    box.append(html('p','muted',tr("В старом индексе указаны только даты сводок. Время связанных эпизодов неизвестно.")));return;
+    show('old',tr("В старом индексе указаны только даты сводок. Время связанных эпизодов неизвестно."));
+    return;
   }
   const rows=watchLinks(watchNavigation,identity.canonical,watchIncidentWindow);
-  if(!rows.length){box.append(html('p','muted',tr("Связанных эпизодов в опубликованных сводках за выбранное окно нет. Это не подтверждение доступности.")));return;}
-  const list=html('ul');
-  for(const row of rows.slice(0,10)){
-    const item=html('li'),link=html('a','',`${row.day} · ${row.sources.join(', ')}`);link.href=row.url;item.append(link);list.append(item);
+  if(!rows.length){
+    show('empty',tr("Связанных эпизодов в опубликованных сводках за выбранное окно нет. Это не подтверждение доступности."));
+    return;
   }
-  box.append(list);
-  if(rows.length>10)box.append(html('p','muted',tr("Ещё сводок: {0}", rows.length-10)));
+  const signature=JSON.stringify([node.id,watchIncidentWindow,rows]);
+  if(box.dataset.signature===signature)return;
+  const focusedUrl=box.contains(document.activeElement)?document.activeElement.getAttribute('href'):null;
+  box.dataset.signature=signature;
+  const list=html('ul'),more=html('button','text-button');
+  let visible=0;
+  function addLinks(focus=false){
+    let first=null;
+    for(const row of rows.slice(visible,visible+10)){
+      const item=html('li'),link=html('a','',`${row.day} · ${row.sources.join(', ')}`);
+      link.href=row.url;item.append(link);list.append(item);first??=link;visible++;
+    }
+    more.hidden=visible>=rows.length;
+    more.textContent=tr("Показать ещё ({0})",rows.length-visible);
+    if(focus)first?.focus();
+  }
+  more.type='button';more.addEventListener('click',()=>addLinks(true));
+  box.replaceChildren(list,more);addLinks();
+  if(focusedUrl){
+    const index=rows.findIndex(row=>row.url===focusedUrl);
+    while(index>=visible)addLinks();
+    if(index>=0)list.children[index].firstElementChild.focus({preventScroll:true});
+  }
 }
 function applyWatchIncident(){
   if(!graph||!watchNavigation)return;
@@ -95,23 +125,24 @@ function applyWatchIncident(){
   viewChanged();
   openHistory('',null,{nodes,since,until});
 }
-let watchRequested=false;
+let watchRequestPending=false,watchRetryAt=0;
 async function loadWatchNavigation(){
-  if(watchRequested)return;
-  watchRequested=true;
+  if(watchNavigation||watchRequestPending||performance.now()<watchRetryAt)return;
+  watchRequestPending=true;
   try{
     const response=await fetch(state?.account?mapEndpoint('api/watch'):'../watch/navigation.json',
       {signal:AbortSignal.timeout(8000),cache:'no-store'});
     if(!response.ok)throw new Error('index unavailable');
     watchNavigation=readWatchNavigation(await response.json());
-    applyWatchIncident();
+    watchNavigationError=false;
   }catch{
-    watchNavigationError=true;
+    watchNavigationError=true;watchRetryAt=performance.now()+5000;
     if(watchQuery.has('canonical')){
       $('incident-context').hidden=false;
       $('incident-context').textContent=tr("Не удалось сопоставить объекты инцидента: индекс watch недоступен.");
     }
-  }
+  }finally{watchRequestPending=false;}
+  if(watchNavigation)applyWatchIncident();
   const node=graph?.nodes.find(node=>node.id===selected);
   if(node)drawWatchLinks(node);
 }

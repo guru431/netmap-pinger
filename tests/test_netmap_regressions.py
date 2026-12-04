@@ -1,6 +1,7 @@
 import asyncio
 from contextlib import closing
 import os
+from pathlib import Path
 import socket
 import sqlite3
 import threading
@@ -10,6 +11,7 @@ import pytest
 
 from netmap import comments, inventory, labels
 from netmap.app import create_app
+from netmap.enrichment_files import publish_pair
 from netmap.diagnostics import Diagnostics
 from netmap.model import Graph, Node, Settings
 from netmap.monitor import Monitor, WindowsDNS
@@ -195,6 +197,7 @@ def test_windows_resolver_holds_slot_until_system_call_finishes(monkeypatch):
         resolver = WindowsDNS(1)
         try:
             assert await resolver("one.example", 0.01) is None
+            assert await resolver("timed-out.example", 0.01) is None
             second = asyncio.create_task(resolver("two.example", 0.5))
             await asyncio.sleep(0)
             assert calls == ["one.example"]
@@ -255,3 +258,50 @@ def test_netwatch_retries_database_read_and_ack_without_retransmitting(monkeypat
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(("first", "second"), [
+    ("2001:0db8:0:0:0:0:0:1", "2001:db8::1"),
+    ("пример.example", "xn--e1afmkfd.example"),
+])
+def test_conflicting_address_rows_cannot_replace_metadata(tmp_path, first, second):
+    with TestClient(create_app(tmp_path / "map.db", monitoring=False)) as client:
+        graph = client.get("/api/state").json()["graph"]
+        graph["nodes"] = [host().model_dump()]
+        graph["nodes"][0].update(addresses=[first, second], address_comments={first: "first", second: "second"},
+                                 address_channels={first: "wan", second: "lan"})
+        response = client.put("/api/map", json=graph, headers=REQUEST)
+        assert response.status_code == 422
+        assert first in response.json()["detail"] and second in response.json()["detail"]
+        assert client.get("/api/state").json()["graph"]["revision"] == graph["revision"]
+
+
+def test_enrichment_restores_old_pair_when_second_replace_fails(tmp_path, monkeypatch):
+    output, report = tmp_path / "map.json", tmp_path / "report.json"
+    output.write_text("old map")
+    report.write_text("old report")
+    replace = Path.replace
+
+    def fail_report(path, destination):
+        if destination == report:
+            raise OSError("report could not be replaced")
+        return replace(path, destination)
+
+    monkeypatch.setattr(Path, "replace", fail_report)
+    with pytest.raises(OSError, match="report"):
+        publish_pair((output, "new map"), (report, "new report"))
+    assert output.read_text() == "old map" and report.read_text() == "old report"
+    with pytest.raises(FileNotFoundError):
+        publish_pair((output, "new map"), (tmp_path / "missing" / "report.json", "new report"))
+    assert output.read_text() == "old map"
+
+
+def test_inventory_normalizes_and_merges_equivalent_dns_keys():
+    graph = Graph(nodes=[host(), host("other", "192.0.2.2")])
+    network = {"routers": {"edge": {"ip": "192.0.2.1"}},
+               "web-domains": {"managed.example": {"hosted_on": "routers/edge"}}}
+    canonical = inventory.enrich(graph, network, {"managed.example": ["192.0.2.1", "192.0.2.2"]})
+    variants = inventory.enrich(graph, network, {
+        "managed.example": ["192.0.2.1"], "MANAGED.EXAMPLE.": ["192.0.2.2"]})
+    assert variants == canonical
+    assert variants[1]["ambiguous_dns"][0]["alias"] == "managed.example"

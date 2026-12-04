@@ -8,7 +8,7 @@ import json
 from pathlib import Path
 import re
 
-from .enrichment_files import atomic_text, distinct_paths
+from .enrichment_files import distinct_paths, publish_pair
 from .inventory import explicit_site, ip_value, match, names, records, target_sites
 from .model import Graph, address
 
@@ -135,8 +135,8 @@ def main():
     except ValidationError as exc:
         parser.error("; ".join(f"{'.'.join(map(str, error['loc']))}: {error['msg']}"
                                for error in exc.errors()))
-    atomic_text(args.output, updated.model_dump_json(indent=2) + "\n")
-    atomic_text(args.report, json.dumps(report, indent=2, ensure_ascii=False) + "\n")
+    publish_pair((args.output, updated.model_dump_json(indent=2) + "\n"),
+                 (args.report, json.dumps(report, indent=2, ensure_ascii=False) + "\n"))
 
 
 if __name__ == "__main__":
