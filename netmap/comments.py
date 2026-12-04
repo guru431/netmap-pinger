@@ -6,7 +6,8 @@ import ipaddress
 import json
 from pathlib import Path
 
-from .inventory import IP_FIELDS, ip_value, match, records, values
+from .enrichment_files import atomic_text, distinct_paths
+from .inventory import IP_FIELDS, explicit_site, ip_value, match, records, target_sites, values
 from .model import Graph
 
 
@@ -64,19 +65,29 @@ def describe(target: str, entry: dict, network: dict) -> str:
 
 def annotate(graph: Graph, network: dict) -> tuple[Graph, dict]:
     updated = graph.model_copy(deep=True)
-    candidates, changes = records(network), []
+    candidates, changes, conflicts = records(network), [], []
+    sites = network.get("sites") or {}
     for node in updated.nodes:
         record = match(node, candidates)
         entry = network[record["section"]][record["key"]] if record else {}
+        declared = node.site or entry.get("site") or ""
+        site = explicit_site(declared, sites)
         for target in node.addresses:
+            inferred = target_sites(target, sites)
+            if len(inferred) > 1 or (declared and inferred and site not in inferred):
+                conflicts.append({"node_id": node.id, "address": target,
+                                  "declared": declared, "inferred": inferred})
             if node.address_comments.get(target):
                 continue
-            comment = describe(target, entry, network)
+            selected = site if declared else inferred[0] if len(inferred) == 1 else None
+            comment = describe(target, entry, {"sites": {selected: sites[selected]} if selected else {}})
             node.address_comments[target] = comment
             changes.append({"node_id": node.id, "node": node.name, "address": target,
                             "comment": comment,
                             "record": f"{record['section']}/{record['key']}" if record else None})
-    return Graph.model_validate(updated.model_dump()), {"added": len(changes), "changes": changes}
+    return Graph.model_validate(updated.model_dump()), {
+        "added": len(changes), "changes": changes, "site_conflicts": conflicts,
+    }
 
 
 def main():
@@ -86,12 +97,14 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--report", type=Path, required=True)
     args = parser.parse_args()
+    args.network, args.map, args.output, args.report = distinct_paths(
+        parser, args.network, args.map, args.output, args.report)
     import yaml
     network = yaml.safe_load(args.network.read_text(encoding="utf-8-sig"))
     graph = Graph.model_validate_json(args.map.read_text(encoding="utf-8-sig"))
     updated, report = annotate(graph, network)
-    args.output.write_text(updated.model_dump_json(indent=2), encoding="utf-8")
-    args.report.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+    atomic_text(args.output, updated.model_dump_json(indent=2))
+    atomic_text(args.report, json.dumps(report, ensure_ascii=False, indent=2))
     print(f"Nodes: {len(updated.nodes)}, added address comments: {report['added']}")
 
 

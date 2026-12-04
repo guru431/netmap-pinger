@@ -8,7 +8,7 @@ from fastapi.testclient import TestClient
 import pytest
 
 from netmap import access, accounts
-from netmap.app import create_app
+from netmap.app import create_app, main
 from netmap.model import Graph, Node
 from netmap.store import Store
 
@@ -206,3 +206,121 @@ def test_legacy_measurements_migrate_to_map_one(tmp_path):
         new = store.for_map(directory.create_map("Shared", None))
         new.history.record("same-id", "New node", TARGET, "down", 1201, 45)
         assert new.results() == {} and new.statistics.series(TARGET, 1200, 1202, 300)["summary"]["received"] == 0
+
+
+def test_account_disable_transfers_maps_revokes_sessions_and_audits_import(managed_db):
+    with TestClient(create_app(managed_db, monitoring=False), base_url="https://testserver") as client:
+        admin = sign_in(client, "admin")
+        owner_id = create_user(client, admin, "owner")
+        target_id = create_user(client, admin, "recipient")
+        owner = sign_in(client, "owner")
+        recipient = sign_in(client, "recipient")
+        personal = client.post("/api/maps", headers=owner, json={"name": "Private notes"}).json()["id"]
+        private_api = f"/api/map?map_id={personal}"
+        graph = Graph(name="Private notes", nodes=[Node(id="host", name="Private node", x=1, y=2,
+                                                       addresses=[TARGET])]).model_dump()
+        assert client.put(private_api + "&import_revision=0", headers=owner, json=graph).status_code == 200
+        url = f"/api/admin/users/{owner_id}/state"
+        assert client.put(url, headers=owner, json={"disabled": True}).status_code == 403
+        assert client.put(url, headers=admin, json={"disabled": True, "transfer_to": target_id}).status_code == 200
+        assert client.get(f"/api/state?map_id={personal}", headers=owner).status_code == 401
+        assert client.get(f"/api/state?map_id={personal}", headers=recipient).json()["graph"]["revision"] == 1
+        assert client.get(f"/api/state?map_id={personal}", headers=admin).status_code == 404
+        assert client.post("/api/login", headers=REQUEST, json={"username": "owner", "password": PASSWORD}).status_code == 401
+        assert client.get("/api/admin/audit", headers=recipient).status_code == 403
+        journal = client.get("/api/admin/audit", headers=admin)
+        assert "Private notes" not in journal.text and TARGET not in journal.text and PASSWORD not in journal.text
+        imported = next(x for x in journal.json()["entries"] if x["action"] == "import")
+        assert (imported["actor"], imported["map_id"], imported["from_revision"], imported["to_revision"]) == (
+            "owner", personal, 0, 1)
+
+
+def test_personal_quotas_and_account_map_permissions_before_json(managed_db, monkeypatch):
+    monkeypatch.setattr(accounts, "PERSONAL_MAPS", 1)
+    monkeypatch.setattr(accounts, "PERSONAL_TARGETS", 1)
+    with TestClient(create_app(managed_db, monitoring=False), base_url="https://testserver") as client:
+        def must_not_read():
+            pytest.fail("unauthorized topology request read the body")
+            yield b"{}"
+        assert client.put("/api/map", headers=REQUEST | {"Content-Type": "application/json"},
+                          content=must_not_read()).status_code == 401
+        assert client.post("/api/login", headers=REQUEST | {"Content-Type": "application/json"},
+                           content=b" " * 4097).status_code == 413
+        admin = sign_in(client, "admin")
+        user = create_user(client, admin, "editor")
+        editor = sign_in(client, "editor")
+        assert client.put("/api/admin/maps/1/access", headers=admin, json={
+            "kind": "user", "principal_id": user, "access": "edit"}).status_code == 200
+        graph = client.get("/api/state", headers=editor).json()["graph"]
+        graph["nodes"].append(Node(id="new", name="New", x=0, y=0, addresses=[TARGET], netwatch=False).model_dump())
+        assert client.put("/api/map", headers=editor, json=graph).json()["nodes"][1]["netwatch"] is True
+        personal = client.post("/api/maps", headers=editor, json={"name": "Personal"}).json()["id"]
+        assert client.post("/api/maps", headers=editor, json={"name": "Overflow"}).status_code == 409
+        private = Graph(nodes=[Node(id="host", name="Targets", x=0, y=0,
+                                    addresses=[TARGET, "192.0.2.6"])]).model_dump()
+        assert client.put(f"/api/map?map_id={personal}", headers=editor, json=private).status_code == 409
+        assert client.put(f"/api/admin/users/{user}/state", headers=admin, json={"disabled": True}).status_code == 200
+        assert personal not in client.app.state.monitors
+        assert client.put(f"/api/admin/users/{user}/state", headers=admin, json={"disabled": False}).status_code == 200
+        assert personal in client.app.state.monitors
+
+
+def test_probe_policy_checks_resolved_target_and_mail_test_uses_no_queue(managed_db, monkeypatch):
+    sent = []
+    with TestClient(create_app(managed_db, monitoring=False), base_url="https://testserver") as client:
+        admin = sign_in(client, "admin")
+        user = create_user(client, admin, "viewer")
+        viewer = sign_in(client, "viewer")
+        client.put("/api/admin/maps/1/access", headers=admin,
+                   json={"kind": "user", "principal_id": user, "access": "view"})
+        settings = client.get("/api/state", headers=admin).json()["graph"]
+        settings["nodes"][0]["addresses"].append("service.example")
+        settings["settings"]["netwatch_recipient"] = "test@example.test"
+        assert client.put("/api/map", headers=admin, json=settings).status_code == 200
+        policy = "/api/admin/maps/1/probe-policy"
+        assert client.put(policy, headers=viewer, json={"networks": []}).status_code == 403
+        assert client.put(policy, headers=admin, json={"networks": ["192.0.2.0/24"]}).status_code == 200
+        async def resolve(*args):
+            return "198.51.100.15"
+        monitor = client.app.state.monitor
+        monkeypatch.setattr(monitor, "resolver", resolve)
+        assert client.post("/api/map/target-check", headers=admin,
+                           json={"target": "service.example"}).json()["status"] == "denied"
+        assert client.post("/api/diagnostics", headers=admin, json={
+            "node_id": "same-id", "target": "service.example", "command": "ping"}).status_code == 403
+        assert client.get("/api/operations", headers=viewer).json()["mail"] is None
+        assert client.post("/api/netwatch/test", headers=viewer).status_code == 403
+        monkeypatch.setattr(client.app.state, "mailer", lambda *args, **kwargs: sent.append((args, kwargs)))
+        assert client.post("/api/netwatch/test", headers=admin).json() == {"sent": True}
+        assert sent[0][1] == {"recipient": "test@example.test"}
+        assert client.get("/api/operations", headers=admin).json()["mail"]["queued"] == 0
+
+
+def test_successful_logins_behind_same_proxy_do_not_consume_failure_budget(managed_db, monkeypatch):
+    monkeypatch.setattr(access, "FAKE_HASH", accounts.hash_password(b"unused fixture"))
+    with TestClient(create_app(managed_db, monitoring=False), base_url="https://testserver") as client:
+        for _ in range(12):
+            sign_in(client, "admin")
+        for _ in range(5):
+            assert client.post("/api/login", headers=REQUEST,
+                               json={"username": "wrong", "password": "no"}).status_code == 401
+        assert client.post("/api/login", headers=REQUEST,
+                           json={"username": "wrong", "password": "no"}).status_code == 429
+        sign_in(client, "admin")
+
+
+def test_direct_external_binding_requires_explicit_accounts(monkeypatch, tmp_path):
+    args = ["netmap.app", "--db", str(tmp_path / "map.db"), "--host", "0.0.0.0"]
+    monkeypatch.setattr("sys.argv", args)
+    monkeypatch.delenv("NETMAP_ACCOUNTS", raising=False)
+    calls = []
+    monkeypatch.setattr("netmap.app.create_app", lambda db: create_app(db, monitoring=False))
+    monkeypatch.setattr("uvicorn.run", lambda app, **options: calls.append((app, options)))
+    with pytest.raises(SystemExit) as exc:
+        main()
+    assert exc.value.code == 2 and not calls
+    monkeypatch.setenv("NETMAP_ACCOUNTS", "1")
+    main()
+    with TestClient(calls[0][0], base_url="https://testserver") as client:
+        assert calls[0][1]["host"] == "0.0.0.0"
+        assert client.get("/api/state").status_code == 401

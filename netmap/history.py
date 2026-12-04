@@ -85,23 +85,34 @@ class History:
             self.conn.execute("UPDATE history SET ended_at=? WHERE id=?", (ts, previous["id"]))
         self._insert(node_id, name, target, status, ts, ts, None, initial, detail)
 
-    def topology_changed(self, graph, ts: float):
+    def topology_changed(self, graph, ts: float, gap_after: float):
         """Pause/removal closes monitored intervals without erasing earlier observations."""
         nodes = {node.id: node for node in graph.nodes}
         for row in self.conn.execute("SELECT * FROM history WHERE map_id=? AND ended_at IS NULL",
                                      (self.map_id,)).fetchall():
             node = nodes.get(row["node_id"])
-            if node is None or (row["target"] and row["target"] not in node.addresses):
+            if node is None or not node.addresses or (row["target"] and row["target"] not in node.addresses):
                 status = "unmonitored"
             elif not node.enabled:
                 status = "paused"
             else:
                 continue
             self.record(row["node_id"], node.name if node else row["node_name"], row["target"],
-                        status, ts, graph.settings.interval * 3)
+                        status, ts, gap_after)
 
     def since(self) -> float | None:
         return self.conn.execute("SELECT MIN(started_at) FROM history WHERE map_id=?", (self.map_id,)).fetchone()[0]
+
+    def search(self, text):
+        text = text.casefold()
+        return [dict(row) for row in self.conn.execute("""WITH matched AS (
+            SELECT node_id, node_name, target, started_at, ended_at, last_at,
+                   row_number() OVER (PARTITION BY node_id, target ORDER BY started_at DESC, id DESC) AS position
+            FROM history WHERE map_id=? AND (instr(casefold(target), ?) > 0
+                OR (target='' AND (instr(casefold(node_name), ?) > 0 OR instr(casefold(node_id), ?) > 0)))
+        ) SELECT node_id, node_name, target, started_at, ended_at, last_at
+          FROM matched WHERE position=1 ORDER BY started_at DESC, node_id, target LIMIT 50
+        """, (self.map_id, text, text, text))]
 
     @staticmethod
     def _cursor(value):

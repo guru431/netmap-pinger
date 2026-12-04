@@ -85,9 +85,61 @@ function diagramShift(block, dx, dy, into) {
   for (const wire of block.wires) into.wires.push({edge:wire.edge,points:wire.points.map(([x,y])=>[x+dx,y+dy])});
 }
 
+function diagramChain(chain, tail, entries) {
+  const width = Math.max(...chain.map(({id})=>{
+    const [left,,right]=entries.get(id).labels.bounds;
+    return right-left;
+  }));
+  const height = Math.max(...chain.map(({id})=>entries.get(id).labels.bounds[3]))-entries.get(chain[0].id).labels.bounds[1];
+  const stepX=width+diagramGap.x*2, stepY=height+diagramGap.row;
+  const columns=Math.max(2,Math.min(chain.length,Math.round(Math.sqrt(chain.length*stepY*1.35/stepX))));
+  const gutter=diagramGap.trunk;
+  const block={width:stepX*columns+2*gutter-diagramGap.x*2,height:0,nodes:[],wires:[],
+    node:entries.get(chain[0].id).node};
+  const halfIcon=diagramIcon.width/2;
+  for(const [index,{id,edge}] of chain.entries()){
+    const row=Math.floor(index/columns), position=index%columns, direction=row%2===0?1:-1;
+    const column=direction===1?position:columns-1-position;
+    const x=gutter+width/2+column*stepX, y=row*stepY-entries.get(id).labels.bounds[1];
+    if(index){
+      const {x:px,y:py}=block.nodes.at(-1);
+      if(position){
+        block.wires.push({edge,points:[[px+direction*halfIcon,py],[x-direction*halfIcon,y]]});
+      }else{
+        const side=direction===1?gutter/2:block.width-gutter/2;
+        block.wires.push({edge,points:[[px-direction*halfIcon,py],[side,py],[side,y],[x-direction*halfIcon,y]]});
+      }
+    }
+    block.nodes.push({id,x,y});
+  }
+  block.root=block.nodes[0];
+  block.height=(Math.ceil(chain.length/columns)-1)*stepY+height;
+  if(tail){
+    const {x,y}=block.nodes.at(-1), direction=Math.floor((chain.length-1)/columns)%2===0?1:-1;
+    const side=direction===1?x+stepX/2:x-stepX/2;
+    const top=block.height+diagramGap.bus+diagramGap.drop, cx=gutter+tail.root.x;
+    block.wires.push({edge:tail.edge,points:[[x+direction*halfIcon,y],[side,y],
+      [side,top-diagramGap.drop],[cx,top-diagramGap.drop],[cx,top+tail.root.y-diagramIcon.height/2]]});
+    diagramShift(tail,gutter,top,block);
+    block.width=Math.max(block.width,gutter+tail.width);
+    block.height=top+tail.height;
+  }
+  return block;
+}
+
 // A device with the devices behind it, drawn the way LAN diagrams usually are: the parent on top,
 // a trunk on the left and one bus per row with a drop to every child. Coordinates start at the block's top left.
 function diagramTree(id, tree, entries) {
+  const chain=[{id}];
+  let end=id;
+  while(tree.get(end)?.length===1){
+    const {child,edge}=tree.get(end)[0];
+    chain.push({id:child,edge});end=child;
+  }
+  if(chain.length>=8){
+    const tail=tree.has(end)?chain.pop():null;
+    return diagramChain(chain,tail&&{...diagramTree(tail.id,tree,entries),edge:tail.edge},entries);
+  }
   const {node,labels:{bounds:[l,t,r,b]}} = entries.get(id);
   const kids = (tree.get(id)||[]).map(({child,edge})=>({...diagramTree(child,tree,entries),edge,node:entries.get(child).node}))
     .sort((a,c)=>diagramRank(a.node)-diagramRank(c.node)||c.nodes.length-a.nodes.length||a.node.name.localeCompare(c.node.name,uiLocale,{numeric:true}));
@@ -122,7 +174,8 @@ function diagramSite(name, entries, links, outside, caption) {
     adjacent.get(edge.to_id).push({other:edge.from_id,edge:edge.id});
   }
   const rank = id => diagramRank(byId.get(id).node);
-  const starts = [...byId.keys()].sort((a,b)=>rank(a)-rank(b)||(outside.get(b)||0)-(outside.get(a)||0)||
+  const external = id => outside.get(id)||0;
+  const starts = [...byId.keys()].sort((a,b)=>external(b)-external(a)||rank(a)-rank(b)||
     adjacent.get(b).length-adjacent.get(a).length||diagramByText(a,b));
   const seen = new Set(), tree = new Map(), roots = [], treeEdges = new Set();
   for (const start of starts) {
@@ -140,7 +193,8 @@ function diagramSite(name, entries, links, outside, caption) {
     }
   }
   const trees = roots.map(id=>diagramTree(id,tree,byId))
-    .sort((a,b)=>b.nodes.length-a.nodes.length||diagramRank(a.node)-diagramRank(b.node)||a.node.name.localeCompare(b.node.name,uiLocale,{numeric:true}));
+    .sort((a,b)=>external(b.root.id??b.node.id)-external(a.root.id??a.node.id)||
+      b.nodes.length-a.nodes.length||diagramRank(a.node)-diagramRank(b.node)||a.node.name.localeCompare(b.node.name,uiLocale,{numeric:true}));
   const rows = diagramRows(trees,diagramRowLimit(trees,diagramGap.x*2,1.8),diagramGap.x*2);
   const site = {name,count:entries.length,nodes:[],wires:[],treeEdges};
   let y = caption.height;

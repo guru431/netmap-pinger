@@ -40,6 +40,17 @@ function checkDiagramQuality() {
       for (let i = 0; i < 10; i++) link(pick(ids), pick(ids));
     }),
     map('one-big-site', 2, ({lan}) => { lan('Campus', 150); }),
+    map('long-chain', 11, ({node, link}) => {
+      let previous=node('Campus','Router',2);
+      for(let i=0;i<50;i++){
+        const current=node('Campus','Switch',2);
+        link(previous,current);previous=current;
+      }
+    }),
+    map('detached-gateway', 12, ({node, link, lan}) => {
+      lan('Campus',22);
+      link(node('Campus','Switch',2),node('Satellite','Router',2),'WAN');
+    }),
     map('many-singles', 3, ({node, link, pick, lan}) => {
       const hub = lan('Core', 10), singles = [];
       for (let i = 0; i < 30; i++) {
@@ -91,6 +102,11 @@ function checkDiagramQuality() {
     const snapshot = value => JSON.stringify({positions: [...value.positions].map(([id, p]) => [id, p.x, p.y]),
       sites: value.sites, links: value.siteLinks.map(link => link.points), routes: [...value.routes]});
     if (snapshot(layout) !== snapshot(again)) problems.push('layout differs between runs');
+    if(name==='detached-gateway'){
+      const gateway=layout.positions.get(edges.at(-1).from_id);
+      const bar=layout.siteBars.find(bar=>bar.site==='Campus');
+      if(bar.points[0][0]!==gateway.x)problems.push('site bar does not start at the external gateway');
+    }
     const boxes = nodes.map(node => [node.id, layout.positions.get(node.id).bounds]);
     boxes.forEach(([a, boxA], i) => boxes.slice(i + 1).forEach(([b, boxB]) => { if (!separate(boxA, boxB)) problems.push(`devices ${a} and ${b} overlap`); }));
     const sites = layout.sites.map(site => site.bounds);
@@ -119,7 +135,7 @@ function checkDiagramQuality() {
     const height = Math.max(...all.map(box => box[3])) - Math.min(...all.map(box => box[1]));
     const used = boxes.reduce((sum, [, [l, t, r, b]]) => sum + (r - l) * (b - t), 0) / (width * height);
     const aspect = innerWidth >= innerHeight ? 1.6 : .8;
-    if (layout.sites.length > 2 && (width / height > aspect * 3 || width / height < aspect / 3)) problems.push(`diagram is ${Math.round(width)}×${Math.round(height)}`);
+    if ((layout.sites.length > 2 || name==='long-chain') && (width / height > aspect * 3 || width / height < aspect / 3)) problems.push(`diagram is ${Math.round(width)}×${Math.round(height)}`);
     if (used < .12) problems.push(`devices fill only ${Math.round(used * 100)}% of the diagram`);
     if (time > 1500) problems.push(`layout took ${Math.round(time)} ms`);
     report.push({name, problems: [...new Set(problems)], time: Math.round(time), used: Math.round(used * 100)});

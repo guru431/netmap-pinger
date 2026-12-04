@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import time
 
 import bcrypt
 
@@ -21,6 +22,12 @@ LOGIN_PATTERN = r"^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$"
 BCRYPT_PATTERN = r"\$2[aby]\$(?:0[4-9]|[12][0-9]|3[01])\$[./A-Za-z0-9]{53}"
 HASH_ROUNDS = 600_000
 FAKE_HASH = f"{HASH_ROUNDS}$" + "00" * 48
+PERSONAL_MAPS = 5
+PERSONAL_TARGETS = 500
+
+
+class QuotaExceeded(ValueError):
+    pass
 
 
 def password_bytes(password: object, *, new=False) -> bytes:
@@ -75,7 +82,8 @@ class Accounts:
         conn.executescript("""
             CREATE TABLE IF NOT EXISTS users (
                 id INTEGER PRIMARY KEY, username TEXT NOT NULL COLLATE NOCASE UNIQUE,
-                password_hash TEXT NOT NULL, admin INTEGER NOT NULL CHECK(admin IN (0, 1))
+                password_hash TEXT NOT NULL, admin INTEGER NOT NULL CHECK(admin IN (0, 1)),
+                disabled INTEGER NOT NULL DEFAULT 0 CHECK(disabled IN (0, 1))
             );
             CREATE TABLE IF NOT EXISTS sessions (
                 token_hash TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -102,7 +110,18 @@ class Accounts:
                 map_id INTEGER NOT NULL REFERENCES topology(id), group_id INTEGER NOT NULL REFERENCES user_groups(id),
                 access INTEGER NOT NULL CHECK(access IN (1, 2)), PRIMARY KEY (map_id, group_id)
             );
+            CREATE TABLE IF NOT EXISTS map_probe_policy (
+                map_id INTEGER PRIMARY KEY REFERENCES topology(id), networks TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS admin_audit (
+                id INTEGER PRIMARY KEY, actor TEXT NOT NULL, occurred_at REAL NOT NULL,
+                action TEXT NOT NULL, map_id INTEGER, subject_id INTEGER, related_id INTEGER,
+                from_revision INTEGER, to_revision INTEGER, outcome TEXT NOT NULL
+            );
         """)
+        if "disabled" not in {row[1] for row in conn.execute("PRAGMA table_info(users)")}:
+            with conn:
+                conn.execute("ALTER TABLE users ADD COLUMN disabled INTEGER NOT NULL DEFAULT 0 CHECK(disabled IN (0, 1))")
 
     def enabled(self) -> bool:
         return self.conn.execute("SELECT EXISTS(SELECT 1 FROM users WHERE admin=1)").fetchone()[0] == 1
@@ -110,10 +129,13 @@ class Accounts:
     def user(self, username):
         return self.conn.execute("SELECT * FROM users WHERE username=?", (username,)).fetchone()
 
-    def create_user(self, username, password_hash):
+    def create_user(self, username, password_hash, *, actor=None):
         with self.conn:
-            return self.conn.execute("INSERT INTO users(username,password_hash,admin) VALUES (?,?,0)",
-                                     (username.lower(), password_hash)).lastrowid
+            user_id = self.conn.execute("INSERT INTO users(username,password_hash,admin) VALUES (?,?,0)",
+                                        (username.lower(), password_hash)).lastrowid
+            if actor is not None:
+                self.audit(actor, "create_user", subject_id=user_id)
+            return user_id
 
     def create_initial_admin(self, username, password_hash):
         with self.conn:
@@ -126,14 +148,14 @@ class Accounts:
         with self.conn:
             self.conn.execute("DELETE FROM sessions WHERE expires_at<=?", (now,))
             created = self.conn.execute("""INSERT INTO sessions
-                SELECT ?, id, ? FROM users WHERE id=? AND password_hash=?""",
+                SELECT ?, id, ? FROM users WHERE id=? AND password_hash=? AND disabled=0""",
                 (token_digest(token), now + SESSION_AGE, user["id"], user["password_hash"])).rowcount
         return token if created else None
 
     def session_user(self, token, now):
         if token and len(token) == 43:
             return self.conn.execute("""SELECT u.* FROM users u JOIN sessions s ON s.user_id=u.id
-                WHERE s.token_hash=? AND s.expires_at>?""", (token_digest(token), now)).fetchone()
+                WHERE s.token_hash=? AND s.expires_at>? AND u.disabled=0""", (token_digest(token), now)).fetchone()
         return None
 
     def end_session(self, token):
@@ -143,18 +165,80 @@ class Accounts:
 
     def change_password(self, user, password_hash):
         with self.conn:
-            changed = self.conn.execute("UPDATE users SET password_hash=? WHERE id=? AND password_hash=?",
+            changed = self.conn.execute("UPDATE users SET password_hash=? WHERE id=? AND password_hash=? AND disabled=0",
                                         (password_hash, user["id"], user["password_hash"])).rowcount
             if changed:
                 self.conn.execute("DELETE FROM sessions WHERE user_id=?", (user["id"],))
         return changed
 
-    def create_map(self, name, owner_id):
+    def personal_maps(self, owner_id):
+        return self.conn.execute("""SELECT t.id, t.body FROM topology t
+            JOIN map_owners o ON o.map_id=t.id WHERE o.owner_id=?""", (owner_id,)).fetchall()
+
+    def check_quota(self, owner_id, *, graph=None, map_id=None, extra=()):
+        maps = self.personal_maps(owner_id)
+        if len(maps) + len(extra) + int(graph is not None and map_id is None) > PERSONAL_MAPS and map_id is None:
+            raise QuotaExceeded(f"Одному владельцу доступно до {PERSONAL_MAPS} активных личных карт")
+        def targets(current):
+            return len({a for node in current.nodes if node.enabled for a in node.addresses})
+        counts = {row["id"]: targets(Graph.model_validate_json(row["body"])) for row in [*maps, *extra]}
+        before = sum(counts.values())
+        count = before - counts.get(map_id, 0) + (targets(graph) if graph is not None else 0)
+        if count > PERSONAL_TARGETS and (map_id is None or count > before):
+            raise QuotaExceeded(f"Личные карты владельца могут опрашивать до {PERSONAL_TARGETS} целей")
+
+    def active_map_ids(self):
+        return [row[0] for row in self.conn.execute("""SELECT t.id FROM topology t
+            LEFT JOIN map_owners o ON o.map_id=t.id LEFT JOIN users u ON u.id=o.owner_id
+            WHERE t.id<>1 AND coalesce(u.disabled, 0)=0 ORDER BY t.id""")]
+
+    def set_disabled(self, actor, user_id, disabled, transfer_to=None):
         with self.conn:
+            self.conn.execute("BEGIN IMMEDIATE")
+            user = self.conn.execute("SELECT id,admin FROM users WHERE id=?", (user_id,)).fetchone()
+            if user is None:
+                raise LookupError("Аккаунт не найден")
+            if user["admin"]:
+                raise ValueError("Аккаунт администратора нельзя отключить")
+            if transfer_to is not None:
+                recipient = self.conn.execute("SELECT disabled FROM users WHERE id=?", (transfer_to,)).fetchone()
+                if not disabled or transfer_to == user_id or recipient is None or recipient["disabled"]:
+                    raise ValueError("Выберите другого активного владельца")
+                transferred = self.personal_maps(user_id)
+                self.check_quota(transfer_to, extra=transferred)
+                self.conn.execute("UPDATE map_owners SET owner_id=? WHERE owner_id=?", (transfer_to, user_id))
+                for row in transferred:
+                    self.audit(actor, "transfer_private_map", map_id=row["id"],
+                               subject_id=transfer_to, related_id=user_id)
+            elif not disabled:
+                self.check_quota(user_id)
+            self.conn.execute("UPDATE users SET disabled=? WHERE id=?", (disabled, user_id))
+            if disabled:
+                self.conn.execute("DELETE FROM sessions WHERE user_id=?", (user_id,))
+            self.audit(actor, "disable_user" if disabled else "enable_user", subject_id=user_id)
+
+    def audit(self, actor, action, *, map_id=None, subject_id=None, related_id=None, revisions=(None, None)):
+        self.conn.execute("""INSERT INTO admin_audit
+            (actor, occurred_at, action, map_id, subject_id, related_id, from_revision, to_revision, outcome)
+            VALUES (?,?,?,?,?,?,?,?,'applied')""",
+                          (actor["username"], time.time(), action, map_id, subject_id, related_id, *revisions))
+
+    def audit_entries(self, before=None):
+        return [dict(row) for row in self.conn.execute("""SELECT * FROM admin_audit
+            WHERE (? IS NULL OR id<?) ORDER BY id DESC LIMIT 100""", (before, before))]
+
+    def create_map(self, name, owner_id, actor=None):
+        graph = Graph(name=name)
+        with self.conn:
+            self.conn.execute("BEGIN IMMEDIATE")
+            if owner_id is not None:
+                self.check_quota(owner_id, graph=graph)
             map_id = self.conn.execute("INSERT INTO topology(revision,body) VALUES (0,?)",
-                                       (Graph(name=name).model_dump_json(),)).lastrowid
+                                       (graph.model_dump_json(),)).lastrowid
             if owner_id is not None:
                 self.conn.execute("INSERT INTO map_owners VALUES (?,?)", (map_id, owner_id))
+            if actor is not None:
+                self.audit(actor, "create_map", map_id=map_id)
         return map_id
 
     def shared(self, map_id):
@@ -183,21 +267,27 @@ class Accounts:
     def directory(self):
         return {
             "users": [dict(row) for row in self.conn.execute(
-                "SELECT id, username, admin FROM users ORDER BY username")],
+                "SELECT id, username, admin, disabled FROM users ORDER BY username")],
             "groups": [dict(row) for row in self.conn.execute("SELECT id, name FROM user_groups ORDER BY name")],
             "members": [dict(row) for row in self.conn.execute("SELECT group_id, user_id FROM group_members")],
         }
 
-    def create_group(self, name):
+    def create_group(self, name, *, actor=None):
         with self.conn:
-            return self.conn.execute("INSERT INTO user_groups(name) VALUES (?)", (name,)).lastrowid
+            group_id = self.conn.execute("INSERT INTO user_groups(name) VALUES (?)", (name,)).lastrowid
+            if actor is not None:
+                self.audit(actor, "create_group", subject_id=group_id)
+            return group_id
 
-    def membership(self, group_id, user_id, member):
+    def membership(self, group_id, user_id, member, *, actor=None):
         with self.conn:
             if member:
                 self.conn.execute("INSERT OR IGNORE INTO group_members VALUES (?,?)", (group_id, user_id))
             else:
                 self.conn.execute("DELETE FROM group_members WHERE group_id=? AND user_id=?", (group_id, user_id))
+            if actor is not None:
+                self.audit(actor, "group_member_added" if member else "group_member_removed",
+                           subject_id=user_id, related_id=group_id)
 
     def grants(self, map_id):
         return [dict(row) for row in self.conn.execute("""
@@ -206,7 +296,7 @@ class Accounts:
             ORDER BY kind, principal_id
         """, (map_id, map_id))]
 
-    def grant(self, map_id, kind, principal_id, access):
+    def grant(self, map_id, kind, principal_id, access, *, actor=None):
         table, column = ("map_users", "user_id") if kind == "user" else ("map_groups", "group_id")
         with self.conn:
             if access is None:
@@ -215,6 +305,9 @@ class Accounts:
                 self.conn.execute(f"""INSERT INTO {table} VALUES (?,?,?)
                     ON CONFLICT(map_id,{column}) DO UPDATE SET access=excluded.access""",
                     (map_id, principal_id, access))
+            if actor is not None:
+                action = {None: "revoke", 1: "view", 2: "edit"}[access]
+                self.audit(actor, f"grant_{kind}_{action}", map_id=map_id, subject_id=principal_id)
 
 
 def main():

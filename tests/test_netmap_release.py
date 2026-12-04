@@ -1,4 +1,5 @@
-import os
+import json
+from pathlib import Path
 import sqlite3
 import subprocess
 from contextlib import closing
@@ -9,41 +10,122 @@ import pytest
 from netmap.deploy import release
 
 
-@pytest.mark.skipif(os.name == "nt", reason="Atomic replacement of directory symlinks requires POSIX semantics")
-def test_failed_release_restores_previous_version_and_preserves_backup(tmp_path, monkeypatch):
-    previous = tmp_path / "old"
-    candidate = tmp_path / "new"
+@pytest.fixture
+def deployment(tmp_path, monkeypatch):
+    previous, candidate = tmp_path / "old", tmp_path / "new"
     previous.mkdir()
     candidate.mkdir()
     current = tmp_path / "current"
-    current.symlink_to(previous, target_is_directory=True)
+    installed = [previous]
+    original_is_symlink, original_resolve = Path.is_symlink, Path.resolve
+    monkeypatch.setattr(Path, "is_symlink", lambda path: path == current or original_is_symlink(path))
+    monkeypatch.setattr(Path, "resolve", lambda path, **kwargs: installed[0] if path == current
+                        else original_resolve(path, **kwargs))
+    monkeypatch.setattr(release, "activate", lambda path, target: installed.__setitem__(0, target))
+    monkeypatch.setattr(release, "stage_release", lambda root, sha: candidate)
+    monkeypatch.setattr(release, "service_python", lambda args: tmp_path / "venv/bin/python")
 
     database = tmp_path / "live.sqlite"
-    with closing(sqlite3.connect(database)) as connection, connection:
-        connection.execute("CREATE TABLE state (revision INTEGER)")
-        connection.execute("INSERT INTO state VALUES (42)")
+    with closing(sqlite3.connect(database)) as conn, conn:
+        conn.execute("CREATE TABLE state (revision INTEGER)")
+        conn.execute("INSERT INTO state VALUES (42)")
+    args = SimpleNamespace(root=tmp_path, sha="example", database=database, venv=None,
+                           backup_dir=tmp_path / "backups", service="netmap-pinger.service",
+                           socket_unit="netmap-pinger.socket")
+    return args, current, previous, candidate
 
-    args = SimpleNamespace(root=tmp_path, sha="example", database=database,
-                           backup_dir=tmp_path / "backups", service="netmap-pinger.service")
-    started = []
-    monkeypatch.setattr(release, "stage_release", lambda root, sha: candidate)
 
-    def restart(*command):
-        assert command == ("systemctl", "restart", args.service)
-        started.append(current.resolve())
+@pytest.mark.parametrize("migrates", [False, True])
+def test_failed_release_checks_rollback_and_preserves_writes(deployment, monkeypatch, migrates):
+    args, current, previous, candidate = deployment
+    initial_schema = release.database_schema(args.database)
+    started, verified = [], []
+    monkeypatch.setattr(release, "preflight", lambda *args: {
+        "before": initial_schema, "after": "different" if migrates else initial_schema, "guarded": True,
+    })
 
-    def failed_health_check(args, path):
-        assert current.resolve() == path == candidate
-        raise subprocess.CalledProcessError(1, "curl")
+    def service(*command):
+        assert command[0] == "systemctl"
+        if command[1] == "start":
+            started.append(current.resolve())
+            if started[-1] == candidate:
+                with closing(sqlite3.connect(args.database)) as conn, conn:
+                    if migrates:
+                        conn.execute("ALTER TABLE state ADD COLUMN note TEXT")
+                    conn.execute("UPDATE state SET revision=43")
 
-    monkeypatch.setattr(release, "command", restart)
-    monkeypatch.setattr(release, "verify", failed_health_check)
+    def verify(args, path):
+        verified.append(path)
+        assert current.resolve() == path
+        if path == candidate:
+            raise subprocess.CalledProcessError(1, "curl")
+        with closing(sqlite3.connect(args.database)) as conn:
+            assert conn.execute("SELECT * FROM state").fetchone() == (42 if migrates else 43,)
 
+    monkeypatch.setattr(release, "command", service)
+    monkeypatch.setattr(release, "verify", verify)
     with pytest.raises(subprocess.CalledProcessError):
         release.deploy(args)
 
-    assert started == [candidate, previous]
+    assert started == verified == [candidate, previous]
+    assert not Path(str(args.database) + ".deploying").exists()
+    old, = args.backup_dir.glob("netmap-before-*.sqlite")
+    with closing(sqlite3.connect(old)) as conn:
+        assert conn.execute("SELECT revision FROM state").fetchone() == (42,)
+    failed = list(args.backup_dir.glob("netmap-failed-candidate-*.sqlite"))
+    if migrates:
+        with closing(sqlite3.connect(failed[0])) as conn:
+            assert conn.execute("SELECT * FROM state").fetchone() == (43, None)
+    else:
+        assert not failed
+    report, = args.backup_dir.glob("*.json")
+    assert json.loads(report.read_text())["result"] == "rolled_back"
+
+
+def test_dependency_failure_does_not_stop_service(deployment, monkeypatch):
+    args, current, previous, _ = deployment
+    def missing_dependency(*args):
+        raise RuntimeError("candidate dependency is missing")
+    monkeypatch.setattr(release, "preflight", missing_dependency)
+    monkeypatch.setattr(release, "command", lambda *args: pytest.fail("service was changed before preflight"))
+    with pytest.raises(RuntimeError, match="dependency"):
+        release.deploy(args)
     assert current.resolve() == previous
-    backup, = args.backup_dir.glob("*.sqlite")
-    with closing(sqlite3.connect(backup)) as connection:
-        assert connection.execute("SELECT revision FROM state").fetchone() == (42,)
+
+
+def test_release_guard_must_match_the_service_database(tmp_path, monkeypatch):
+    args = SimpleNamespace(service="netmap-pinger.service", database=tmp_path / "live.sqlite")
+    requested = (tmp_path / "other.sqlite").as_posix()
+    def command(*args):
+        executable = "/opt/netmap-pinger/venv/bin/python"
+        return f"{{ path={executable} ; argv[]={executable} -m netmap.app --db {requested} --fd 3 ; }}".encode()
+    monkeypatch.setattr(release, "command", command)
+    with pytest.raises(RuntimeError, match="same absolute SQLite path"):
+        release.service_python(args)
+
+
+def test_verify_waits_for_progress_and_checks_first_completed_cycle(tmp_path, monkeypatch):
+    view = tmp_path / "netmap/static"
+    view.mkdir(parents=True)
+    (view / "index.html").write_bytes(b"fixture")
+    args = SimpleNamespace(socket="fixture.sock", host="localhost", service="netmap",
+                           startup_timeout=60, first_cycle_timeout=150)
+    tick = [0]
+    monkeypatch.setattr(release.time, "monotonic", lambda: tick[0])
+    monkeypatch.setattr(release.time, "sleep", lambda seconds: tick.__setitem__(0, tick[0] + 30))
+    original_resolve = Path.resolve
+    monkeypatch.setattr(Path, "resolve", lambda path, **kwargs: tmp_path if path.name == "cwd"
+                        else original_resolve(path, **kwargs))
+
+    def command(*args):
+        if args[-1].endswith("/api/health"):
+            return json.dumps({"ready": tick[0] > 0, "last_completed": 1 if tick[0] >= 90 else None,
+                               "status": "ready" if tick[0] > 0 else "starting"}).encode()
+        return b"fixture" if args[0] == "curl" else b"123"
+
+    monkeypatch.setattr(release, "command", command)
+    release.verify(args, tmp_path)
+    assert tick[0] == 90
+    monkeypatch.setattr(release, "command", lambda *args: b'{"ready":false,"status":"ping_error"}')
+    with pytest.raises(RuntimeError, match="ping_error"):
+        release.verify(args, tmp_path)

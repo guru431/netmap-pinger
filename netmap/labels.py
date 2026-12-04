@@ -8,7 +8,8 @@ import json
 from pathlib import Path
 import re
 
-from .inventory import ip_value, match, names, records
+from .enrichment_files import atomic_text, distinct_paths
+from .inventory import explicit_site, ip_value, match, names, records, target_sites
 from .model import Graph, address
 
 GROUPS = {"Sites": "sites-vpn", "VPN-OVPN": "openvpn", "VPN-WG-My": "wg-my",
@@ -53,7 +54,7 @@ def annotate(graph: Graph, network: dict, targets: dict[str, set[str]]) -> tuple
     subnets = {site: [ipaddress.ip_network(cidr) for cidr in entry.get("subnets") or []]
                for site, entry in sites.items()}
     report = {"site_updates": 0, "channel_updates": 0, "unlabeled_sites": [],
-              "smokeping_missing": {}, "smokeping_ambiguous": {}}
+              "smokeping_missing": {}, "smokeping_ambiguous": {}, "site_conflicts": []}
     present = {target for node in graph.nodes for target in node.addresses}
     for target, channels in sorted(targets.items()):
         if target not in present:
@@ -65,16 +66,16 @@ def annotate(graph: Graph, network: dict, targets: dict[str, set[str]]) -> tuple
         device = match(node, records_by_node)
         entry = network[device["section"]][device["key"]] if device else {}
         primary = ip_value(node.addresses[0]) if node.addresses else None
-        gateway_sites = [site for site, fields in sites.items() if primary and primary == fields.get("wan_gateway")]
-        subnet_sites = [site for site, ranges in subnets.items() if primary and
-                        any(ipaddress.ip_address(primary) in subnet for subnet in ranges)]
-        inferred = gateway_sites or subnet_sites
-        site = entry.get("site") or (inferred[0] if len(inferred) == 1 else "")
+        declared = node.site or entry.get("site") or ""
+        inferred = target_sites(primary, sites) if primary else []
+        site = (explicit_site(declared, sites) if declared else
+                inferred[0] if len(inferred) == 1 else None)
         vps = bool(device and device["section"] == "vpn-servers")
-        if vps and not site:
+        if vps and not declared and not site:
             site = device["key"]
-        if not node.site and re.fullmatch(r"[a-zA-Z0-9_-]+", site):
-            node.site = site.upper()
+        label = declared or site or ""
+        if not node.site and re.fullmatch(r"[a-zA-Z0-9_-]+", label):
+            node.site = label.upper()
             report["site_updates"] += 1
         if not node.site:
             report["unlabeled_sites"].append({"id": node.id, "name": node.name})
@@ -91,6 +92,10 @@ def annotate(graph: Graph, network: dict, targets: dict[str, set[str]]) -> tuple
             if public_ip and ipaddress.ip_address(public_ip).is_global:
                 wan.add(public_ip)
         for target in node.addresses:
+            candidates = target_sites(target, sites)
+            if len(candidates) > 1 or (declared and candidates and site not in candidates):
+                report["site_conflicts"].append({"node_id": node.id, "address": target,
+                                                 "declared": declared, "inferred": candidates})
             if target in node.address_channels:
                 continue
             configured = targets.get(target, set())
@@ -107,7 +112,7 @@ def annotate(graph: Graph, network: dict, targets: dict[str, set[str]]) -> tuple
             if channel:
                 node.address_channels[target] = channel
                 report["channel_updates"] += 1
-    return updated, report
+    return Graph.model_validate(updated.model_dump()), report
 
 
 def main():
@@ -117,17 +122,21 @@ def main():
     for option in ("network", "map", "smokeping-targets", "output", "report"):
         parser.add_argument("--" + option, required=True, type=Path)
     args = parser.parse_args()
-    paths = [args.network, args.map, args.smokeping_targets, args.output, args.report]
-    if len({path.resolve() for path in paths}) != len(paths):
-        parser.error("Inputs, output and report must use separate files.")
+    args.network, args.map, args.smokeping_targets, args.output, args.report = distinct_paths(
+        parser, args.network, args.map, args.smokeping_targets, args.output, args.report)
     graph = Graph.model_validate_json(args.map.read_bytes())
     network = yaml.safe_load(args.network.read_text(encoding="utf-8"))
     targets = smokeping_targets(args.smokeping_targets.read_text(encoding="utf-8"))
     if not targets:
         parser.error("No FPing targets found in the supplied SmokePing groups.")
-    updated, report = annotate(graph, network, targets)
-    args.output.write_text(updated.model_dump_json(indent=2) + "\n", encoding="utf-8")
-    args.report.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    from pydantic import ValidationError
+    try:
+        updated, report = annotate(graph, network, targets)
+    except ValidationError as exc:
+        parser.error("; ".join(f"{'.'.join(map(str, error['loc']))}: {error['msg']}"
+                               for error in exc.errors()))
+    atomic_text(args.output, updated.model_dump_json(indent=2) + "\n")
+    atomic_text(args.report, json.dumps(report, indent=2, ensure_ascii=False) + "\n")
 
 
 if __name__ == "__main__":

@@ -11,6 +11,7 @@ import json
 import re
 from pathlib import Path
 
+from .enrichment_files import atomic_text, distinct_paths
 from .model import Graph, address
 
 SECTIONS = ("routers", "servers-windows", "servers-windows-srv", "servers-windows-hnm",
@@ -76,13 +77,28 @@ def records(network: dict) -> list[dict]:
             result.append({"key": key, "section": section,
                            "primary": ip_value(entry.get("ip")) or ip_value(entry.get("vpn_ip")),
                            "ips": sorted(ips), "names": sorted(aliases)})
-    # Only names are taken from web-domain records: a web frontend's IP may be a NAT gateway.
-    for domain, entry in (network.get("web-domains") or {}).items():
-        if isinstance(entry, dict):
-            for record in result:
-                if record["key"] == entry.get("hosted_on"):
-                    record["names"] = sorted(set(record["names"]) | set(names(domain)))
     return result
+
+
+def identity(record):
+    return f"{record['section']}/{record['key']}"
+
+
+def explicit_site(label, sites):
+    matches = [site for site in sites if site.casefold() == label.strip().casefold()]
+    return matches[0] if len(matches) == 1 else None
+
+
+def target_sites(target, sites):
+    ip = ip_value(target)
+    if ip is None:
+        return [site for site, fields in sites.items() if not fields.get("wan_domain_stale")
+                and target in names(fields.get("wan_domain"))]
+    wan = [site for site, fields in sites.items()
+           if ip in (ip_value(fields.get("wan_gateway")), ip_value(fields.get("wan_ip")))]
+    return wan or [site for site, fields in sites.items()
+                   if any(ipaddress.ip_address(ip) in ipaddress.ip_network(cidr)
+                          for cidr in fields.get("subnets") or [])]
 
 
 def match(node, candidates: list[dict]) -> dict | None:
@@ -110,9 +126,15 @@ def enrich(graph: Graph, network: dict, dns: dict) -> tuple[Graph, dict]:
     ip_owners, name_owners = {}, {}
     for candidate in candidates:
         for ip in candidate["ips"]:
-            ip_owners.setdefault(ip, set()).add(candidate["key"])
+            ip_owners.setdefault(ip, set()).add(identity(candidate))
         for alias in candidate["names"]:
-            name_owners.setdefault(alias, set()).add(candidate["key"])
+            name_owners.setdefault(alias, set()).add(identity(candidate))
+    for domain, entry in (network.get("web-domains") or {}).items():
+        if not isinstance(entry, dict) or not (owner := entry.get("hosted_on")):
+            continue
+        owners = {identity(r) for r in candidates if owner in (r["key"], identity(r))} or {owner}
+        for alias in names(domain):
+            name_owners.setdefault(alias, set()).update(owners)
     changes, unmatched, conflicts, skipped_shared = [], [], [], []
     prepared, map_owners, matched_owners = [], {}, {}
     for node in updated.nodes:
@@ -137,13 +159,14 @@ def enrich(graph: Graph, network: dict, dns: dict) -> tuple[Graph, dict]:
         else:
             for target in node.addresses:
                 ip = ip_value(target)
-                other = [r["key"] for r in candidates if r is not record and ip in r["ips"]]
+                other = sorted(ip_owners.get(ip, set()) - {identity(record)})
                 if ip and ip not in owned and other:
                     conflicts.append({"node": node.id, "name": node.name, "address": ip,
                                       "inventory_owners": other})
         prepared.append((node, record, proposed))
         for ip in owned:
             matched_owners.setdefault(ip, set()).add(node.id)
+    records_by_node = {node.id: identity(record) for node, record, _ in prepared if record}
     aliases_by_node, ambiguous_dns = {}, []
     for alias, answers in sorted(dns.items()):
         resolved = {ip for value in answers if (ip := ip_value(value))}
@@ -151,14 +174,14 @@ def enrich(graph: Graph, network: dict, dns: dict) -> tuple[Graph, dict]:
         inventory_owners = {owner for ip in resolved for owner in ip_owners.get(ip, ())}
         declared = name_owners.get(alias, set())
         shared = any(len(map_owners.get(ip, ())) > 1 for ip in resolved)
-        if nodes and (len(nodes) > 1 or len(inventory_owners) > 1 or len(declared) > 1 or shared):
+        mismatch = declared and any(records_by_node.get(node) not in declared for node in nodes)
+        if nodes and (len(nodes) > 1 or len(inventory_owners) > 1 or len(declared) > 1 or shared or mismatch):
             ambiguous_dns.append({"alias": alias, "addresses": sorted(resolved), "nodes": sorted(nodes),
                                   "inventory_owners": sorted(inventory_owners | declared)})
         elif len(nodes) == 1:
             aliases_by_node.setdefault(next(iter(nodes)), []).append(alias)
     for node, record, proposed in prepared:
-        proposed.extend(alias for alias in aliases_by_node.get(node.id, ())
-                        if not record or alias not in name_owners or record["key"] in name_owners[alias])
+        proposed.extend(aliases_by_node.get(node.id, ()))
         before = list(node.addresses)
         node.addresses = list(dict.fromkeys([*before, *proposed]))
         if node.addresses != before:
@@ -183,13 +206,15 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--report", type=Path, required=True)
     args = parser.parse_args()
+    args.network, args.map, args.dns, args.output, args.report = distinct_paths(
+        parser, args.network, args.map, args.dns, args.output, args.report)
     import yaml
     network = yaml.safe_load(args.network.read_text(encoding="utf-8-sig"))
     graph = Graph.model_validate_json(args.map.read_text(encoding="utf-8-sig"))
     dns = json.loads(args.dns.read_text(encoding="utf-8-sig"))
     updated, report = enrich(graph, network, dns)
-    args.output.write_text(updated.model_dump_json(indent=2), encoding="utf-8")
-    args.report.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+    atomic_text(args.output, updated.model_dump_json(indent=2))
+    atomic_text(args.report, json.dumps(report, ensure_ascii=False, indent=2))
     print(json.dumps({"nodes": len(updated.nodes), "before": report["before"],
                       "after": report["after"], "changed_nodes": len(report["changed_nodes"])}))
 

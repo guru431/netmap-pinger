@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 import ipaddress
 import logging
@@ -11,7 +12,7 @@ import re
 import socket
 import time
 
-from .model import Settings, address
+from .model import address
 from .store import MapStore
 
 log = logging.getLogger(__name__)
@@ -19,13 +20,6 @@ log = logging.getLogger(__name__)
 
 async def resolve_host(target: str, timeout: float) -> str | None:
     """Resolve separately so the shared DNS limit does not serialize slow ICMP probes."""
-    if os.name == "nt":
-        try:
-            answers = await asyncio.wait_for(asyncio.get_running_loop().getaddrinfo(
-                target, None, type=socket.SOCK_DGRAM), timeout)
-            return next((a[4][0] for a in answers if a[0] == socket.AF_INET), answers[0][4][0])
-        except (OSError, TimeoutError, IndexError):
-            return None
     proc = None
     try:
         proc = await asyncio.create_subprocess_exec(
@@ -40,6 +34,36 @@ async def resolve_host(target: str, timeout: float) -> str | None:
             with suppress(ProcessLookupError):
                 proc.kill()
             await proc.wait()
+
+
+class WindowsDNS:
+    def __init__(self, limit):
+        self.pool = ThreadPoolExecutor(max_workers=limit, thread_name_prefix="netmap-dns")
+        self.slots = asyncio.Semaphore(limit)
+
+    async def __call__(self, target, timeout):
+        await self.slots.acquire()
+        try:
+            request = asyncio.get_running_loop().run_in_executor(
+                self.pool, lambda: socket.getaddrinfo(target, None, type=socket.SOCK_DGRAM))
+        except BaseException:
+            self.slots.release()
+            raise
+
+        def finished(future):
+            self.slots.release()
+            if not future.cancelled():
+                future.exception()
+
+        request.add_done_callback(finished)
+        try:
+            answers = await asyncio.wait_for(asyncio.shield(request), timeout)
+            return next((a[4][0] for a in answers if a[0] == socket.AF_INET), answers[0][4][0])
+        except (OSError, TimeoutError, IndexError):
+            return None
+
+    def close(self):
+        self.pool.shutdown(wait=False, cancel_futures=True)
 
 
 async def ping(target: str, timeout: float) -> tuple[str, float | None, str]:
@@ -60,12 +84,12 @@ async def ping(target: str, timeout: float) -> tuple[str, float | None, str]:
             return "up", value / 2 if rtt[1] == "<" else value, ""
         if proc.returncode in (0, 1):
             return "down", None, "Нет ответа ICMP"
-        return "error", None, "Ошибка ping или разрешения DNS"
+        return "error", None, "Ошибка ping"
     except TimeoutError:
         return "error", None, "Превышено время проверки ICMP/DNS"
     except OSError as exc:
         log.warning("Cannot start ICMP probe: %s", type(exc).__name__)
-        return "error", None, "Не удалось запустить ping на сервере"
+        return "local_error", None, "Не удалось запустить ping на сервере"
     finally:
         if proc is not None and proc.returncode is None:
             with suppress(ProcessLookupError):
@@ -109,24 +133,41 @@ def node_status(node, results: dict, now: float, stale_after: float) -> tuple[st
 class Monitor:
     def __init__(self, store: MapStore, *, probe=ping, resolver=resolve_host,
                  clock=time.time, monotonic=time.monotonic, netwatch_mail=False,
-                 probe_limit=None, dns_limit=None):
+                 probe_limit=None, dns_limit=None, check_ping=False, permits=None):
         self.store, self.probe, self.clock, self.monotonic = store, probe, clock, monotonic
         self.resolver = resolver
         self.probe_limit = probe_limit if probe_limit is not None else asyncio.Semaphore(64)
         self.dns_limit = dns_limit if dns_limit is not None else asyncio.Semaphore(5)
         self.netwatch_mail = netwatch_mail
+        self.check_ping = check_ping
+        self.permits = permits or (lambda target: True)
         self.wake = asyncio.Event()
-        self._interval = Settings().interval
+        self.settings = store.graph().settings
+        self._progress_mono = self._completed_mono = self._started_mono = None
+        self._last_observed = store.latest_observation()
+        self.clock_error = False
         self.info = {"running": False, "round_started": None, "last_completed": None,
                      "last_progress": None, "polling": False,
-                     "duration": 0, "last_error": "", "completed": 0, "targets": 0}
+                     "duration": 0, "last_error": "", "completed": 0, "targets": 0,
+                     "ping_error": False}
+
+    def now(self):
+        wall = self.clock()
+        if self._last_observed is not None and wall < self._last_observed:
+            # Keep rows in observation order until corrected UTC reaches the previous high-water mark.
+            self.clock_error = True
+            wall = math.nextafter(self._last_observed, math.inf)
+        else:
+            self.clock_error = False
+        self._last_observed = wall
+        return wall
 
     async def round(self):
         # Probe settings (timeout/concurrency) are a snapshot for the whole round.
         # Topology membership and gap attribution are refreshed only to avoid storing
         # an in-flight result against a node/address removed by an editor.
         graph = self.store.graph()
-        self._interval = graph.settings.interval
+        self.settings = graph.settings
         def membership(current):
             mapping = {}
             for node in current.nodes:
@@ -137,16 +178,25 @@ class Monitor:
 
         members = membership(graph)
         targets = list(members)
-        self.info.update(round_started=self.clock(), last_progress=self.clock(), polling=True,
+        now = self.now()
+        self.info.update(round_started=now, last_progress=now, polling=True,
                          completed=0, targets=len(targets), last_error="")
-        started = self.monotonic()
+        started = self._progress_mono = self._started_mono = self.monotonic()
+        if self.check_ping and (self.info["last_completed"] is None or self.info["ping_error"]):
+            async with self.probe_limit:
+                status, _, _ = await self.probe("127.0.0.1", graph.settings.timeout)
+            if status != "up":
+                self.info.update(ping_error=True, polling=False)
+                return
+        self.info["ping_error"] = False
         pending = iter(targets)
         current_revision = graph.revision
         current_targets = set(targets)
-        gap_after = self.stale_after(graph.settings)
+        current_settings = graph.settings
+        observed = set()
 
         async def worker():
-            nonlocal current_revision, current_targets, members, gap_after
+            nonlocal current_revision, current_targets, members, current_settings
             for target in pending:
                 try:
                     ipaddress.ip_address(target)
@@ -154,27 +204,36 @@ class Monitor:
                     # The LAN resolver is shared with other checks; bound DNS consumers separately.
                     async with self.dns_limit:
                         resolved = await self.resolver(target, graph.settings.timeout)
-                    if resolved is None:
-                        status, rtt, detail = "error", None, "Не удалось разрешить DNS-имя"
-                    else:
-                        async with self.probe_limit:
-                            status, rtt, detail = await self.probe(resolved, graph.settings.timeout)
-                        detail = f"DNS → {resolved}" + (f"; {detail}" if detail else "")
+                else:
+                    resolved = target
+                if resolved is None:
+                    status, rtt, detail = "error", None, "Не удалось разрешить DNS-имя"
                 else:
                     async with self.probe_limit:
-                        status, rtt, detail = await self.probe(target, graph.settings.timeout)
+                        if self.permits(resolved):
+                            status, rtt, detail = await self.probe(resolved, graph.settings.timeout)
+                        else:
+                            status, rtt, detail = "error", None, "Направление запрещено политикой опроса"
+                    if resolved != target:
+                        detail = f"DNS → {resolved}" + (f"; {detail}" if detail else "")
+                if status == "local_error":
+                    self.info["ping_error"] = True
+                    status = "error"
                 # A topology edit may have removed the target while ping was in flight.
                 if self.store.revision() != current_revision:
                     current = self.store.graph()
                     current_revision = current.revision
                     members = membership(current)
                     current_targets = set(members)
-                    gap_after = self.stale_after(current.settings)
+                    current_settings = current.settings
+                checked_at = self.now()
                 if target in current_targets:
-                    self.store.result(target, status, self.clock(), rtt, detail,
-                                      nodes=members[target], gap_after=gap_after)
+                    self.store.result(target, status, checked_at, rtt, detail,
+                                      nodes=members[target], gap_after=self.stale_after(current_settings))
+                    observed.add(target)
                 self.info["completed"] += 1
-                self.info["last_progress"] = self.clock()
+                self.info["last_progress"] = checked_at
+                self._progress_mono = self.monotonic()
 
         tasks = [asyncio.create_task(worker()) for _ in range(min(graph.settings.concurrency, len(targets)))]
         try:
@@ -184,16 +243,21 @@ class Monitor:
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
-        current, now, results = self.store.graph(), self.clock(), self.store.results()
-        self._interval = current.settings.interval
-        gap_after = self.stale_after(current.settings)
+        current, now, results = self.store.graph(), self.now(), self.store.results()
+        self.settings = current.settings
+        duration = self.monotonic() - started
+        gap_after = self.stale_after(current.settings, duration=duration)
         statuses = {node.id: node_status(node, results, now, gap_after)[0] for node in current.nodes}
-        # A topology edit may leave a newly monitored node with samples from older rounds.
-        threshold = (current.settings.netwatch_minutes
-                     if self.netwatch_mail and current.revision == graph.revision else None)
-        self.store.node_results(current.nodes, statuses, now, gap_after, netwatch_minutes=threshold)
+        watched = {node.id: set(node.addresses) for node in graph.nodes if node.netwatch_active
+                   and current.settings.timeout == graph.settings.timeout}
+        watch_nodes = {node.id for node in current.nodes if node.netwatch_active
+                       and watched.get(node.id) == set(node.addresses) and observed.issuperset(node.addresses)}
+        threshold = graph.settings.netwatch_minutes if self.netwatch_mail else None
+        self.store.node_results(current.nodes, statuses, now, gap_after,
+                                netwatch_minutes=threshold, watch_nodes=watch_nodes)
         self.store.statistics.prune(now)
-        self.info.update(last_completed=now, duration=self.monotonic() - started, polling=False)
+        self._completed_mono = self.monotonic()
+        self.info.update(last_completed=now, duration=duration, polling=False)
 
     async def run(self):
         self.info["running"] = True
@@ -207,18 +271,27 @@ class Monitor:
                 except Exception:
                     self.info.update(last_error="Ошибка сборщика. Проверьте журнал сервиса.", polling=False)
                     log.exception("ICMP round failed")
-                    delay = min(self._interval, 5)
+                    delay = min(self.settings.interval, 5)
                 else:
-                    delay = max(1, self._interval - (self.monotonic() - started))
+                    delay = max(1, self.settings.interval - (self.monotonic() - started))
                 with suppress(TimeoutError):
                     await asyncio.wait_for(self.wake.wait(), delay)
         finally:
             self.info["running"] = False
 
-    def stale_after(self, settings=None) -> float:
-        if settings is None:
-            settings = self.store.graph().settings
-        return max(settings.interval * 3, self.info["duration"] * 2 + settings.timeout)
+    def stale_after(self, settings=None, *, duration=None) -> float:
+        settings = settings or self.settings
+        if duration is None:
+            duration = self.info["duration"]
+            if self.info["polling"] and self._progress_mono is not None:
+                tick = self.monotonic()
+                if tick - self._progress_mono <= self.progress_limit(settings):
+                    duration = max(duration, tick - self._started_mono)
+        return max(settings.interval * 3, duration * 2 + settings.timeout)
+
+    @staticmethod
+    def progress_limit(settings):
+        return max(settings.interval * 3, settings.timeout * 2 + 2)
 
     def health(self) -> dict:
         """Readiness requires recent results or bounded progress, including the first round.
@@ -226,16 +299,22 @@ class Monitor:
         A large round can exceed the interval while completing targets continuously.
         DNS plus ping may each consume a timeout before the first result arrives.
         """
-        info, now = self.info.copy(), self.clock()
-        settings = self.store.graph().settings
-        progress_limit = max(settings.interval * 3, settings.timeout * 2 + 2)
+        info, now, tick = self.info.copy(), self.now(), self.monotonic()
+        settings = self.settings
+        progress_limit = self.progress_limit(settings)
         progress = info["last_progress"]
         completed = info["last_completed"]
-        progress_age = None if progress is None else max(0, now - progress)
-        data_age = None if completed is None else max(0, now - completed)
+        progress_age = (tick - self._progress_mono if self._progress_mono is not None else
+                        None if progress is None else max(0, now - progress))
+        data_age = (tick - self._completed_mono if self._completed_mono is not None else
+                    None if completed is None else max(0, now - completed))
         alive = bool(info["running"])
         if not alive:
             status = "stopped"
+        elif self.clock_error:
+            status = "clock_error"
+        elif info["ping_error"]:
+            status = "ping_error"
         elif info["last_error"]:
             status = "error"
         elif info["polling"]:
@@ -249,7 +328,7 @@ class Monitor:
                     data_age=data_age, stale_after=self.stale_after(settings))
 
     def snapshot(self) -> dict:
-        graph, results, now = self.store.graph(), self.store.results(), self.clock()
+        graph, results, now = self.store.graph(), self.store.results(), self.now()
         stale_after = self.stale_after(graph.settings)
         nodes, counts = {}, {}
         for node in graph.nodes:
@@ -257,5 +336,5 @@ class Monitor:
             nodes[node.id] = {"status": status, "addresses": addresses}
             counts[status] = counts.get(status, 0) + 1
         return {"graph": graph.model_dump(), "nodes": nodes, "counts": counts,
-                "monitor": self.info.copy(), "server_time": now, "stale_after": stale_after,
+                "monitor": self.info | {"clock_error": self.clock_error}, "server_time": now, "stale_after": stale_after,
                 "history_since": self.store.history.since(), "netwatch_mail": self.netwatch_mail}

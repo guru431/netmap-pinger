@@ -6,10 +6,26 @@
 .map-views button:first-child {
   border-radius: 4px 0 0 4px;
 }
-.map-views button:last-of-type {
+.map-views #view-diagram {
   margin-left: -1px;
   border-radius: 0 4px 4px 0;
 }
+
+#diagram-overview { margin-inline-start:.35rem; }
+#map[hidden], #site-overview[hidden] { display:none; }
+#site-overview {
+  flex:1; min-height:0; overflow:auto; padding:16px;
+  display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,11rem),1fr));
+  align-content:start; gap:10px;
+}
+.site-summary {
+  display:grid; grid-template-columns:auto minmax(0,1fr); align-items:center;
+  gap:.25rem .55rem; padding:.75rem; text-align:start; white-space:normal;
+  overflow-wrap:anywhere; min-width:0;
+}
+.site-summary small { grid-column:2; color:var(--muted); line-height:1.45; }
+.import-geometry { display:block; margin-top:.5rem; width:min(100%,300px); border:1px solid var(--border); }
+#import-changes { overflow-wrap:anywhere; }
 .map-views button[aria-pressed="true"], .map-views button:focus-visible {
   position: relative;
   z-index: 1;

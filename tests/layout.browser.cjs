@@ -42,6 +42,7 @@ async function check(browserType, mobile=false) {
     });
     const errors=[];page.on('pageerror',error=>errors.push(error.message));
     let stored=fixture(),writes=0,rejectSave=false,diagnosticCalls=0,statisticsQuery;
+    const historyQueries=[];
     let account=null;
     const directory={users:[{id:1,username:'fixture-admin',admin:true}],groups:[],members:[]};
     const maps=[{id:1,name:'Initial map',personal:false,access:'edit'},{id:2,name:'Shared map',personal:false,access:'edit'}];
@@ -92,8 +93,11 @@ async function check(browserType, mobile=false) {
         assert.equal(next.nodes.length,stored.nodes.length);
         assert.equal(next.edges.length,stored.edges.length);
         return route.fulfill({json:{revision:stored.revision,
-          nodes:{added:[newNode],removed:[stored.nodes.find(n=>n.id==='d')],changed:[]},
-          edges:{added:[],removed:[],changed:[]},
+          nodes:{added:[newNode],removed:[stored.nodes.find(n=>n.id==='d')],
+            changed:[{before:{...newNode,x:0},after:{...newNode,x:100}}]},
+          edges:{added:[],removed:[],changed:[{before:{...next.edges[0],geometry:[[0,0],[1,1]]},
+            after:{...next.edges[0],geometry:[[0,0],[2,1]]}}]},
+          metadata:{source:{before:'',after:'Fixture source'}},
           settings:{interval:{before:stored.settings.interval,after:next.settings.interval}},
           stopped_targets:['192.0.2.2']}});
       }
@@ -103,6 +107,22 @@ async function check(browserType, mobile=false) {
         const detail=diagnosticCalls===2?'Diagnostic unavailable (test)':'Адрес не найден у выбранного узла';
         return route.fulfill({status:503,json:{detail}});
       }
+      if(name==='/api/history/objects'){
+        return route.fulfill({json:{server_time:100,items:[{node_id:'__incident__',node_name:'Удалённый узел',
+          target:'',started_at:80,ended_at:95,last_at:90}]}});
+      }
+      if(name==='/api/history'){
+        const query=Object.fromEntries(url.searchParams);
+        historyQueries.push(query);
+        if(query.node_id==='b')return route.fulfill({status:503,json:{detail:'Fixture error'}});
+        const item={id:1,node_id:query.node_id||'a',node_name:query.node_id?'Удалённый узел':'Первый результат',
+          started_at:80,ended_at:95,duration:15,status:'down',target:query.node_id?'':'192.0.2.1',
+          display_start:80,display_end:95,display_duration:15};
+        return route.fulfill({json:{items:[item],next_cursor:query.node_id?null:'fixture-cursor',recorded_since:80}});
+      }
+      if(name==='/api/operations')return route.fulfill({json:{maps:[{id:1,name:'Layout test',
+        collector:{status:'ready',completed:2,targets:2,last_completed:100}}],mail:null}});
+      if(name==='/api/netwatch/test')return route.fulfill({json:{sent:true}});
       if(name==='/api/statistics'){
         statisticsQuery=Object.fromEntries(url.searchParams);
         const measurement={sent:3,received:2,errors:1,loss:100/3,rtt_ms:{min:10,median:14,p95:18,max:20,mean:15,stddev:5}};
@@ -174,6 +194,12 @@ async function check(browserType, mobile=false) {
     assert.deepEqual(await page.locator('#site-layer .diagram-site').allTextContents(),['Site B','Без площадки']);
     assert.equal(await page.locator('.diagram-site-title[aria-label="Приблизить площадку Site B"]').count(),1);
     const fitWidth=await page.evaluate(()=>view.w);
+    await page.locator('#diagram-overview').click();
+    assert.equal(await page.locator('#map').isHidden(),true);
+    await page.locator('#site-overview').getByRole('button',{name:/Site B.*Доступен/}).press('Enter');
+    assert.equal(await page.locator('#site-overview').isHidden(),true);
+    assert.equal(await page.locator('#diagram-site').inputValue(),'site:Site B');
+    await page.locator('#diagram-site').selectOption('');
     await page.locator('.diagram-site-title[aria-label="Приблизить площадку Site B"]').click();
     assert.ok(await page.evaluate(previous=>view.w<previous,fitWidth));
     assert.equal(await page.locator('#diagram-site').inputValue(),'site:Site B');
@@ -449,17 +475,42 @@ async function check(browserType, mobile=false) {
     await upload();await page.locator('#import-dialog').waitFor();
     const preview=await page.locator('#import-changes').textContent();
     assert.match(preview,/Новый узел \[replacement\].*d \[d\].*15 → 25.*Адреса, которые перестанут проверяться192\.0\.2\.2/s);
+    assert.match(preview,/Fixture source/);
+    assert.equal(await page.locator('.import-geometry polyline').count(),2);
+    await page.locator('#import-changes summary').first().click();
+    assert.match(await page.locator('#import-changes details[open]').textContent(),/Было — 0.*Стало — 100/s);
     assert.equal(writes,7);
     await page.locator('#import-dialog').getByRole('button',{name:'Отмена',exact:true}).click();
     assert.equal(writes,7);
     await upload();await page.locator('#import-dialog').waitFor();
     await page.locator('#apply-import').click();await waitWrites(8);
     assert.deepEqual(stored,{...replacement,revision:replacement.revision+1});
+    if(await page.locator('#close-details').isVisible())await page.locator('#close-details').click();
+    await page.locator('#history-button').click();
+    await page.locator('#history-rows').getByText('Первый результат').waitFor();
+    await page.locator('#history-node').selectOption('b');
+    await page.locator('#history-summary').getByText(/Fixture error/).waitFor();
+    assert.equal(await page.locator('#history-rows tr').count(),0);
+    assert.equal(await page.locator('#history-more').isVisible(),false);
+    await page.locator('#history-dialog summary').click();
+    await page.locator('#history-search').fill('удалённый');
+    await page.locator('#history-search-form button').click();
+    await page.locator('#history-search-results button').first().click();
+    await page.locator('#history-rows').getByText('Удалённый узел').waitFor();
+    assert.equal(historyQueries.at(-1).node_id,'__incident__');
+    assert.equal(historyQueries.at(-1).cursor,undefined);
+    await page.locator('#history-timeline').waitFor();
+    await page.locator('#history-dialog [data-close]').click();
     await page.locator('#settings-button').click();
     const recipient=page.getByLabel('Почта для уведомлений');
     const minutes=page.getByLabel('Задержка уведомления об обрыве, минут');
     assert.equal(await recipient.inputValue(),'alerts@example.org');
     assert.equal(await minutes.inputValue(),'10');
+    await page.locator('#netwatch-test').click();
+    await page.locator('#netwatch-test-status').getByText('Пробное письмо отправлено').waitFor();
+    await page.locator('#operations-button').click();
+    await page.locator('#operations-results').getByText('Layout test').waitFor();
+    await page.locator('#operations-dialog [data-close]').click();
     await recipient.fill('alerts+map@example.org');
     await minutes.fill('3');
     await page.locator('#settings-dialog').getByRole('button',{name:'Сохранить'}).click();

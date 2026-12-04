@@ -311,7 +311,7 @@ def test_primary_identity_beats_stale_foreign_address_and_reports_conflict():
     updated, report = enrich(Graph(nodes=[n]), network, {"second": ["10.0.0.2"]})
     assert "10.0.0.1" in updated.nodes[0].addresses
     assert "second" not in updated.nodes[0].addresses
-    assert report["conflicts"][0]["inventory_owners"] == ["second"]
+    assert report["conflicts"][0]["inventory_owners"] == ["servers-windows/second"]
 
 
 def test_dns_aliases_need_unique_owner_even_if_shared_ip_is_already_on_map():

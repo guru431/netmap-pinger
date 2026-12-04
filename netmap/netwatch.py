@@ -7,7 +7,9 @@ from email.message import EmailMessage
 from email.utils import make_msgid
 import logging
 import smtplib
+import sqlite3
 import ssl
+import time
 
 from .model import Graph, Node
 
@@ -34,18 +36,26 @@ def send_email(message_id: str, subject: str, body: str, *, recipient: str,
 
 
 class Netwatch:
-    def __init__(self, conn):
-        self.conn = conn
+    def __init__(self, conn, clock=time.time):
+        self.conn, self.clock = conn, clock
         self.queued = asyncio.Event()
-        conn.executescript("""
-            CREATE TABLE IF NOT EXISTS netwatch_outages (
+        self.delivery = {"status": "disabled", "last_delivered": None}
+        conn.execute("""CREATE TABLE IF NOT EXISTS netwatch_outages (
                 node_id TEXT PRIMARY KEY, started_at REAL NOT NULL, last_down_at REAL NOT NULL,
                 announced INTEGER NOT NULL DEFAULT 0
-            );
-            CREATE TABLE IF NOT EXISTS netwatch_outbox (
-                id INTEGER PRIMARY KEY, message_id TEXT NOT NULL, subject TEXT NOT NULL, body TEXT NOT NULL
-            );
-        """)
+            )""")
+        conn.execute("""CREATE TABLE IF NOT EXISTS netwatch_outbox (
+                id INTEGER PRIMARY KEY, message_id TEXT NOT NULL, subject TEXT NOT NULL, body TEXT NOT NULL,
+                queued_at REAL
+            )""")
+        if "queued_at" not in {row[1] for row in conn.execute("PRAGMA table_info(netwatch_outbox)")}:
+            conn.execute("ALTER TABLE netwatch_outbox ADD COLUMN queued_at REAL")
+        conn.execute("""CREATE TABLE IF NOT EXISTS netwatch_delivery (
+            id INTEGER PRIMARY KEY CHECK(id=1), last_delivered REAL NOT NULL
+        )""")
+        previous = conn.execute("SELECT last_delivered FROM netwatch_delivery WHERE id=1").fetchone()
+        if previous is not None:
+            self.delivery["last_delivered"] = previous[0]
 
     def topology_changed(self, previous: Graph, current: Graph):
         tracked = {node.id: set(node.addresses) for node in current.nodes if node.netwatch_active}
@@ -84,32 +94,57 @@ class Netwatch:
         event = "снова доступен" if threshold_minutes is None else f"недоступен {threshold_minutes} мин."
         start_time, event_time = (datetime.fromtimestamp(ts, MSK).strftime("%d.%m.%Y %H:%M:%S")
                                   for ts in (started, now))
-        self.conn.execute("INSERT INTO netwatch_outbox (message_id, subject, body) VALUES (?, ?, ?)", (
+        self.conn.execute("INSERT INTO netwatch_outbox (message_id, subject, body, queued_at) VALUES (?, ?, ?, ?)", (
             make_msgid(domain="netmap.invalid"), f"Netwatch · {name} · {event}",
             f"Узел: {name}\nОсновной адрес: {node.addresses[0]}\n"
-            f"Первый замер без ответа: {start_time} МСК\nСобытие: {event_time} МСК\n",
+            f"Первый замер без ответа: {start_time} МСК\nСобытие: {event_time} МСК\n", now,
         ))
         self.queued.set()
 
     async def deliver(self, send, get_recipient):
         """Retries keep the oldest message in SQLite and never delay the ICMP scheduler."""
+        acknowledged = None
         while True:
             self.queued.clear()
-            pending = self.conn.execute("SELECT * FROM netwatch_outbox ORDER BY id LIMIT 1").fetchone()
-            if pending is None:
-                await self.queued.wait()
-                continue
-            recipient = get_recipient()
-            if not recipient:
-                await asyncio.sleep(RETRY_SECONDS)
-                continue
             try:
+                if acknowledged is not None:
+                    with self.conn:
+                        self.conn.execute("DELETE FROM netwatch_outbox WHERE id=? AND message_id=?", acknowledged)
+                        self.conn.execute("""INSERT INTO netwatch_delivery VALUES (1,?)
+                            ON CONFLICT(id) DO UPDATE SET last_delivered=excluded.last_delivered""",
+                                          (self.delivery["last_delivered"],))
+                    acknowledged = None
+                pending = self.conn.execute("SELECT * FROM netwatch_outbox ORDER BY id LIMIT 1").fetchone()
+                if pending is None:
+                    self.delivery["status"] = "idle"
+                    await self.queued.wait()
+                    continue
+                recipient = get_recipient()
+                if not recipient:
+                    self.delivery["status"] = "waiting_for_recipient"
+                    await asyncio.sleep(RETRY_SECONDS)
+                    continue
+                self.delivery["status"] = "sending"
                 await asyncio.to_thread(send, pending["message_id"], pending["subject"], pending["body"],
                                         recipient=recipient)
+                acknowledged = (pending["id"], pending["message_id"])
+                self.delivery["last_delivered"] = self.clock()
+            except sqlite3.OperationalError as exc:
+                self.delivery["status"] = "database_error"
+                log.warning("Netwatch queue unavailable (%s). Will retry in %ds.",
+                            type(exc).__name__, RETRY_SECONDS)
+                await asyncio.sleep(RETRY_SECONDS)
             except OSError as exc:
+                self.delivery["status"] = "smtp_error"
                 log.warning("Netwatch mail delivery failed (%s). Will retry in %ds.",
                             type(exc).__name__, RETRY_SECONDS)
                 await asyncio.sleep(RETRY_SECONDS)
-                continue
-            with self.conn:
-                self.conn.execute("DELETE FROM netwatch_outbox WHERE id=?", (pending["id"],))
+
+    def health(self, now):
+        info = self.delivery.copy()
+        try:
+            count, oldest = self.conn.execute("""SELECT COUNT(*),
+                (SELECT queued_at FROM netwatch_outbox ORDER BY id LIMIT 1) FROM netwatch_outbox""").fetchone()
+        except sqlite3.Error:
+            return info | {"status": "database_error", "queued": None, "oldest_age": None}
+        return info | {"queued": count, "oldest_age": max(0, now - oldest) if oldest is not None else None}

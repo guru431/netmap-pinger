@@ -7,6 +7,7 @@ import json
 import os
 
 from anyio import CancelScope
+from starlette.responses import JSONResponse, StreamingResponse
 
 from .model import address
 
@@ -39,7 +40,10 @@ class Diagnostics:
         self.active += 1
         return True
 
-    async def stream(self, kind: str, target: str):
+    def response(self, kind: str, target: str):
+        return DiagnosticResponse(self, kind, target)
+
+    async def stream(self, kind: str, target: str, *, release=True):
         proc = None
         try:
             yield event(type="start", command=kind, target=target)
@@ -67,4 +71,26 @@ class Diagnostics:
                             proc.kill()
                         await proc.wait()
             finally:
-                self.active -= 1
+                if release:
+                    self.active -= 1
+
+
+class DiagnosticResponse(StreamingResponse):
+    def __init__(self, runner, kind, target):
+        self.runner = runner
+        self.events = runner.stream(kind, target, release=False)
+        super().__init__(self.events, media_type="application/x-ndjson",
+                         headers={"X-Accel-Buffering": "no"})
+
+    async def __call__(self, scope, receive, send):
+        if not self.runner.reserve():
+            return await JSONResponse({"detail": "Уже выполняются три команды. Дождитесь завершения."},
+                                      status_code=429)(scope, receive, send)
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            try:
+                with CancelScope(shield=True):
+                    await self.events.aclose()
+            finally:
+                self.runner.active -= 1

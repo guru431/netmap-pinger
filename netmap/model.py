@@ -146,27 +146,36 @@ class Graph(StrictModel):
 
 
 def replacement_preview(current: Graph, proposed: Graph) -> dict:
-    def changes(before, after, describe):
+    def changes(before, after, describe, geometry=False):
         added = [describe(after[id_], proposed) for id_ in after.keys() - before.keys()]
         removed = [describe(before[id_], current) for id_ in before.keys() - after.keys()]
         changed = [{"before": describe(before[id_], current),
                     "after": describe(after[id_], proposed)}
-                   for id_ in sorted(before.keys() & after.keys()) if before[id_] != after[id_]]
+                   for id_ in sorted(before.keys() & after.keys())
+                   if before[id_] != after[id_] or (geometry and
+                       edge_geometry(before[id_], current) != edge_geometry(after[id_], proposed))]
         return {"added": sorted(added, key=lambda row: row["id"]),
                 "removed": sorted(removed, key=lambda row: row["id"]), "changed": changed}
 
     def node_description(node, graph):
-        return node.model_dump(include={"id", "name", "addresses", "enabled", "allow_offline", "netwatch",
-                                        "site", "address_channels"})
+        return node.model_dump()
 
-    current_names, proposed_names = ({node.id: node.name for node in graph.nodes}
-                                     for graph in (current, proposed))
+    current_nodes, proposed_nodes = ({node.id: node for node in graph.nodes} for graph in (current, proposed))
+
+    def edge_geometry(edge, graph):
+        nodes = current_nodes if graph is current else proposed_nodes
+        points = list(edge.points) or [None, None]
+        for endpoint, index in ((edge.from_id, 0), (edge.to_id, -1)):
+            if endpoint in nodes:
+                node = nodes[endpoint]
+                points[index] = (node.x, node.y)
+        return points
 
     def edge_description(edge, graph):
-        names = current_names if graph is current else proposed_names
-        return {"id": edge.id, "label": edge.label, "from": names.get(edge.from_id),
-                "to": names.get(edge.to_id), "from_id": edge.from_id, "to_id": edge.to_id,
-                "color": edge.color}
+        nodes = current_nodes if graph is current else proposed_nodes
+        return edge.model_dump() | {"from": nodes[edge.from_id].name if edge.from_id in nodes else None,
+                                    "to": nodes[edge.to_id].name if edge.to_id in nodes else None,
+                                    "geometry": edge_geometry(edge, graph)}
 
     current_targets = {target for node in current.nodes if node.enabled for target in node.addresses}
     proposed_targets = {target for node in proposed.nodes if node.enabled for target in node.addresses}
@@ -174,8 +183,11 @@ def replacement_preview(current: Graph, proposed: Graph) -> dict:
     return {
         "revision": current.revision,
         "nodes": changes({n.id: n for n in current.nodes}, {n.id: n for n in proposed.nodes}, node_description),
-        "edges": changes({e.id: e for e in current.edges}, {e.id: e for e in proposed.edges}, edge_description),
+        "edges": changes({e.id: e for e in current.edges}, {e.id: e for e in proposed.edges},
+                         edge_description, geometry=True),
         "settings": {key: {"before": value, "after": proposed_settings[key]}
                      for key, value in current_settings.items() if value != proposed_settings[key]},
         "stopped_targets": sorted(current_targets - proposed_targets),
+        "metadata": {key: {"before": getattr(current, key), "after": getattr(proposed, key)}
+                     for key in ("name", "source", "import_notes") if getattr(current, key) != getattr(proposed, key)},
     }

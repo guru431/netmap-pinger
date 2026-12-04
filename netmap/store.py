@@ -32,8 +32,8 @@ class MapStore:
     def revision(self) -> int:
         return self.conn.execute("SELECT revision FROM topology WHERE id=?", (self.map_id,)).fetchone()[0]
 
-    def save(self, graph: Graph) -> Graph:
-        previous = self.graph() if self.netwatch else None
+    def save(self, graph: Graph, *, gap_after=None, observed_at=None, audit=None) -> Graph:
+        previous = self.graph()
         updated = graph.model_copy(update={"revision": graph.revision + 1})
         with self.conn:
             changed = self.conn.execute(
@@ -42,7 +42,10 @@ class MapStore:
             ).rowcount
             if not changed:
                 raise Conflict("Карта изменена в другом окне. Обновите страницу и повторите правку.")
-            self.history.topology_changed(graph, self.clock())
+            self.history.topology_changed(
+                graph, self.clock() if observed_at is None else observed_at,
+                previous.settings.interval * 3 if gap_after is None else gap_after,
+            )
             if self.netwatch:
                 self.netwatch.topology_changed(previous, updated)
             targets = {a for n in graph.nodes if n.enabled for a in n.addresses}
@@ -51,6 +54,8 @@ class MapStore:
                 "SELECT target FROM probes WHERE map_id=?", (self.map_id,))
                         if row[0] not in targets]
             self.conn.executemany("DELETE FROM probes WHERE map_id=? AND target=?", obsolete)
+            if audit is not None:
+                audit()
         return updated
 
     def result(self, target: str, status: str, checked_at: float,
@@ -63,21 +68,29 @@ class MapStore:
                                       (self.map_id, target, status, checked_at, rtt_ms, detail)).rowcount
             if saved:
                 self.statistics.record(target, status, checked_at, rtt_ms)
-            for node in nodes:
-                self.history.record(node.id, node.name, target, status, checked_at, gap_after, detail)
+                for node in nodes:
+                    self.history.record(node.id, node.name, target, status, checked_at, gap_after, detail)
 
     def node_results(self, nodes, statuses, checked_at: float, gap_after: float, *,
-                     netwatch_minutes: int | None = None):
+                     netwatch_minutes: int | None = None, watch_nodes=None):
         with self.conn:
             for node in nodes:
                 status = statuses[node.id]
                 self.history.record(node.id, node.name, "", status, checked_at, gap_after)
-                if self.netwatch and netwatch_minutes is not None and node.netwatch_active:
+                if (self.netwatch and netwatch_minutes is not None and node.netwatch_active
+                        and (watch_nodes is None or node.id in watch_nodes)):
                     self.netwatch.observe(node, status, checked_at, gap_after, threshold_minutes=netwatch_minutes)
 
     def results(self) -> dict:
         return {row["target"]: dict(row) for row in self.conn.execute(
             "SELECT target,status,checked_at,rtt_ms,detail FROM probes WHERE map_id=?", (self.map_id,))}
+
+    def latest_observation(self):
+        return self.conn.execute("""SELECT MAX(ts) FROM (
+            SELECT MAX(checked_at) AS ts FROM probes WHERE map_id=?
+            UNION ALL SELECT MAX(started_at) FROM history WHERE map_id=?
+            UNION ALL SELECT MAX(last_at) FROM history WHERE map_id=? AND ended_at IS NULL
+        )""", (self.map_id, self.map_id, self.map_id)).fetchone()[0]
 
 
 class Store(MapStore):
@@ -94,6 +107,7 @@ class Store(MapStore):
         conn = sqlite3.connect(self.path)
         try:
             conn.row_factory = sqlite3.Row
+            conn.create_function("casefold", 1, str.casefold, deterministic=True)
             conn.execute("PRAGMA journal_mode=WAL")
             conn.execute("PRAGMA foreign_keys=ON")
             with conn:
@@ -101,7 +115,8 @@ class Store(MapStore):
                 self._schema(conn)
                 History.initialize(conn)
                 ProbeStatistics.initialize(conn)
-            super().__init__(conn, clock, 1, Netwatch(conn))
+                netwatch = Netwatch(conn, clock=clock)
+            super().__init__(conn, clock, 1, netwatch)
         except BaseException:
             conn.close()
             raise

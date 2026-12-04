@@ -2,7 +2,7 @@
 
 const requestedMap = new URLSearchParams(location.search).get('map');
 let activeMapId = Number.isSafeInteger(Number(requestedMap)) && Number(requestedMap)>0 ? Number(requestedMap) : null;
-const mapAPIs = /^api\/(state|history|statistics|map(?:\/preview)?|poll|diagnostics|export|watch)(?:\?|$)/;
+const mapAPIs = /^api\/(state|history(?:\/objects)?|statistics|map(?:\/(?:preview|target-check))?|poll|diagnostics|export|watch)(?:\?|$)/;
 
 function mapEndpoint(path){
   if(!activeMapId||!mapAPIs.test(path))return path;
@@ -145,8 +145,28 @@ async function loadDirectory(groupId){
   const directory=await api('api/admin/directory');
   if(generation!==directoryLoad)return;
   directoryData=directory;
-  $('account-list').replaceChildren(...directory.users.map(user=>
-    accessRow(user.username+(user.admin?` · ${tr('Администратор')}`:''))));
+  $('account-list').replaceChildren(...directory.users.map(user=>{
+    if(user.admin)return accessRow(`${user.username} · ${tr('Администратор')}`);
+    const action=html('button','text-button',user.disabled?tr('Включить'):tr('Отключить'));
+    action.type='button';
+    action.addEventListener('click',async()=>{
+      if(!user.disabled){
+        $('disable-account-dialog').dataset.user=user.id;
+        $('disable-account-title').textContent=tr('Отключить аккаунт {0}',user.username);
+        const recipients=directory.users.filter(candidate=>candidate.id!==user.id&&!candidate.disabled);
+        $('disable-account-transfer').replaceChildren(new Option(tr('Сохранить у владельца без опроса'),''),
+          ...recipients.map(candidate=>new Option(tr('Передать аккаунту {0}',candidate.username),candidate.id)));
+        notice('disable-account-error');$('disable-account-dialog').showModal();return;
+      }
+      action.disabled=true;
+      try{
+        await api(`api/admin/users/${user.id}/state`,jsonOptions('PUT',{disabled:false}));
+        await loadDirectory();
+      }catch(error){notice('directory-error',error.message);}
+      finally{action.disabled=false;}
+    });
+    return accessRow(user.username+(user.disabled?` · ${tr('Отключён')}`:''),action);
+  }));
   setOptions('group-picker',directory.groups.map(group=>new Option(group.name,group.id)),groupId);
   drawMembers();
 }
@@ -169,6 +189,128 @@ bindAccessForm('create-user-form','directory-error',async()=>{
   $('create-user-form').reset();
   notice('directory-status',tr('Аккаунт создан'));
   await loadDirectory();
+});
+
+bindAccessForm('disable-account-form','disable-account-error',async()=>{
+  const dialog=$('disable-account-dialog'), owner=$('disable-account-transfer').value;
+  await api(`api/admin/users/${dialog.dataset.user}/state`,jsonOptions('PUT',{
+    disabled:true, transfer_to:owner?Number(owner):null
+  }));
+  dialog.close();
+  await loadDirectory();
+});
+
+const operationStatus={
+  stopped:tr('Остановлен'),starting:tr('Запускается'),ready:tr('Работает'),stalled:tr('Нет прогресса'),
+  stale:tr('Данные устарели'),error:tr('Ошибка проверки'),clock_error:tr('Часы сервера переведены назад'),
+  ping_error:tr('Сервер не может выполнить ping'),disabled:tr('Выключена'),idle:tr('Готова'),
+  sending:tr('Отправка'),database_error:tr('Ошибка базы данных'),smtp_error:tr('Ошибка SMTP'),
+  waiting_for_recipient:tr('Ожидает адрес получателя')
+};
+
+async function loadOperations(){
+  const refresh=$('operations-refresh'),body=$('operations-results');
+  refresh.disabled=true;notice('operations-status');
+  try{
+    const {maps,mail}=await api('api/operations');
+    const rows=maps.map(({name,collector})=>{
+      const {status,completed,targets,last_completed}=collector;
+      const parts=[operationStatus[status]||status,tr("{0}/{1} адресов",completed,targets)];
+      if(last_completed!==null)parts.push(tr("Последний цикл — {0} МСК",historyTime(last_completed)));
+      const row=html('div','access-row');row.append(html('strong','',name),html('p','',parts.join(' · ')));
+      return row;
+    });
+    if(mail){
+      const parts=[operationStatus[mail.status]||mail.status];
+      if(mail.queued!==null)parts.push(tr("Писем в очереди — {0}",mail.queued));
+      if(mail.oldest_age!==null)parts.push(tr("Возраст старейшего — {0}",historyDuration(mail.oldest_age)));
+      if(mail.last_delivered!==null)parts.push(tr("Последняя доставка — {0} МСК",historyTime(mail.last_delivered)));
+      rows.push(html('h3','','Netwatch'),html('p','',parts.join(' · ')));
+    }
+    body.replaceChildren(...rows);
+    if(!rows.length)notice('operations-status',tr('Нет доступных карт'));
+  }catch(error){notice('operations-status',error.message);}
+  finally{refresh.disabled=false;}
+}
+for(const id of ['operations-button','account-operations'])$(id).addEventListener('click',()=>{
+  $('operations-results').replaceChildren();$('operations-dialog').showModal();loadOperations();
+});
+$('operations-refresh').addEventListener('click',loadOperations);
+$('netwatch-test').addEventListener('click',async()=>{
+  const button=$('netwatch-test');button.disabled=true;notice('netwatch-test-status',tr('Отправка'));
+  try{
+    await api('api/netwatch/test',{method:'POST',signal:AbortSignal.timeout(60000)});
+    notice('netwatch-test-status',tr('Пробное письмо отправлено'));
+  }catch(error){notice('netwatch-test-status',error.message);}
+  finally{button.disabled=false;}
+});
+
+let auditBefore=null;
+const auditActions={
+  create_user:tr('Создан аккаунт'),disable_user:tr('Аккаунт отключён'),enable_user:tr('Аккаунт включён'),
+  transfer_private_map:tr('Передана личная карта'),create_map:tr('Создана карта'),edit_map:tr('Изменена карта'),
+  import:tr('Импорт карты'),create_group:tr('Создана группа'),group_member_added:tr('Добавлен участник группы'),
+  group_member_removed:tr('Исключён участник группы'),probe_policy:tr('Изменены направления опроса'),
+  grant_user_view:tr('Пользователю выдан просмотр'),grant_group_view:tr('Группе выдан просмотр'),
+  grant_user_edit:tr('Пользователю выдано редактирование'),grant_group_edit:tr('Группе выдано редактирование'),
+  grant_user_revoke:tr('Доступ пользователя отозван'),grant_group_revoke:tr('Доступ группы отозван')
+};
+async function loadAudit(){
+  const more=$('audit-more');more.disabled=true;
+  try{
+    const {entries}=await api('api/admin/audit'+(auditBefore===null?'':`?before=${auditBefore}`));
+    $('audit-items').append(...entries.map(row=>{
+      const parts=[historyTime(row.occurred_at),row.actor,auditActions[row.action]||row.action,tr('Применено')];
+      if(row.map_id!==null)parts.push(tr('Карта {0}',row.map_id));
+      if(row.subject_id!==null)parts.push(tr('Запись {0}',row.subject_id));
+      if(row.related_id!==null)parts.push(tr('Связанная запись {0}',row.related_id));
+      if(row.from_revision!==null)parts.push(`${row.from_revision} → ${row.to_revision}`);
+      return html('li','',parts.join(' · '));
+    }));
+    auditBefore=entries.at(-1)?.id??auditBefore;more.hidden=entries.length<100;
+    notice('audit-status',auditBefore===null?tr('Записей не найдено'):'');
+  }catch(error){notice('audit-status',error.message);}
+  finally{more.disabled=false;}
+}
+$('audit-button').addEventListener('click',()=>{
+  auditBefore=null;$('audit-items').replaceChildren();$('audit-more').hidden=true;notice('audit-status');
+  $('audit-dialog').showModal();loadAudit();
+});
+$('audit-more').addEventListener('click',loadAudit);
+
+let policyLoad=0;
+const policyMap=$('probe-policy-map'), policyOn=$('probe-policy-on'), policyNetworks=$('probe-policy-networks');
+async function loadProbePolicy(){
+  const generation=++policyLoad, save=$('probe-policy-form').querySelector('[type=submit]');
+  save.disabled=true;policyOn.disabled=policyNetworks.disabled=true;notice('probe-policy-status');
+  if(!policyMap.value)return;
+  try{
+    const {networks}=await api(`api/admin/maps/${policyMap.value}/probe-policy`);
+    if(generation!==policyLoad)return;
+    policyOn.checked=networks!==null;
+    policyNetworks.value=(networks||[]).join('\n');
+    save.disabled=policyOn.disabled=false;policyNetworks.disabled=!policyOn.checked;
+  }catch(error){if(generation===policyLoad)notice('probe-policy-status',error.message);}
+}
+$('probe-policy-button').addEventListener('click',async()=>{
+  policyMap.replaceChildren();await loadProbePolicy();$('probe-policy-dialog').showModal();
+  try{
+    const {maps}=await api('api/admin/probe-maps');
+    setOptions('probe-policy-map',maps.map(map=>new Option(map.name||tr('Личная карта {0} · {1}',map.id,map.owner),map.id)),activeMapId);
+    await loadProbePolicy();
+  }catch(error){notice('probe-policy-status',error.message);}
+});
+policyMap.addEventListener('change',loadProbePolicy);
+policyOn.addEventListener('change',()=>policyNetworks.disabled=!policyOn.checked);
+bindAccessForm('probe-policy-form','probe-policy-status',async()=>{
+  const mapId=policyMap.value;
+  policyMap.disabled=true;
+  try{
+    const {networks}=await api(`api/admin/maps/${mapId}/probe-policy`,jsonOptions('PUT',{
+      networks:policyOn.checked?policyNetworks.value.split(/\s+/).filter(Boolean):null
+    }));
+    policyNetworks.value=(networks||[]).join('\n');notice('probe-policy-status',tr('Настройки сохранены'));
+  }finally{policyMap.disabled=false;}
 });
 
 function drawMembers(){

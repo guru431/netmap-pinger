@@ -1,7 +1,9 @@
 'use strict';
 
-let historyItems=[],historyCursor=null,historyWindow=null,historyRequest=0,historyBusy=false;
+let historyItems=[],historyCursor=null,historyWindow=null,historyRequest=0,historyBusy=false,historyPage=null;
 let historyIncidentNodes=[];
+let historySearch=0;
+const allIncidentNodes=':incident';
 const historyDate=new Intl.DateTimeFormat(uiLocale,{timeZone:'Europe/Moscow',year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit'});
 function historyTime(ts){return historyDate.format(new Date(ts*1000));}
 function historyDuration(seconds){
@@ -31,9 +33,10 @@ function openHistory(nodeId='',target=null,context=null){
   $('history-period').value=target?'3600':'86400';historyTargets(target||'');historyPeriod();
   if(context){
     $('history-period').value='custom';$('history-from').value=moscowInput(context.since,true);$('history-until').value=moscowInput(context.until,true);
-    $('history-node').add(new Option(tr("Все узлы инцидента"),'__incident__'));$('history-node').value='__incident__';
+    $('history-node').add(new Option(tr("Все узлы инцидента"),allIncidentNodes));$('history-node').value=allIncidentNodes;
     $('history-problems').checked=false;
   }
+  $('history-search-form').reset();$('history-search-results').replaceChildren();notice('history-search-status');
   $('history-dialog').showModal();loadHistory();
 }
 function drawHistory(){
@@ -58,7 +61,7 @@ function drawHistory(){
 }
 function drawHistoryTimeline(){
   const timeline=$('history-timeline');
-  const oneEntity=!!$('history-node').value&&$('history-node').value!=='__incident__'&&($('history-level').value==='node'||!!$('history-target').value);
+  const oneEntity=!!$('history-node').value&&$('history-node').value!==allIncidentNodes&&($('history-level').value==='node'||!!$('history-target').value);
   timeline.toggleAttribute('hidden',!oneEntity||!historyWindow);timeline.replaceChildren();if(timeline.hasAttribute('hidden'))return;
   const [start,end]=historyWindow;
   // The unpainted background means no displayed observations, never assumed availability.
@@ -71,20 +74,31 @@ function drawHistoryTimeline(){
   }
 }
 async function loadHistory(more=false){
-  if(more&&historyBusy)return;
+  if(more&&(historyBusy||!historyCursor||!historyPage))return;
   const version=++historyRequest;historyBusy=true;$('history-more').disabled=true;
-  const since=Date.parse($('history-from').value+'+03:00')/1000,until=Date.parse($('history-until').value+'+03:00')/1000;
-  if(!Number.isFinite(since)||!Number.isFinite(until)||since>=until){toast(tr("Укажите корректный период истории"));historyBusy=false;return;}
-  const query=new URLSearchParams({since:String(since),until:String(until),level:$('history-level').value,problems:String($('history-problems').checked)});
-  if($('history-node').value==='__incident__')for(const id of historyIncidentNodes)query.append('node_ids',id);
-  else if($('history-node').value)query.set('node_id',$('history-node').value);
-  if($('history-level').value==='address'&&$('history-target').value)query.set('target',$('history-target').value);
-  if(more&&historyCursor)query.set('cursor',historyCursor);
-  $('history-summary').textContent=tr("Загрузка истории…");
   try{
+    if(!more){
+      historyItems=[];historyCursor=null;historyWindow=null;historyPage=null;
+      drawHistory();$('history-empty').hidden=true;
+    }
+    let query;
+    if(more){
+      query=new URLSearchParams(historyPage);
+      query.set('cursor',historyCursor);
+    }else{
+      const since=Date.parse($('history-from').value+'+03:00')/1000,until=Date.parse($('history-until').value+'+03:00')/1000;
+      if(!Number.isFinite(since)||!Number.isFinite(until)||since>=until)throw new Error(tr("Укажите корректный период истории"));
+      query=new URLSearchParams({since:String(since),until:String(until),level:$('history-level').value,problems:String($('history-problems').checked)});
+      if($('history-node').value===allIncidentNodes)for(const id of historyIncidentNodes)query.append('node_ids',id);
+      else if($('history-node').value)query.set('node_id',$('history-node').value);
+      if($('history-level').value==='address'&&$('history-target').value)query.set('target',$('history-target').value);
+    }
+    $('history-summary').textContent=tr("Загрузка истории…");
     const data=await api('api/history?'+query);
     if(version!==historyRequest||!$('history-dialog').open)return;
-    historyItems=more?[...historyItems,...data.items]:data.items;historyCursor=data.next_cursor;historyWindow=[since,until];
+    if(!more)historyPage=query.toString();
+    historyItems=more?[...historyItems,...data.items]:data.items;historyCursor=data.next_cursor;
+    historyWindow=[Number(query.get('since')),Number(query.get('until'))];
     $('history-summary').textContent=data.recorded_since===null?tr("История начнётся после первой проверки новым сборщиком."):tr("История ведётся с {0} МСК · показано событий: {1}{2}", historyTime(data.recorded_since), historyItems.length, historyCursor?tr(" · есть ещё"):'');
     for(const item of data.items){
       if(!Array.from($('history-node').options).some(o=>o.value===item.node_id))$('history-node').add(new Option(item.node_name+tr(" (в истории)"),item.node_id));
@@ -94,6 +108,34 @@ async function loadHistory(more=false){
   }catch(error){if(version===historyRequest){$('history-summary').textContent=tr("Не удалось получить историю: ")+error.message;}}
   finally{if(version===historyRequest){historyBusy=false;$('history-more').disabled=false;}}
 }
+
+$('history-search-form').addEventListener('submit',async event=>{
+  event.preventDefault();
+  const version=++historySearch, results=$('history-search-results');
+  results.replaceChildren();notice('history-search-status',tr("Загрузка истории…"));
+  try{
+    const {items,server_time}=await api('api/history/objects?'+new URLSearchParams({q:$('history-search').value.trim()}));
+    if(version!==historySearch||!$('history-dialog').open)return;
+    notice('history-search-status',items.length?'':tr("Записей не найдено"));
+    results.replaceChildren(...items.map(item=>{
+      const button=html('button','text-button',[item.node_name,item.target,historyTime(item.started_at)].filter(Boolean).join(' · '));
+      button.type='button';
+      button.addEventListener('click',()=>{
+        const node=$('history-node');
+        if(!Array.from(node.options).some(option=>option.value===item.node_id))node.add(new Option(item.node_name,item.node_id));
+        node.value=item.node_id;
+        $('history-level').value=item.target?'address':'node';
+        historyTargets(item.target);
+        $('history-problems').checked=false;
+        $('history-period').value='custom';
+        $('history-from').value=moscowInput(Math.floor(item.started_at)-1,true);
+        $('history-until').value=moscowInput(Math.ceil(item.ended_at??server_time)+1,true);
+        loadHistory();$('history-summary').focus();
+      });
+      return button;
+    }));
+  }catch(error){if(version===historySearch)notice('history-search-status',error.message);}
+});
 $('history-button').addEventListener('click',()=>openHistory());
 $('node-history').addEventListener('click',()=>openHistory(selected));
 $('history-filters').addEventListener('submit',event=>{event.preventDefault();historyPeriod();loadHistory();});
@@ -104,4 +146,4 @@ $('history-period').addEventListener('change',()=>{historyPeriod();loadHistory()
 $('history-problems').addEventListener('change',()=>loadHistory());
 for(const id of ['history-from','history-until'])$(id).addEventListener('input',()=>$('history-period').value='custom');
 $('history-more').addEventListener('click',()=>loadHistory(true));
-$('history-dialog').addEventListener('close',()=>{historyRequest++;historyBusy=false;});
+$('history-dialog').addEventListener('close',()=>{historyRequest++;historySearch++;historyBusy=false;});

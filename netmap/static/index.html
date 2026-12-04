@@ -112,7 +112,7 @@
   <header class="topbar">
     <a class="brand" href="./"><span class="brand-mark" aria-hidden="true">⌘</span><span><span>Netmap Pinger</span><small id="map-name" data-i18n>Мониторинг</small></span></a>
     <nav class="map-toolbar" aria-label="Управление картой" data-i18n-attrs="aria-label">
-      <div class="map-views" role="group" aria-label="Вид карты" data-i18n-attrs="aria-label"><button id="view-classic" aria-pressed="true" data-i18n>Карта</button><button id="view-diagram" aria-pressed="false" data-i18n>Схема</button><select id="diagram-site" aria-label="Площадка на схеме" data-i18n-attrs="aria-label" hidden></select></div>
+      <div class="map-views" role="group" aria-label="Вид карты" data-i18n-attrs="aria-label"><button id="view-classic" aria-pressed="true" data-i18n>Карта</button><button id="view-diagram" aria-pressed="false" data-i18n>Схема</button><button id="diagram-overview" type="button" aria-pressed="false" hidden data-i18n>Обзор площадок</button><select id="diagram-site" aria-label="Площадка на схеме" data-i18n-attrs="aria-label" hidden></select></div>
       <div><button id="fit" title="Показать всю карту" data-i18n-attrs="title" data-i18n>Вся карта</button><button id="zoom-in" aria-label="Приблизить" data-i18n-attrs="aria-label">+</button><button id="zoom-out" aria-label="Отдалить" data-i18n-attrs="aria-label">−</button></div>
       <div><button id="edit-layout" aria-pressed="false" title="Ctrl/⌘ или Shift + клик — выбрать несколько узлов; Shift + рамка — выделить группу. Стрелки — шаг 1, Shift + стрелки — шаг 10. Положение сохраняется автоматически." data-i18n-attrs="title" data-i18n>Двигать узлы</button><button id="group-select" aria-pressed="false" title="Выбирайте узлы нажатием или обведите рамкой; потяните выделенный узел для переноса группы. Работает и на сенсорном экране." hidden data-i18n-attrs="title" data-i18n>Выделить группу</button></div>
       <div role="group" aria-label="Добавить на карту" data-i18n-attrs="aria-label" data-map-edit><button id="add-node" class="primary" data-i18n>+ Узел</button><button id="add-edge" data-i18n>+ Связь</button></div>
@@ -128,6 +128,7 @@
     </aside>
     <section class="map-panel" aria-label="Карта сети" data-i18n-attrs="aria-label">
       <svg id="map" xmlns="http://www.w3.org/2000/svg" aria-label="Узлы и связи сети" role="group" data-i18n-attrs="aria-label"><g id="site-layer"></g><g id="edge-layer"></g><g id="node-layer"></g></svg>
+      <div id="site-overview" aria-label="Обзор площадок" data-i18n-attrs="aria-label" hidden></div>
       <p id="layout-help" class="layout-help" role="status" hidden></p>
       <div class="map-empty" id="map-empty" hidden data-i18n>Добавьте узел или загрузите сохранённую карту.</div>
       <div class="map-empty" id="no-maps" hidden>
@@ -168,6 +169,36 @@
     <div id="statistics-results"></div>
     <div class="statistics-pagination" id="statistics-pagination" hidden><button id="statistics-previous" data-i18n>Назад</button><span id="statistics-page"></span><button id="statistics-next" data-i18n>Далее</button></div>
   </dialog>
+  <dialog id="operations-dialog" aria-labelledby="operations-title">
+    <div class="dialog-title"><h2 id="operations-title" data-i18n>Состояние мониторинга</h2><button type="button" data-close aria-label="Закрыть" data-i18n-attrs="aria-label">×</button></div>
+    <p id="operations-status" role="status" hidden></p>
+    <div id="operations-results"></div>
+    <button id="operations-refresh" type="button" data-i18n>Обновить</button>
+  </dialog>
+  <dialog id="audit-dialog" aria-labelledby="audit-title">
+    <div class="dialog-title"><h2 id="audit-title" data-i18n>Журнал действий</h2><button type="button" data-close aria-label="Закрыть" data-i18n-attrs="aria-label">×</button></div>
+    <p id="audit-status" role="status" hidden></p>
+    <ol id="audit-items"></ol><button id="audit-more" type="button" hidden data-i18n>Ещё события</button>
+  </dialog>
+  <dialog id="probe-policy-dialog" aria-labelledby="probe-policy-title">
+    <div class="dialog-title"><h2 id="probe-policy-title" data-i18n>Направления опроса</h2><button type="button" data-close aria-label="Закрыть" data-i18n-attrs="aria-label">×</button></div>
+    <form id="probe-policy-form">
+      <label for="probe-policy-map" data-i18n>Карта</label><select id="probe-policy-map" required></select>
+      <label class="check"><input id="probe-policy-on" type="checkbox"> <span data-i18n>Разрешать только указанные сети</span></label>
+      <label for="probe-policy-networks" data-i18n>Сети CIDR, по одной на строку</label><textarea id="probe-policy-networks" rows="5"></textarea>
+      <button type="submit" class="primary" data-i18n>Сохранить</button>
+    </form>
+    <p id="probe-policy-status" role="status" hidden></p>
+  </dialog>
+  <dialog id="disable-account-dialog" aria-labelledby="disable-account-title">
+    <div class="dialog-title"><h2 id="disable-account-title"></h2><button type="button" data-close aria-label="Закрыть" data-i18n-attrs="aria-label">×</button></div>
+    <form id="disable-account-form">
+      <label for="disable-account-transfer" data-i18n>Личные карты</label><select id="disable-account-transfer"></select>
+      <p class="muted" data-i18n>Активные сеансы прекратятся сразу.</p>
+      <p id="disable-account-error" role="alert" hidden></p>
+      <button type="submit" class="primary" data-i18n>Отключить аккаунт</button>
+    </form>
+  </dialog>
   <dialog id="history-dialog" aria-labelledby="history-title">
     <div class="dialog-title"><h2 id="history-title" data-i18n>История доступности</h2><button type="button" data-close aria-label="Закрыть" data-i18n-attrs="aria-label">×</button></div>
     <form id="history-filters" class="history-filters">
@@ -180,7 +211,16 @@
       <label class="check"><input id="history-problems" type="checkbox" checked> <span data-i18n>Обрывы, ошибки и пропуски измерений</span></label>
       <button type="submit" id="history-refresh" class="primary" data-i18n>Показать</button>
     </form>
-    <p id="history-summary" class="muted" role="status"></p>
+    <details>
+      <summary data-i18n>Поиск по истории узлов и адресов</summary>
+      <form id="history-search-form" class="history-filters">
+        <div><label for="history-search" data-i18n>Имя узла или адрес</label><input id="history-search" type="search" required minlength="2" maxlength="253"></div>
+        <button type="submit" data-i18n>Найти</button>
+      </form>
+      <p id="history-search-status" class="muted" role="status" hidden></p>
+      <div id="history-search-results" class="access-list"></div>
+    </details>
+    <p id="history-summary" class="muted" role="status" tabindex="-1"></p>
     <p class="muted history-help" data-i18n>Начало и смена состояния датируются первой соответствующей проверкой. Перед пропуском измерений указано время последнего замера. Серые промежутки показывают пробелы в наблюдении.</p>
     <svg id="history-timeline" viewBox="0 0 1000 42" role="img" aria-label="Шкала доступности за выбранный период" hidden data-i18n-attrs="aria-label"></svg>
     <div class="history-table-wrap"><table class="history-table"><thead><tr><th data-i18n>Узел</th><th data-i18n>IP / имя</th><th data-i18n>Состояние</th><th data-i18n>Начало, МСК</th><th data-i18n>Конец, МСК</th><th data-i18n>Полная длительность</th></tr></thead><tbody id="history-rows"></tbody></table></div>
@@ -249,7 +289,9 @@
       <p class="muted" data-i18n>Мониторинг работает постоянно, даже когда браузер закрыт. При большом количестве адресов цикл может длиться дольше заданного периода.</p>
       <div data-netwatch-settings><h3>Netwatch</h3>
       <label for="settings-netwatch-recipient" data-i18n>Почта для уведомлений</label><input id="settings-netwatch-recipient" type="email" maxlength="254">
-      <label for="settings-netwatch-minutes" data-i18n>Задержка уведомления об обрыве, минут</label><input id="settings-netwatch-minutes" type="number" min="1" step="1" required></div>
+      <label for="settings-netwatch-minutes" data-i18n>Задержка уведомления об обрыве, минут</label><input id="settings-netwatch-minutes" type="number" min="1" step="1" required>
+      <button id="netwatch-test" type="button" data-i18n>Отправить пробное письмо</button><p id="netwatch-test-status" role="status" hidden></p></div>
+      <p><button id="operations-button" type="button" data-i18n>Состояние мониторинга</button></p>
       <p><button type="button" id="password-button" hidden data-i18n>Сменить пароль</button></p>
       <p id="settings-source" class="muted"></p><div id="import-notes" class="muted"></div>
       <div class="dialog-actions"><button type="button" data-close data-i18n>Отмена</button><button type="submit" class="primary" data-i18n>Сохранить</button></div>
@@ -261,12 +303,17 @@
         <button type="button" id="logout-button" class="text-button" data-i18n>Выйти</button>
       </div>
       <p id="account-error" class="access-error" role="alert" hidden></p>
+      <p><button id="account-operations" type="button" data-i18n>Состояние мониторинга</button></p>
     </section>
     <div id="directory-notices" hidden>
       <p id="directory-error" class="access-error" role="alert" hidden></p>
       <p id="directory-status" class="muted" role="status" hidden></p>
     </div>
     <section id="access-users" hidden>
+      <div class="account-bar">
+        <button id="audit-button" type="button" data-i18n>Журнал действий</button>
+        <button id="probe-policy-button" type="button" data-i18n>Направления опроса</button>
+      </div>
       <div id="account-list" class="access-list"></div>
       <form id="create-user-form" class="access-form">
         <label for="new-user-name" data-i18n>Логин</label><input id="new-user-name" autocomplete="off" required maxlength="64" pattern="[A-Za-z0-9][A-Za-z0-9_.\-]{0,63}">

@@ -1,5 +1,6 @@
 -r netmap/requirements.txt
 anyio
-httpx
+starlette>=1.2
+httpx2
 pytest
 pytest-timeout
