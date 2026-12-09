@@ -15,8 +15,9 @@ import time
 
 import bcrypt
 
+from .history import History
 from .model import Graph
-from .store import Store
+from .store import Conflict, Store
 
 SESSION_AGE = 12 * 60 * 60
 LOGIN_PATTERN = r"^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$"
@@ -202,7 +203,7 @@ class Accounts:
     def archived(self, map_id):
         return self.conn.execute("SELECT 1 FROM map_archives WHERE map_id=?", (map_id,)).fetchone() is not None
 
-    def set_archived(self, actor, map_id, archived):
+    def set_archived(self, actor, map_id, archived, *, observed_at=None, gap_after=45):
         with self.conn:
             self.conn.execute("BEGIN IMMEDIATE")
             owner = self.conn.execute("SELECT owner_id FROM map_owners WHERE map_id=?", (map_id,)).fetchone()
@@ -215,6 +216,7 @@ class Accounts:
             else:
                 self.conn.execute("DELETE FROM map_archives WHERE map_id=?", (map_id,))
                 self.check_quota(actor["id"])
+            History(self.conn, map_id).archive_changed(archived, time.time() if observed_at is None else observed_at, gap_after)
             self.audit(actor, "archive_private_map" if archived else "restore_private_map", map_id=map_id)
 
     def monitor_maps(self):
@@ -268,8 +270,22 @@ class Accounts:
                           (actor["username"], time.time(), action, map_id, subject_id, related_id, *revisions))
 
     def audit_entries(self, before=None):
-        return [dict(row) for row in self.conn.execute("""SELECT * FROM admin_audit
-            WHERE (? IS NULL OR id<?) ORDER BY id DESC LIMIT 100""", (before, before))]
+        rows = self.conn.execute("""SELECT a.*, u.username AS subject_user,
+            g.name AS subject_group, r.username AS related_user
+            FROM admin_audit a LEFT JOIN users u ON u.id=a.subject_id
+            LEFT JOIN user_groups g ON g.id=a.subject_id LEFT JOIN users r ON r.id=a.related_id
+            WHERE (? IS NULL OR a.id<?) ORDER BY a.id DESC LIMIT 100""", (before, before))
+        results = []
+        for raw in rows:
+            row = dict(raw)
+            action = row["action"]
+            user, group, related = (row.pop(key) for key in ("subject_user", "subject_group", "related_user"))
+            is_group = action.startswith(("grant_group_", "group_member_")) or action == "create_group"
+            row["subject_kind"] = ("group" if is_group else "user") if row["subject_id"] is not None else None
+            row["subject_name"] = group if is_group else user
+            row["related_name"] = related
+            results.append(row)
+        return results
 
     def create_map(self, name, owner_id, actor=None):
         graph = Graph(name=name)
@@ -297,14 +313,33 @@ class Accounts:
         row = self.conn.execute("SELECT networks FROM personal_probe_defaults WHERE id=1").fetchone()
         return json.loads(row["networks"]) if row else None
 
+    def probe_policy_revision(self, map_id):
+        action = "default_probe_policy" if map_id is None else "probe_policy"
+        row = self.conn.execute("""SELECT id FROM admin_audit WHERE action=? AND map_id IS ?
+            ORDER BY id DESC LIMIT 1""", (action, map_id)).fetchone()
+        return row[0] if row else 0
+
     def save_default_probe_policy(self, actor, networks):
+        return self.save_probe_policy(actor, None, networks, self.probe_policy_revision(None))
+
+    def save_probe_policy(self, actor, map_id, networks, revision):
         with self.conn:
-            if networks is None:
-                self.conn.execute("DELETE FROM personal_probe_defaults WHERE id=1")
+            self.conn.execute("BEGIN IMMEDIATE")
+            if revision != self.probe_policy_revision(map_id):
+                raise Conflict("Политика опроса изменилась. Проверьте актуальные сети.")
+            if map_id is None:
+                if networks is None:
+                    self.conn.execute("DELETE FROM personal_probe_defaults WHERE id=1")
+                else:
+                    self.conn.execute("""INSERT INTO personal_probe_defaults VALUES (1,?)
+                        ON CONFLICT(id) DO UPDATE SET networks=excluded.networks""", (json.dumps(networks),))
+            elif networks is None:
+                self.conn.execute("DELETE FROM map_probe_policy WHERE map_id=?", (map_id,))
             else:
-                self.conn.execute("""INSERT INTO personal_probe_defaults VALUES (1,?)
-                    ON CONFLICT(id) DO UPDATE SET networks=excluded.networks""", (json.dumps(networks),))
-            self.audit(actor, "default_probe_policy")
+                self.conn.execute("""INSERT INTO map_probe_policy VALUES (?,?)
+                    ON CONFLICT(map_id) DO UPDATE SET networks=excluded.networks""", (map_id, json.dumps(networks)))
+            self.audit(actor, "default_probe_policy" if map_id is None else "probe_policy", map_id=map_id)
+            return self.probe_policy_revision(map_id)
 
     def shared(self, map_id):
         return self.conn.execute("""SELECT t.id FROM topology t LEFT JOIN map_owners o ON o.map_id=t.id
@@ -329,6 +364,11 @@ class Accounts:
                 {restrict_map}
             ) SELECT * FROM available WHERE access>0 ORDER BY archived, id
         """, {"user": user["id"], "admin": user["admin"], "map": map_id})
+
+    def inherited_grants(self, map_id, user_id):
+        return [dict(row) for row in self.conn.execute("""SELECT u.name, g.access
+            FROM map_groups g JOIN group_members m USING (group_id) JOIN user_groups u ON u.id=g.group_id
+            WHERE g.map_id=? AND m.user_id=? ORDER BY u.name, u.id""", (map_id, user_id))]
 
     def directory(self):
         return {

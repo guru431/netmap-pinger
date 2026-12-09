@@ -48,6 +48,12 @@ def export_backup(database, map_id, output):
         with closing(sqlite3.connect(staged)) as archive, archive:
             archive.execute("CREATE TABLE map_data (version, map_id, graph)")
             archive.execute("INSERT INTO map_data VALUES (?,?,?)", (VERSION, map_id, graph.model_dump_json()))
+            has_bindings = source.execute("SELECT 1 FROM sqlite_schema WHERE name='probe_bindings'").fetchone()
+            bindings = source.execute("""SELECT node_id,target,bound_at FROM probe_bindings
+                WHERE map_id=?""", (map_id,)).fetchall() if has_bindings else []
+            if bindings:
+                archive.execute("CREATE TABLE probe_bindings (node_id,target,bound_at)")
+                archive.executemany("INSERT INTO probe_bindings VALUES (?,?,?)", bindings)
             for table, columns, where in (
                 ("history", HISTORY, "map_id=? ORDER BY id"),
                 ("history_detail", DETAIL, "history_id IN (SELECT id FROM history WHERE map_id=?)"),
@@ -84,6 +90,14 @@ def restore_history(archive, conn, source_id, map_id):
             (map_id,node_id,node_name,target,status,started_at,last_at,ended_at,initial,detail)
             VALUES (?,?,?,?,?,?,?,?,?,?)""", (map_id, node, name, target, status, start, last, end, initial, detail))
         identifiers[ident] = (dest.lastrowid, start, last)
+    overlap = conn.execute("""WITH periods AS (
+        SELECT started_at, max(coalesce(ended_at, 1e999)) OVER (
+            PARTITION BY node_id, target
+            ORDER BY started_at, id ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
+        ) AS previous_end FROM history WHERE map_id=?
+    ) SELECT 1 FROM periods WHERE started_at < previous_end LIMIT 1""", (map_id,)).fetchone()
+    if overlap:
+        raise ValueError("Overlapping history intervals")
     for ident, observed, detail in select(archive, "history_detail", DETAIL):
         if ident not in identifiers or not number(observed) or not isinstance(detail, str):
             raise ValueError("Invalid history detail reference")
@@ -111,39 +125,87 @@ def restore_statistics(archive, conn, source_id, map_id):
                 or (histogram and (not number(lo) or not number(hi) or not 0 <= lo <= hi))
                 or (not histogram and (lo is not None or hi is not None or total or squares))):
             raise ValueError("Invalid ICMP latency histogram")
+        count = sum(histogram.values())
+        if count:
+            mean = total / count
+            mean_square = squares / count
+            # Normalize the comparisons to the observed range to allow for floating-point sums.
+            low_square, high_square = lo * lo, hi * hi
+            if not all(map(math.isfinite, (low_square, high_square))):
+                raise ValueError("Invalid ICMP latency range")
+            low_mean, high_mean = lo + (hi - lo) / count, hi - (hi - lo) / count
+            low_moment = max(mean * mean, low_square + (high_square - low_square) / count)
+            high_moment = high_square - (high_square - low_square) / count
+            if ((mean < low_mean and not math.isclose(mean, low_mean, rel_tol=1e-8)) or
+                    (mean > high_mean and not math.isclose(mean, high_mean, rel_tol=1e-8)) or
+                    (mean_square < low_moment and not math.isclose(mean_square, low_moment, rel_tol=1e-8)) or
+                    (mean_square > high_moment and not math.isclose(mean_square, high_moment, rel_tol=1e-8))):
+                raise ValueError("ICMP latency sums disagree with the observed range")
         conn.execute("INSERT INTO probe_statistics VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)", (map_id, *tuple(row)[1:]))
+
+
+def restore_archive(database, archive, username):
+    tables = {row["name"] for row in archive.execute("PRAGMA main.table_list") if row["type"] == "table"}
+    if not {"map_data", "history", "history_detail", "probe_statistics"} <= tables:
+        raise ValueError("Not a map backup")
+    header, = select(archive, "map_data", ("version", "map_id", "graph")).fetchmany(2)
+    version, source_id, raw_graph = tuple(header)
+    if version != VERSION or type(source_id) is not int or source_id <= 0:
+        raise ValueError("Unsupported map backup version")
+    graph = Graph.model_validate_json(raw_graph)
+    revision = graph.revision
+    graph.revision = 0
+    graph.settings.netwatch_recipient = ""
+    with closing(Store(database)) as store:
+        accounts = Accounts(store.conn)
+        with store.conn:
+            store.conn.execute("BEGIN IMMEDIATE")
+            owner = accounts.user(username)
+            if owner is None or owner["disabled"]:
+                raise ValueError("Choose an existing active owner")
+            map_id = accounts.insert_map(graph, owner["id"])
+            store.conn.execute("INSERT INTO map_archives VALUES (?)", (map_id,))
+            restore_history(archive, store.conn, source_id, map_id)
+            restore_statistics(archive, store.conn, source_id, map_id)
+            if "probe_bindings" in tables:
+                addresses = {(node.id, target) for node in graph.nodes for target in node.addresses}
+                for node_id, target, bound_at in select(archive, "probe_bindings", ("node_id", "target", "bound_at")):
+                    if (node_id, target) not in addresses or not number(bound_at):
+                        raise ValueError("Invalid address binding")
+                    store.conn.execute("INSERT INTO probe_bindings VALUES (?,?,?,?)", (map_id, node_id, target, bound_at))
+    return map_id, source_id, revision
 
 
 def restore_backup(database, input_file, username):
     with closing(read_only(input_file)) as archive:
         archive.execute("BEGIN")
-        tables = {row["name"] for row in archive.execute("PRAGMA main.table_list") if row["type"] == "table"}
-        if not {"map_data", "history", "history_detail", "probe_statistics"} <= tables:
-            raise ValueError("Not a map backup")
-        header, = select(archive, "map_data", ("version", "map_id", "graph")).fetchmany(2)
-        version, source_id, raw_graph = tuple(header)
-        if version != VERSION or type(source_id) is not int or source_id <= 0:
-            raise ValueError("Unsupported map backup version")
-        graph = Graph.model_validate_json(raw_graph)
-        graph.revision = 0
-        graph.settings.netwatch_recipient = ""
+        map_id, _, _ = restore_archive(database, archive, username)
+        return map_id
+
+
+def verify_backup(input_file):
+    with tempfile.TemporaryDirectory() as scratch, closing(read_only(input_file)) as archive:
+        database = Path(scratch) / "verify.sqlite"
         with closing(Store(database)) as store:
-            accounts = Accounts(store.conn)
-            with store.conn:
-                store.conn.execute("BEGIN IMMEDIATE")
-                owner = accounts.user(username)
-                if owner is None or owner["disabled"]:
-                    raise ValueError("Choose an existing active owner")
-                map_id = accounts.insert_map(graph, owner["id"])
-                store.conn.execute("INSERT INTO map_archives VALUES (?)", (map_id,))
-                restore_history(archive, store.conn, source_id, map_id)
-                restore_statistics(archive, store.conn, source_id, map_id)
-    return map_id
+            Accounts(store.conn).create_initial_admin("verification", "verification")
+        archive.execute("BEGIN")
+        map_id, source_id, revision = restore_archive(database, archive, "verification")
+        with closing(read_only(database)) as verified:
+            graph = Graph.model_validate_json(verified.execute(
+                "SELECT body FROM topology WHERE id=?", (map_id,)).fetchone()[0])
+            history = verified.execute("""SELECT count(*), min(started_at), max(last_at)
+                FROM history WHERE map_id=?""", (map_id,)).fetchone()
+            statistics = verified.execute("""SELECT count(*), min(first_at), max(last_at)
+                FROM probe_statistics WHERE map_id=?""", (map_id,)).fetchone()
+            return {"verified": True, "name": graph.name, "source_map_id": source_id,
+                    "source_revision": revision, "nodes": len(graph.nodes),
+                    "history": dict(zip(("intervals", "first_at", "last_at"), history)),
+                    "statistics": dict(zip(("buckets", "first_at", "last_at"), statistics))}
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--db", type=Path, required=True)
+    parser.add_argument("--db", type=Path)
     subcommands = parser.add_subparsers(dest="action", required=True)
     export = subcommands.add_parser("export")
     export.add_argument("--map-id", type=int, required=True)
@@ -151,8 +213,15 @@ def main():
     restore = subcommands.add_parser("restore")
     restore.add_argument("--input", type=Path, required=True)
     restore.add_argument("--owner", required=True)
+    verify = subcommands.add_parser("verify")
+    verify.add_argument("--input", type=Path, required=True)
     args = parser.parse_args()
     try:
+        if args.action == "verify":
+            print(json.dumps(verify_backup(args.input), ensure_ascii=False))
+            return
+        if args.db is None:
+            parser.error("--db is required for export and restore")
         database = args.db.resolve(strict=True)
         if args.action == "export":
             export_backup(database, args.map_id, args.output)

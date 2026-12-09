@@ -112,6 +112,38 @@ class ProbeStatistics:
         conn.execute("""CREATE INDEX IF NOT EXISTS probe_statistics_expiry
                         ON probe_statistics(map_id, resolution, bucket)""")
 
+        conn.execute("""CREATE TABLE IF NOT EXISTS probe_bindings (
+            map_id INTEGER NOT NULL REFERENCES topology(id), node_id TEXT NOT NULL, target TEXT NOT NULL,
+            bound_at REAL NOT NULL, PRIMARY KEY(map_id, node_id, target)
+        ) WITHOUT ROWID""")
+
+    def topology_changed(self, previous, current, now):
+        before = {(node.id, target) for node in previous.nodes for target in node.addresses}
+        after = {(node.id, target) for node in current.nodes for target in node.addresses}
+        self.conn.executemany("DELETE FROM probe_bindings WHERE map_id=? AND node_id=? AND target=?",
+                              ((self.map_id, node, target) for node, target in before - after))
+        for node, target in after - before:
+            # Empty targets have no earlier buckets to omit. Keep the start of a reassigned address.
+            existing = self.conn.execute("SELECT 1 FROM probe_statistics WHERE map_id=? AND target=? LIMIT 1",
+                                         (self.map_id, target)).fetchone()
+            if existing:
+                self.conn.execute("INSERT INTO probe_bindings VALUES (?,?,?,?)", (self.map_id, node, target, now))
+
+    def binding_boundary(self, node_id, target):
+        bound = self.conn.execute("SELECT bound_at FROM probe_bindings WHERE map_id=? AND node_id=? AND target=?",
+                                  (self.map_id, node_id, target)).fetchone()
+        if bound is not None:
+            return bound[0]
+        if not target:
+            return None
+        # Older maps have no explicit binding timestamp. Exclude observations that
+        # precede this object's first interval when another object also used the target.
+        return self.conn.execute("""SELECT min(h.started_at) FROM history h
+            WHERE h.map_id=? AND h.node_id=? AND h.target=? AND h.status NOT IN ('paused','unmonitored')
+            AND EXISTS (SELECT 1 FROM history other WHERE other.map_id=h.map_id AND other.target=h.target
+                        AND other.node_id<>h.node_id AND other.started_at<h.started_at)
+        """, (self.map_id, node_id, target)).fetchone()[0]
+
     def record(self, target: str, status: str, ts: float, rtt: float | None):
         sent = int(status in ("up", "down"))
         received = int(status == "up")
@@ -145,15 +177,15 @@ class ProbeStatistics:
                           for step, keep in RETENTION.items())
         self.next_prune = now + (60 if deleted >= batch else HOUR)
 
-    def series(self, target: str, since: int, until: float, step: int) -> dict:
+    def series(self, target: str, since: int, until: float, step: int, bound_at=None) -> dict:
         resolution = max(value for value in RETENTION if step % value == 0)
         overall = Measurements()
         buckets = {}
         if target:
             for row in self.conn.execute("""
                 SELECT * FROM probe_statistics WHERE map_id=? AND target=? AND resolution=?
-                AND bucket>=? AND bucket<? AND last_at<=? ORDER BY bucket
-            """, (self.map_id, target, resolution, since, until, until)):
+                AND bucket>=? AND bucket<? AND last_at<=? AND (? IS NULL OR first_at>=?) ORDER BY bucket
+            """, (self.map_id, target, resolution, since, until, until, bound_at, bound_at)):
                 histogram = {int(code): count for code, count in json.loads(row["histogram"]).items()}
                 bucket = row["bucket"] // step * step
                 points = buckets.setdefault(bucket, Measurements())
@@ -176,11 +208,12 @@ class ProbeStatistics:
                 if (channel is None or kind == channel) and (target is None or target == candidate):
                     matches.append((node, candidate, kind))
         offset = (page - 1) * PAGE_SIZE
-        items = [
-            {"node_id": node.id, "name": node.name, "site": node.site, "target": candidate,
-             "channel": kind, "enabled": node.enabled, "comment": node.address_comments.get(candidate, ""),
-             **self.series(candidate, since, now, step)}
-            for node, candidate, kind in islice(matches, offset, offset + PAGE_SIZE)
-        ]
+        items = []
+        for node, candidate, kind in islice(matches, offset, offset + PAGE_SIZE):
+            boundary = self.binding_boundary(node.id, candidate)
+            items.append({"node_id": node.id, "name": node.name, "site": node.site, "target": candidate,
+                          "channel": kind, "enabled": node.enabled, "comment": node.address_comments.get(candidate, ""),
+                          "scope": "address", "binding_since": boundary,
+                          **self.series(candidate, since, now, step, boundary)})
         return {"since": since, "until": now, "step": step, "total": len(matches),
                 "page": page, "page_size": PAGE_SIZE, "items": items}

@@ -38,15 +38,15 @@
     <symbol id="diagram-router" viewBox="0 0 72 56">
       <path fill="var(--device-side)" d="M4 20V34A32 13 0 0 0 68 34V20Z"/>
       <ellipse fill="var(--device-top)" stroke="var(--device-side)" cx="36" cy="20" rx="32" ry="13"/>
-      <path fill="none" stroke="var(--device-mark)" stroke-width="2.6" stroke-linecap="round" d="M41.7 17.7 52.4 13.3M30.3 22.3 19.6 26.7M16.8 12.2 27.5 16.6M55.2 27.8 44.5 23.4"/>
-      <path fill="var(--device-mark)" d="M57 11.4 53.5 16.1 51.3 10.5ZM15 28.6 20.7 29.5 18.5 23.9ZM32.2 18.5 26.4 19.4 28.7 13.8ZM39.9 21.6 43.4 26.2 45.6 20.7Z"/>
+      <path fill="none" stroke="var(--device-top-mark)" stroke-width="2.6" stroke-linecap="round" d="M41.7 17.7 52.4 13.3M30.3 22.3 19.6 26.7M16.8 12.2 27.5 16.6M55.2 27.8 44.5 23.4"/>
+      <path fill="var(--device-top-mark)" d="M57 11.4 53.5 16.1 51.3 10.5ZM15 28.6 20.7 29.5 18.5 23.9ZM32.2 18.5 26.4 19.4 28.7 13.8ZM39.9 21.6 43.4 26.2 45.6 20.7Z"/>
     </symbol>
     <symbol id="diagram-switch" viewBox="0 0 72 56">
       <path fill="var(--device-front)" d="M4 24h50v22H4Z"/>
       <path fill="var(--device-side)" d="M54 24 68 11v22L54 46Z"/>
       <path fill="var(--device-top)" d="M4 24 18 11h50L54 24Z"/>
-      <path fill="none" stroke="var(--device-mark)" stroke-width="2.4" stroke-linecap="round" d="M21 14.6h31M49 20.6H18"/>
-      <path fill="var(--device-mark)" d="M57.5 14.6 51.5 11.9v5.4ZM12.5 20.6l6-2.7v5.4Z"/>
+      <path fill="none" stroke="var(--device-top-mark)" stroke-width="2.4" stroke-linecap="round" d="M21 14.6h31M49 20.6H18"/>
+      <path fill="var(--device-top-mark)" d="M57.5 14.6 51.5 11.9v5.4ZM12.5 20.6l6-2.7v5.4Z"/>
       <path fill="var(--device-mark)" opacity=".85" d="M10 34h4v4h-4Zm7 0h4v4h-4Zm7 0h4v4h-4Zm7 0h4v4h-4Zm7 0h4v4h-4Zm7 0h4v4h-4Z"/>
     </symbol>
     <symbol id="diagram-firewall" viewBox="0 0 72 56">
@@ -59,7 +59,7 @@
       <path fill="none" stroke="var(--device-side)" stroke-width="2.8" stroke-linecap="round" d="M30 24a8.5 8.5 0 0 1 12 0M24.4 18.3a16.5 16.5 0 0 1 23.2 0M18.7 12.6a24.5 24.5 0 0 1 34.6 0"/>
       <path fill="var(--device-side)" d="M12 34v8A24 8 0 0 0 60 42V34Z"/>
       <ellipse fill="var(--device-top)" stroke="var(--device-side)" cx="36" cy="34" rx="24" ry="8"/>
-      <circle fill="var(--device-mark)" cx="36" cy="34" r="2.6"/>
+      <circle fill="var(--device-top-mark)" cx="36" cy="34" r="2.6"/>
     </symbol>
     <symbol id="diagram-server" viewBox="0 0 72 56">
       <path fill="var(--device-top)" d="M20 12 28 5h24l-8 7Z"/>
@@ -114,15 +114,15 @@
     <nav class="map-toolbar" aria-label="Управление картой" data-i18n-attrs="aria-label">
       <div class="map-views" role="group" aria-label="Вид карты" data-i18n-attrs="aria-label"><button id="view-classic" aria-pressed="true" data-i18n>Карта</button><button id="view-diagram" aria-pressed="false" data-i18n>Схема</button><button id="diagram-overview" type="button" aria-pressed="false" hidden data-i18n>Обзор площадок</button><select id="diagram-site" aria-label="Площадка на схеме" data-i18n-attrs="aria-label" hidden></select></div>
       <div><button id="fit" title="Показать всю карту" data-i18n-attrs="title" data-i18n>Вся карта</button><button id="zoom-in" aria-label="Приблизить" data-i18n-attrs="aria-label">+</button><button id="zoom-out" aria-label="Отдалить" data-i18n-attrs="aria-label">−</button></div>
-      <div><button id="edit-layout" aria-pressed="false" title="Ctrl/⌘ или Shift + клик — выбрать несколько узлов; Shift + рамка — выделить группу. Стрелки — шаг 1, Shift + стрелки — шаг 10. Положение сохраняется автоматически." data-i18n-attrs="title" data-i18n>Двигать узлы</button><button id="group-select" aria-pressed="false" title="Выбирайте узлы нажатием или обведите рамкой; потяните выделенный узел для переноса группы. Работает и на сенсорном экране." hidden data-i18n-attrs="title" data-i18n>Выделить группу</button></div>
-      <div role="group" aria-label="Добавить на карту" data-i18n-attrs="aria-label" data-map-edit><button id="add-node" class="primary" data-i18n>+ Узел</button><button id="add-edge" data-i18n>+ Связь</button></div>
+      <button id="edit-tools-toggle" type="button" aria-controls="edit-tools" aria-expanded="false" data-map-edit data-i18n>Правка</button>
+      <div id="edit-tools" class="edit-tools" role="group" aria-label="Правка" data-i18n-attrs="aria-label" data-map-edit hidden><button id="edit-layout" aria-pressed="false" title="Ctrl/⌘ или Shift + клик — выбрать несколько узлов; Shift + рамка — выделить группу. Стрелки — шаг 1, Shift + стрелки — шаг 10. Положение сохраняется автоматически." data-i18n-attrs="title" data-i18n>Двигать узлы</button><button id="group-select" aria-pressed="false" title="Выбирайте узлы нажатием или обведите рамкой; потяните выделенный узел для переноса группы. Работает и на сенсорном экране." hidden data-i18n-attrs="title" data-i18n>Выделить группу</button><button id="add-node" class="primary" data-i18n>+ Узел</button><button id="add-edge" data-i18n>+ Связь</button></div>
     </nav>
     <div class="summary" id="summary" aria-label="Состояние сети" data-i18n-attrs="aria-label"></div>
-    <div class="top-actions"><button id="maps-button" hidden data-i18n>Карты</button><button id="toggle-list" aria-expanded="true" aria-controls="sidebar" data-i18n>Узлы</button><button id="settings-button" data-i18n>Настройки</button></div>
+    <div class="top-actions"><button id="maps-button" hidden data-i18n>Карты</button><button id="toggle-list" aria-expanded="true" aria-controls="sidebar" data-i18n>Поиск узла</button><button id="settings-button" data-i18n>Настройки</button></div>
   </header>
   <main class="workspace">
     <aside class="sidebar" id="sidebar" aria-label="Список узлов" data-i18n-attrs="aria-label">
-      <div class="sidebar-head"><label for="search" data-i18n>Найти узел</label><input id="search" type="search" placeholder="Имя или любой IP…" autocomplete="off" data-i18n-attrs="placeholder"><select id="filter" aria-label="Фильтр статуса" data-i18n-attrs="aria-label"><option value="all" data-i18n>Все состояния</option><option value="problem" data-i18n>Требуют внимания</option><option value="optional" data-i18n>Непостоянные узлы</option><option value="up" data-i18n>Доступны</option><option value="partial" data-i18n>Частично доступны</option><option value="down" data-i18n>Недоступны</option><option value="stale" data-i18n>Данные устарели</option><option value="paused" data-i18n>Приостановлены</option></select><p id="list-count" class="muted"></p></div>
+      <div class="sidebar-head"><label for="search" data-i18n>Найти узел</label><input id="search" type="search" placeholder="Имя или любой IP…" autocomplete="off" data-i18n-attrs="placeholder"><select id="filter" aria-label="Фильтр статуса" data-i18n-attrs="aria-label"><option value="all" data-i18n>Все состояния</option><option value="problem" data-i18n>Требуют внимания</option><option value="optional" data-i18n>Непостоянные узлы</option><option value="up" data-i18n>Доступны</option><option value="partial" data-i18n>Частично доступны</option><option value="down" data-i18n>Недоступны</option><option value="error" data-i18n>Ошибки опроса</option><option value="stale" data-i18n>Данные устарели</option><option value="paused" data-i18n>Приостановлены</option></select><p id="list-count" class="muted"></p></div>
       <div class="node-list" id="node-list"></div>
       <footer class="sidebar-footer"><a id="map-export" href="api/export" download data-i18n>Скачать карту</a><button id="import-button" class="text-button" data-i18n>Загрузить копию</button><input id="import-file" type="file" accept="application/json,.json" hidden></footer>
     </aside>
@@ -130,7 +130,7 @@
       <svg id="map" xmlns="http://www.w3.org/2000/svg" aria-label="Узлы и связи сети" role="group" data-i18n-attrs="aria-label"><g id="site-layer"></g><g id="edge-layer"></g><g id="node-layer"></g></svg>
       <div id="site-overview" aria-label="Обзор площадок" data-i18n-attrs="aria-label" hidden></div>
       <p id="layout-help" class="layout-help" role="status" hidden></p>
-      <div class="map-empty" id="map-empty" hidden data-i18n>Добавьте узел или загрузите сохранённую карту.</div>
+      <div class="map-empty" id="map-empty" hidden><p data-i18n>В карте пока нет узлов.</p><div data-map-edit><button id="empty-add" type="button" data-i18n>Добавить узел</button> <button id="empty-import" type="button" data-i18n>Загрузить копию</button></div></div>
       <div class="map-empty" id="no-maps" hidden>
         <p data-i18n>У вас пока нет доступных карт.</p>
         <button id="first-map" class="primary" data-i18n>Создать личную карту</button>
@@ -141,7 +141,7 @@
     <aside class="detail-panel" id="details" aria-label="Сведения об узле" hidden data-i18n-attrs="aria-label">
       <div class="detail-top"><span class="eyebrow" data-i18n>Узел сети</span><button id="close-details" aria-label="Закрыть сведения" data-i18n-attrs="aria-label">×</button></div>
       <h1 id="detail-name"></h1><p id="detail-kind" class="muted"></p><div id="detail-status" class="status-label"></div><p id="detail-offline-policy" class="muted" hidden data-i18n>Непостоянный узел: недоступность допускается.</p><p id="detail-netwatch" class="muted"></p><p id="detail-notes" class="notes"></p>
-      <div class="detail-actions"><button id="edit-node" data-i18n>Изменить</button><button id="duplicate-node" data-i18n>Дублировать</button><button id="focus-node" data-i18n>На карте</button><button id="node-statistics" data-i18n>Статистика</button><button id="node-history" data-i18n>История</button></div>
+      <div class="detail-actions"><button id="edit-node" data-i18n>Изменить</button><button id="duplicate-node" data-i18n>Дублировать</button><button id="focus-node" data-i18n>На карте</button><button id="node-statistics" data-i18n>Статистика</button><button id="node-share" type="button" data-i18n>Ссылка на узел</button><button id="node-history" data-i18n>История</button></div>
       <h2><span data-i18n>Адреса и имена</span> <span id="address-count" class="muted"></span></h2><div id="address-results"></div>
       <h2 data-i18n>Связи</h2><div id="node-edges"></div><p class="muted explanation" data-i18n>Линии показывают топологию. Ping проверяет доступность узлов с сервера мониторинга.</p>
       <section id="watch-section"><h2 data-i18n>Эпизоды watch</h2><div id="watch-links"></div></section>
@@ -166,6 +166,11 @@
     </form>
     <p id="statistics-status" class="muted" role="status"></p>
     <p class="statistics-legend muted"><span data-i18n>Медиана RTT</span><span data-i18n>Диапазон мин.–макс.</span><span data-i18n>Потери ICMP</span><span data-i18n>Ошибка опроса</span><span data-i18n>Нет измерений</span> <span data-i18n>Время — МСК</span></p>
+    <div class="history-actions">
+      <button id="statistics-compare" type="button" disabled data-i18n>Сравнить адреса</button>
+      <button id="statistics-clear-comparison" type="button" hidden data-i18n>Сбросить выбор</button>
+    </div>
+    <div id="statistics-comparison" hidden></div>
     <div id="statistics-results"></div>
     <div class="statistics-pagination" id="statistics-pagination" hidden><button id="statistics-previous" data-i18n>Назад</button><span id="statistics-page"></span><button id="statistics-next" data-i18n>Далее</button></div>
   </dialog>
@@ -186,6 +191,7 @@
       <label for="probe-policy-map" data-i18n>Карта</label><select id="probe-policy-map" required></select>
       <label class="check"><input id="probe-policy-on" type="checkbox"> <span data-i18n>Разрешать только указанные сети</span></label>
       <label for="probe-policy-networks" data-i18n>Сети CIDR, по одной на строку</label><textarea id="probe-policy-networks" rows="5"></textarea>
+      <button type="button" id="probe-policy-preview" hidden data-i18n>Оценить изменения</button>
       <button type="submit" class="primary" data-i18n>Сохранить</button>
     </form>
     <p id="probe-policy-status" role="status" hidden></p>
@@ -219,6 +225,30 @@
       </form>
       <p id="history-search-status" class="muted" role="status" hidden></p>
       <div id="history-search-results" class="access-list"></div>
+       <button id="history-search-more" type="button" hidden data-i18n>Ещё результаты</button>
+    </details>
+    <div class="history-actions">
+      <a id="history-download" download hidden data-i18n>Скачать историю (JSON)</a>
+      <button id="history-share" type="button" hidden data-i18n>Ссылка на период</button>
+      <button id="history-sites" type="button" hidden data-i18n>Совпадения по площадкам</button>
+    </div>
+    <div id="history-share-row" class="history-actions" hidden>
+      <input id="history-share-url" readonly aria-label="Ссылка на историю" data-i18n-attrs="aria-label">
+      <button id="copy-history-link" type="button" data-i18n>Скопировать ссылку</button>
+    </div>
+    <div id="history-site-results" class="access-list" hidden></div>
+    <details id="maintenance-panel">
+      <summary data-i18n>Плановые работы</summary>
+      <div id="maintenance-items" class="access-list"></div>
+      <form id="maintenance-form">
+        <label for="maintenance-target" data-i18n>Узел или площадка</label><select id="maintenance-target" required></select>
+        <label for="maintenance-from" data-i18n>Начало, МСК</label><input id="maintenance-from" type="datetime-local" step="1" required>
+        <label for="maintenance-until" data-i18n>Конец, МСК</label><input id="maintenance-until" type="datetime-local" step="1" required>
+        <label for="maintenance-reason" data-i18n>Причина работ</label><input id="maintenance-reason" required maxlength="500">
+        <label id="maintenance-mail-row" class="check"><input id="maintenance-mail" type="checkbox"> <span data-i18n>Приостановить новые уведомления Netwatch</span></label>
+        <button type="submit" data-i18n>Добавить окно работ</button>
+      </form>
+      <p id="maintenance-status" class="muted" role="status" hidden></p>
     </details>
     <p id="history-summary" class="muted" role="status" tabindex="-1"></p>
     <p class="muted history-help" data-i18n>Начало и смена состояния датируются первой соответствующей проверкой. Перед пропуском измерений указано время последнего замера. Серые промежутки показывают пробелы в наблюдении.</p>
@@ -258,14 +288,19 @@
       <fieldset class="theme-picker">
         <legend data-i18n>Тема</legend>
         <div class="theme-cards">
+          <label class="theme-card" data-preview="system">
+            <input type="radio" name="appearance-theme" value="system">
+            <span class="theme-sample" aria-hidden="true"><svg viewBox="0 0 72 56"><use href="#diagram-router"/></svg><span data-i18n>Маршрутизатор</span><i class="theme-link"></i><i class="theme-error"></i></span>
+            <span class="theme-card-name" data-i18n>Как в системе</span>
+          </label>
           <label class="theme-card" data-preview="light">
             <input type="radio" name="appearance-theme" value="light">
-            <span class="theme-sample" aria-hidden="true"><span></span><span></span><i></i><i></i></span>
+            <span class="theme-sample" aria-hidden="true"><svg viewBox="0 0 72 56"><use href="#diagram-router"/></svg><span data-i18n>Маршрутизатор</span><i class="theme-link"></i><i class="theme-error"></i></span>
             <span class="theme-card-name" data-i18n>Бумага · светлая</span>
           </label>
           <label class="theme-card" data-preview="dark">
             <input type="radio" name="appearance-theme" value="dark">
-            <span class="theme-sample" aria-hidden="true"><span></span><span></span><i></i><i></i></span>
+            <span class="theme-sample" aria-hidden="true"><svg viewBox="0 0 72 56"><use href="#diagram-router"/></svg><span data-i18n>Маршрутизатор</span><i class="theme-link"></i><i class="theme-error"></i></span>
             <span class="theme-card-name" data-i18n>Графит · тёмная</span>
           </label>
         </div>
@@ -286,8 +321,8 @@
     </section>
     <form id="settings-form">
       <label for="settings-name" data-i18n>Название карты</label><input id="settings-name" required maxlength="200">
-      <label for="settings-interval" data-i18n>Период опроса, секунд</label><input id="settings-interval" type="number" min="5" max="3600" step="1" required>
-      <label for="settings-timeout" data-i18n>Тайм-аут одного ping, секунд</label><input id="settings-timeout" type="number" min="0.2" max="30" step="0.1" required>
+      <label for="settings-interval" data-i18n>Период опроса, секунд</label><input id="settings-interval" type="number" min="5" max="3600" step="any" required>
+      <label for="settings-timeout" data-i18n>Тайм-аут одного ping, секунд</label><input id="settings-timeout" type="number" min="0.2" max="30" step="any" required>
       <p class="muted" data-i18n>Мониторинг работает постоянно, даже когда браузер закрыт. При большом количестве адресов цикл может длиться дольше заданного периода.</p>
       <div data-netwatch-settings><h3>Netwatch</h3>
       <label for="settings-netwatch-recipient" data-i18n>Почта для уведомлений</label><input id="settings-netwatch-recipient" type="email" maxlength="254">
@@ -295,7 +330,7 @@
       <button id="netwatch-test" type="button" data-i18n>Отправить пробное письмо</button><p id="netwatch-test-status" role="status" hidden></p></div>
       <p><button id="operations-button" type="button" data-i18n>Состояние мониторинга</button></p>
       <p><button type="button" id="password-button" hidden data-i18n>Сменить пароль</button></p>
-      <p id="settings-source" class="muted"></p><div id="import-notes" class="muted"></div>
+      <p id="settings-source" class="muted"></p><details id="topology-versions"><summary data-i18n>Предыдущие версии топологии</summary><div id="topology-version-list" class="access-list"></div><p id="topology-version-status" role="status" class="muted" hidden></p></details><div id="import-notes" class="muted"></div>
       <p id="map-settings-error" class="access-error" role="alert"></p>
       <div class="dialog-actions"><button type="button" data-close data-i18n>Отмена</button><button type="submit" class="primary" data-i18n>Сохранить</button></div>
     </form>
@@ -391,7 +426,7 @@
       <p id="import-revision" class="muted"></p>
       <div id="import-changes"></div>
       <p id="import-error" class="access-error" role="alert"></p>
-      <div class="dialog-actions"><a href="api/export" download data-i18n>Скачать текущую карту</a><button type="button" data-close data-i18n>Отмена</button><button id="apply-import" type="submit" class="primary" data-i18n>Заменить карту</button></div>
+      <div class="dialog-actions"><a id="import-export" href="api/export" download data-i18n>Скачать текущую карту</a><button type="button" data-close data-i18n>Отмена</button><button id="apply-import" type="submit" class="primary" data-i18n>Заменить карту</button></div>
     </form>
   </dialog>
 </body>

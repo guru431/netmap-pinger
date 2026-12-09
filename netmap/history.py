@@ -5,11 +5,12 @@ import base64
 import json
 import math
 import sqlite3
+import tempfile
 from contextlib import closing
 from pathlib import Path
 
 STATES = {"up", "down", "partial", "error", "unknown", "stale", "gap", "paused", "unmonitored"}
-INACTIVE = {"paused", "unmonitored"}
+INACTIVE = {"paused", "unmonitored", "unknown"}
 
 
 class History:
@@ -17,12 +18,68 @@ class History:
         self.conn, self.map_id = conn, map_id
 
     @classmethod
-    def read_database(cls, database, map_id, **query):
+    def read_database(cls, database, map_id, operation="query", **query):
         uri = Path(database).resolve().as_uri() + "?mode=ro"
         with closing(sqlite3.connect(uri, uri=True)) as conn:
             conn.row_factory = sqlite3.Row
             conn.execute("BEGIN")
-            return cls(conn, map_id).query(**query)
+            conn.create_function("casefold", 1, str.casefold, deterministic=True)
+            return getattr(cls(conn, map_id), operation)(**query)
+
+    def download(self, **query):
+        output = tempfile.TemporaryFile(mode="w+b")
+        try:
+            page = self.query(**query)
+            metadata = {key: page[key] for key in ("since", "until", "server_time", "recorded_since")}
+            metadata["timezone"] = "Europe/Moscow"
+            output.write(json.dumps(metadata, ensure_ascii=False).encode()[:-1] + b',"items":[')
+            first = True
+            while True:
+                for item in page["items"]:
+                    if not first:
+                        output.write(b",")
+                    output.write(json.dumps(item, ensure_ascii=False).encode())
+                    first = False
+                if not page["next_cursor"]:
+                    break
+                query["cursor"] = page["next_cursor"]
+                page = self.query(**query)
+            output.write(b"]}")
+            output.seek(0)
+            return output
+        except BaseException:
+            output.close()
+            raise
+
+    def coincident(self, sites, **query):
+        groups = {}
+        while True:
+            page = self.query(**query)
+            for item in page["items"]:
+                site = sites.get(item["node_id"])
+                if site and item["status"] in ("down", "error", "gap"):
+                    groups.setdefault((site, item["status"]), []).append(item)
+            if not page["next_cursor"]:
+                break
+            query["cursor"] = page["next_cursor"]
+        combined = []
+        for (site, status), items in groups.items():
+            items.sort(key=lambda item: (item["display_start"], item["display_end"], item["id"]))
+            members = []
+            for item in items:
+                if members and item["display_start"] >= end:
+                    if len({member["node_id"] for member in members}) > 1:
+                        combined.append({"site": site, "status": status, "since": start,
+                                         "until": end, "members": members})
+                    members = []
+                if not members:
+                    start, end = item["display_start"], item["display_end"]
+                end = max(end, item["display_end"])
+                members.append({key: item[key] for key in ("id", "node_id", "node_name", "started_at", "last_at",
+                                                           "display_start", "display_end")})
+            if len({member["node_id"] for member in members}) > 1:
+                combined.append({"site": site, "status": status, "since": start, "until": end, "members": members})
+        return {"items": sorted(combined, key=lambda group: (-group["since"], group["site"], group["status"]))}
 
     @staticmethod
     def initialize(conn):
@@ -79,7 +136,7 @@ class History:
             self._insert(node_id, name, target, "gap", previous["last_at"], ts, ts, False,
                          "В этот период измерений не было")
             previous, initial = None, True
-        if previous is not None and previous["status"] == status:
+        if previous is not None and previous["status"] == status and previous["node_name"] == name:
             ident = previous["id"]
             if detail != previous["detail"]:
                 # The history row retains the latest detail. Seed the first change
@@ -89,16 +146,16 @@ class History:
                 self.conn.execute("""INSERT INTO history_detail VALUES (?,?,?)
                     ON CONFLICT(history_id, observed_at) DO UPDATE SET detail=excluded.detail""",
                                   (ident, ts, detail))
-            self.conn.execute("UPDATE history SET last_at=?, node_name=?, detail=? WHERE id=?",
-                              (ts, name, detail, ident))
+            self.conn.execute("UPDATE history SET last_at=?, detail=? WHERE id=?", (ts, detail, ident))
             return
         if previous is not None:
             self.conn.execute("UPDATE history SET ended_at=? WHERE id=?", (ts, previous["id"]))
         self._insert(node_id, name, target, status, ts, ts, None, initial, detail)
 
-    def topology_changed(self, graph, ts: float, gap_after: float):
+    def topology_changed(self, previous, graph, ts: float, gap_after: float):
         """Pause/removal closes monitored intervals without erasing earlier observations."""
         nodes = {node.id: node for node in graph.nodes}
+        prior_targets = {node.id: set(node.addresses) for node in previous.nodes}
         for row in self.conn.execute("SELECT * FROM history WHERE map_id=? AND ended_at IS NULL",
                                      (self.map_id,)).fetchall():
             node = nodes.get(row["node_id"])
@@ -106,24 +163,55 @@ class History:
                 status = "unmonitored"
             elif not node.enabled:
                 status = "paused"
+            elif not row["target"] and not prior_targets.get(node.id, set()).intersection(node.addresses):
+                status = "unknown"
+            elif row["node_name"] != node.name:
+                when = max(ts, row["last_at"])
+                if row["status"] not in INACTIVE and when - row["last_at"] > gap_after:
+                    self.record(node.id, node.name, row["target"], "unknown", when, gap_after)
+                else:
+                    self.conn.execute("UPDATE history SET ended_at=? WHERE id=?", (when, row["id"]))
+                    self._insert(node.id, node.name, row["target"], row["status"], when, when,
+                                 None, False, row["detail"])
+                continue
             else:
                 continue
             self.record(row["node_id"], node.name if node else row["node_name"], row["target"],
-                        status, ts, gap_after)
+                        status, max(ts, row["last_at"]), gap_after)
+
+    def archive_changed(self, archived, ts, gap_after):
+        for row in self.conn.execute("SELECT * FROM history WHERE map_id=? AND ended_at IS NULL",
+                                     (self.map_id,)).fetchall():
+            if row["status"] == "unmonitored" or (row["status"] == "paused" and archived):
+                continue
+            if not archived and row["detail"] != "Карта в архиве":
+                continue
+            self.record(row["node_id"], row["node_name"], row["target"],
+                        "paused" if archived else "unknown", max(ts, row["last_at"]), gap_after,
+                        "Карта в архиве" if archived else "")
 
     def since(self) -> float | None:
         return self.conn.execute("SELECT MIN(started_at) FROM history WHERE map_id=?", (self.map_id,)).fetchone()[0]
 
-    def search(self, text):
+    def search(self, text, cursor=None):
         text = text.casefold()
-        return [dict(row) for row in self.conn.execute("""WITH matched AS (
-            SELECT node_id, node_name, target, started_at, ended_at, last_at,
+        before, ident = self._cursor(cursor) if cursor else (None, None)
+        rows = self.conn.execute("""WITH matched AS (
+            SELECT id, node_id, node_name, target, started_at, ended_at, last_at,
                    row_number() OVER (PARTITION BY node_id, target ORDER BY started_at DESC, id DESC) AS position
             FROM history WHERE map_id=? AND (instr(casefold(target), ?) > 0
                 OR (target='' AND (instr(casefold(node_name), ?) > 0 OR instr(casefold(node_id), ?) > 0)))
-        ) SELECT node_id, node_name, target, started_at, ended_at, last_at
-          FROM matched WHERE position=1 ORDER BY started_at DESC, node_id, target LIMIT 50
-        """, (self.map_id, text, text, text))]
+        ) SELECT id, node_id, node_name, target, started_at, ended_at, last_at
+          FROM matched WHERE position=1 AND (? IS NULL OR (started_at, id) < (?, ?))
+          ORDER BY started_at DESC, id DESC LIMIT 51
+        """, (self.map_id, text, text, text, before, before, ident)).fetchall()
+        return {"items": [dict(row) for row in rows[:50]],
+                "next_cursor": self.cursor_for(rows[49]) if len(rows) > 50 else None}
+
+    @staticmethod
+    def cursor_for(row):
+        return base64.urlsafe_b64encode(
+            json.dumps([row["started_at"], row["id"]]).encode()).decode().rstrip("=")
 
     @staticmethod
     def _cursor(value):
@@ -137,7 +225,8 @@ class History:
 
     def query(self, *, since: float, until: float, now: float, stale_after: float,
               node_id: str | None = None, target: str | None = None, level="address",
-              problems=False, cursor: str | None = None, limit=200, node_ids: list[str] | None = None) -> dict:
+              problems=False, cursor: str | None = None, limit=200, node_ids: list[str] | None = None,
+              status=None) -> dict:
         if not all(math.isfinite(v) for v in (since, until, now)) or since >= until:
             raise ValueError("Начало периода должно быть раньше конца")
         where = ["started_at<=?", "COALESCE(ended_at,?)>=?"]
@@ -157,6 +246,8 @@ class History:
             where.append("target=?"); params.append(target)
         if problems:
             where.append("status IN ('down','partial','error','gap','stale')")
+        if status is not None:
+            where.append("status=?"); params.append(status)
         if cursor:
             before_ts, before_id = self._cursor(cursor)
             where.append("(started_at<? OR (started_at=? AND id<?))")
@@ -168,7 +259,7 @@ class History:
                 SELECT *, 0 AS interrupted FROM history INDEXED BY history_end
                 WHERE map_id=? AND ended_at>=? AND started_at<=?
                 UNION ALL
-                SELECT *, (status NOT IN ('paused','unmonitored') AND last_at<?) AS interrupted
+                SELECT *, (status NOT IN ('paused','unmonitored','unknown') AND last_at<?) AS interrupted
                 FROM history INDEXED BY history_open WHERE map_id=? AND ended_at IS NULL AND started_at<=?
             ), intervals AS (
                 SELECT id,node_id,node_name,target,status,started_at,last_at,
@@ -220,8 +311,6 @@ class History:
                     item["detail_changes"].append({"observed_at": ts, "detail": detail})
         next_cursor = None
         if len(rows) > limit:
-            last = rows[limit - 1]
-            next_cursor = base64.urlsafe_b64encode(
-                json.dumps([last["started_at"], last["id"]]).encode()).decode().rstrip("=")
+            next_cursor = self.cursor_for(rows[limit - 1])
         return {"items": items, "next_cursor": next_cursor, "recorded_since": self.since(),
                 "since": since, "until": until, "server_time": now}

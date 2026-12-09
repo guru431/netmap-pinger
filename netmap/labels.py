@@ -65,7 +65,7 @@ def annotate(graph: Graph, network: dict, targets: dict[str, set[str]]) -> tuple
     for node in updated.nodes:
         device = match(node, records_by_node)
         entry = network[device["section"]][device["key"]] if device else {}
-        primary = ip_value(node.addresses[0]) if node.addresses else None
+        primary = node.addresses[0] if node.addresses else None
         declared = node.site or entry.get("site") or ""
         inferred = target_sites(primary, sites) if primary else []
         site = (explicit_site(declared, sites) if declared else
@@ -73,9 +73,9 @@ def annotate(graph: Graph, network: dict, targets: dict[str, set[str]]) -> tuple
         vps = bool(device and device["section"] == "vpn-servers")
         if vps and not declared and not site:
             site = device["key"]
-        label = declared or site or ""
-        if not node.site and re.fullmatch(r"[a-zA-Z0-9_-]+", label):
-            node.site = label.upper()
+        label = str(site or declared or "").strip()
+        if not node.site and label:
+            node.site = label
             report["site_updates"] += 1
         if not node.site:
             report["unlabeled_sites"].append({"id": node.id, "name": node.name})

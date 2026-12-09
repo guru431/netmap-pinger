@@ -2,7 +2,7 @@
 
 const requestedMap = new URLSearchParams(location.search).get('map');
 let activeMapId = Number.isSafeInteger(Number(requestedMap)) && Number(requestedMap)>0 ? Number(requestedMap) : null;
-const mapAPIs = /^api\/(state|history(?:\/objects)?|statistics|map(?:\/(?:preview|target-check))?|poll|diagnostics|export|watch)(?:\?|$)/;
+const mapAPIs = /^api\/(state|history(?:\/(?:objects|sites))?|statistics(?:\/compare)?|map(?:\/(?:preview|target-check|versions(?:\/\d+)?))?|maintenance(?:\/\d+(?:\/mail)?)?|poll|diagnostics|export|watch)(?:\?|$)/;
 
 function mapEndpoint(path){
   if(!activeMapId||!mapAPIs.test(path))return path;
@@ -23,7 +23,9 @@ function applyAccountState(data){
   if(!account)return;
   activeMapId=data.map_id;
   $('maps-button').hidden=false;
-  $('maps-button').title=data.graph?.name||tr('Карты');
+  const mapName=data.graph?.name||tr('Карты');
+  $('maps-button').textContent=$('maps-button').title=mapName;
+  $('maps-button').setAttribute('aria-label',tr('Карты · {0}',mapName));
   $('account-username').textContent=account.username;
   $('settings-account-tab').hidden=false;
   $('settings-users-tab').hidden=$('settings-groups-tab').hidden=!account.admin;
@@ -35,10 +37,11 @@ function applyAccountState(data){
   $('poll-now').disabled=!!data.monitoring_paused;
   document.body.classList.toggle('map-unavailable',!data.graph);
   document.body.classList.toggle('map-readonly',!canEditMap());
-  $('map-export').href=mapEndpoint('api/export');
+  $('map-export').href=$('import-export').href=mapEndpoint('api/export');
   for(const field of document.querySelectorAll('[data-netwatch-settings]'))field.hidden=!data.netwatch_settings;
   if(!canEditMap()){
-    if(editLayout)$('edit-layout').click();
+    if(editLayout)setEditLayout(false);
+    $('edit-tools').hidden=true;$('edit-tools-toggle').setAttribute('aria-expanded','false');
     for(const id of ['node-dialog','edge-dialog','import-dialog','diagnostic-dialog']){
       if($(id).open)$(id).close();
     }
@@ -239,7 +242,12 @@ async function loadOperations(){
     const {maps,mail}=await api('api/operations');
     const rows=maps.map(({name,collector})=>{
       const {status,completed,targets,last_completed}=collector;
-      const parts=[operationStatus[status]||status,tr("{0}/{1} адресов",completed,targets)];
+      const paused={archived:tr('Карта в архиве. Опрос приостановлен.'),
+        quota:tr('Опрос приостановлен. Уменьшите число активных карт или целей.')};
+      const parts=[paused[collector.paused_reason]||operationStatus[status]||status,tr("{0}/{1} адресов",completed,targets)];
+      if(collector.interval!==undefined)parts.push(tr('Период опроса — {0} с',collector.interval));
+      if(collector.round_durations?.length)parts.push(tr('Последние раунды, с: {0}',collector.round_durations.map(sec=>sec.toFixed(1)).join(' / ')));
+      if(collector.exceeds_interval)parts.push(tr('Три последних раунда превысили период опроса'));
       if(last_completed!==null)parts.push(tr("Последний цикл — {0} МСК",historyTime(last_completed)));
       const row=html('div','access-row');row.append(html('strong','',name),html('p','',parts.join(' · ')));
       return row;
@@ -250,6 +258,17 @@ async function loadOperations(){
       if(mail.oldest_age!==null)parts.push(tr("Возраст старейшего — {0}",historyDuration(mail.oldest_age)));
       if(mail.last_delivered!==null)parts.push(tr("Последняя доставка — {0} МСК",historyTime(mail.last_delivered)));
       rows.push(html('h3','','Netwatch'),html('p','',parts.join(' · ')));
+      if(mail.events?.length){
+        const events=html('ul','access-list');
+        for(const row of mail.events){
+          const details=[row.node_name,
+            row.event==='recovery'?tr('Восстановление'):tr('Обрыв'),
+            tr('В очереди с {0} МСК',historyTime(row.queued_at)),tr('Попыток: {0}',row.attempts)];
+          if(row.delivered_at!==null)details.push(tr('Принято SMTP — {0} МСК',historyTime(row.delivered_at)));
+          events.append(html('li','',details.join(' · ')));
+        }
+        rows.push(html('h4','',tr('Журнал доставки за 30 дней')),events);
+      }
     }
     body.replaceChildren(...rows);
     if(!rows.length)notice('operations-status',tr('Нет доступных карт'));
@@ -288,8 +307,15 @@ async function loadAudit(){
     $('audit-items').append(...entries.map(row=>{
       const parts=[historyTime(row.occurred_at),row.actor,auditActions[row.action]||row.action,tr('Применено')];
       if(row.map_id!==null)parts.push(tr('Карта {0}',row.map_id));
-      if(row.subject_id!==null)parts.push(tr('Запись {0}',row.subject_id));
-      if(row.related_id!==null)parts.push(tr('Связанная запись {0}',row.related_id));
+      if(row.subject_id!==null){
+        const role=row.action==='transfer_private_map'?tr('Новый владелец'):
+          row.subject_kind==='group'?tr('Группа'):tr('Пользователь');
+        parts.push([role,row.subject_name,'#'+row.subject_id].filter(Boolean).join(' '));
+      }
+      if(row.related_id!==null){
+        const role=row.action==='transfer_private_map'?tr('Прежний владелец'):tr('Участник группы');
+        parts.push([role,row.related_name,'#'+row.related_id].filter(Boolean).join(' '));
+      }
       if(row.from_revision!==null)parts.push(`${row.from_revision} → ${row.to_revision}`);
       return html('li','',parts.join(' · '));
     }));
@@ -304,16 +330,19 @@ $('audit-button').addEventListener('click',()=>{
 });
 $('audit-more').addEventListener('click',loadAudit);
 
-let policyLoad=0;
+let policyLoad=0, policyRevision=0, policyMaps=[];
+const policyPreview=$('probe-policy-preview');
 const policyMap=$('probe-policy-map'), policyOn=$('probe-policy-on'), policyNetworks=$('probe-policy-networks');
 const probePolicyPath=value=>value==='default'?'api/admin/personal-probe-policy':`api/admin/maps/${value}/probe-policy`;
 async function loadProbePolicy(){
   const generation=++policyLoad, save=$('probe-policy-form').querySelector('[type=submit]');
-  save.disabled=true;policyOn.disabled=policyNetworks.disabled=true;notice('probe-policy-status');
+  save.disabled=true;policyOn.disabled=policyNetworks.disabled=true;policyPreview.hidden=true;notice('probe-policy-status');
   if(!policyMap.value)return;
   try{
-    const {networks}=await api(probePolicyPath(policyMap.value));
+    const {networks,revision}=await api(probePolicyPath(policyMap.value));
     if(generation!==policyLoad)return;
+    policyRevision=revision;
+    policyPreview.hidden=!policyMaps.some(map=>String(map.id)===policyMap.value&&!map.owner);
     policyOn.checked=networks!==null;
     policyNetworks.value=(networks||[]).join('\n');
     save.disabled=policyOn.disabled=false;policyNetworks.disabled=!policyOn.checked;
@@ -322,22 +351,44 @@ async function loadProbePolicy(){
 $('probe-policy-button').addEventListener('click',async()=>{
   policyMap.replaceChildren();await loadProbePolicy();$('probe-policy-dialog').showModal();
   try{
-    const {maps}=await api('api/admin/probe-maps');
+    const {maps}=await api('api/admin/probe-maps');policyMaps=maps;
     setOptions('probe-policy-map',[new Option(tr('Новые личные карты'),'default'),
       ...maps.map(map=>new Option(map.name||tr('Личная карта {0} · {1}',map.id,map.owner),map.id))],activeMapId||'default');
     await loadProbePolicy();
   }catch(error){notice('probe-policy-status',error.message);}
 });
 policyMap.addEventListener('change',loadProbePolicy);
-policyOn.addEventListener('change',()=>policyNetworks.disabled=!policyOn.checked);
+const probePolicyDraft=()=>({
+  revision:policyRevision,networks:policyOn.checked?policyNetworks.value.split(/\s+/).filter(Boolean):null
+});
+policyOn.addEventListener('change',()=>{policyNetworks.disabled=!policyOn.checked;notice('probe-policy-status');});
+policyNetworks.addEventListener('input',()=>notice('probe-policy-status'));
+policyPreview.addEventListener('click',async()=>{
+  const generation=policyLoad,body=probePolicyDraft();
+  policyPreview.disabled=true;
+  try{
+    const result=await api(probePolicyPath(policyMap.value)+'/preview',jsonOptions('POST',body));
+    if(generation===policyLoad&&JSON.stringify(body)===JSON.stringify(probePolicyDraft())){
+      notice('probe-policy-status',tr('Разрешатся: {0} · запретятся: {1} · DNS без предварительной проверки: {2}',
+        result.enabled,result.disabled,result.dns));
+    }
+  }catch(error){
+    if(generation===policyLoad){
+      if(error.status===409)await loadProbePolicy();
+      notice('probe-policy-status',error.message);
+    }
+  }finally{policyPreview.disabled=false;}
+});
 bindAccessForm('probe-policy-form','probe-policy-status',async()=>{
   const mapId=policyMap.value;
   policyMap.disabled=true;
   try{
-    const {networks}=await api(probePolicyPath(mapId),jsonOptions('PUT',{
-      networks:policyOn.checked?policyNetworks.value.split(/\s+/).filter(Boolean):null
-    }));
+    const {networks,revision}=await api(probePolicyPath(mapId),jsonOptions('PUT',probePolicyDraft()));
+    policyRevision=revision;
     policyNetworks.value=(networks||[]).join('\n');notice('probe-policy-status',tr('Настройки сохранены'));
+  }catch(error){
+    if(error.status===409)await loadProbePolicy();
+    throw error;
   }finally{policyMap.disabled=false;}
 });
 
@@ -421,8 +472,11 @@ $('access-button').addEventListener('click',async()=>{
 
 async function putGrant(mapId,kind,principalId,access){
   notice('access-error');
-  await api(`api/admin/maps/${mapId}/access`,jsonOptions('PUT',{kind,principal_id:Number(principalId),access}));
-  notice('access-status',access?tr('Доступ сохранён'):tr('Доступ отозван'));
+  const result=await api(`api/admin/maps/${mapId}/access`,jsonOptions('PUT',{kind,principal_id:Number(principalId),access}));
+  const remaining=result.effective_access
+    ?tr('Действующее право: {0}. Группы: {1}',accessLabel(result.effective_access),result.groups.map(group=>group.name).join(', '))
+    :kind==='user'?tr('У пользователя больше нет доступа.'): '';
+  notice('access-status',access?tr('Доступ сохранён'):[tr('Назначение удалено.'),remaining].filter(Boolean).join(' '));
   await loadGrants(mapId);
 }
 

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 import ipaddress
@@ -71,7 +72,7 @@ async def ping(target: str, timeout: float) -> tuple[str, float | None, str]:
     target = address(target)  # defense in depth: target can never be an option or shell expression
     args = (["ping.exe", "-n", "1", "-w", str(math.ceil(timeout * 1000)), target]
             if os.name == "nt" else
-            ["ping", "-n", "-c", "1", "-W", str(math.ceil(timeout)), "--", target])
+            ["ping", "-n", "-c", "1", "-W", str(timeout), "--", target])
     proc = None
     try:
         proc = await asyncio.create_subprocess_exec(
@@ -82,10 +83,11 @@ async def ping(target: str, timeout: float) -> tuple[str, float | None, str]:
         rtt = re.search(r"([=<])\s*([\d.,]+)\s*(?:ms|мс)\b", text, re.I)
         if proc.returncode == 0 and rtt:
             value = float(rtt[2].replace(",", "."))
-            return "up", value / 2 if rtt[1] == "<" else value, ""
+            if rtt[1] == "<" or value <= timeout * 1000:
+                return "up", value / 2 if rtt[1] == "<" else value, ""
         if proc.returncode in (0, 1):
             return "down", None, "Нет ответа ICMP"
-        return "error", None, "Ошибка ping"
+        return "local_error", None, "Ошибка ping"
     except TimeoutError:
         return "error", None, "Превышено время проверки ICMP/DNS"
     except OSError as exc:
@@ -143,9 +145,12 @@ class Monitor:
         self.check_ping = check_ping
         self.permits = permits or (lambda target: True)
         self.wake = asyncio.Event()
-        self.settings = store.graph().settings
+        self.snapshot_graph = store.graph()
+        self.settings = self.snapshot_graph.settings
         self._progress_mono = self._completed_mono = self._started_mono = None
-        self._last_observed = store.latest_observation()
+        self._last_wall = self._last_observed = self._last_sample = store.latest_observation()
+        self.round_durations = deque(maxlen=5)
+        self.next_delivery_prune = 0
         self.clock_error = False
         self.info = {"running": False, "round_started": None, "last_completed": None,
                      "last_progress": None, "polling": False,
@@ -154,14 +159,23 @@ class Monitor:
 
     def now(self):
         wall = self.clock()
-        if self._last_observed is not None and wall < self._last_observed:
+        if self._last_wall is not None and wall < self._last_wall:
             # Keep rows in observation order until corrected UTC reaches the previous high-water mark.
             self.clock_error = True
-            wall = math.nextafter(self._last_observed, math.inf)
+            observed = math.nextafter(self._last_observed, math.inf)
         else:
             self.clock_error = False
-        self._last_observed = wall
-        return wall
+            self._last_wall = wall
+            observed = wall if self._last_observed is None else max(wall, self._last_observed)
+        self._last_observed = observed
+        return observed
+
+    def sample_time(self):
+        now = self.now()
+        if self._last_sample is not None and now <= self._last_sample:
+            now = math.nextafter(self._last_sample, math.inf)
+        self._last_sample = self._last_observed = now
+        return now
 
     async def round(self):
         # Probe settings (timeout/concurrency) are a snapshot for the whole round.
@@ -194,10 +208,13 @@ class Monitor:
         current_revision = graph.revision
         current_targets = set(targets)
         current_settings = graph.settings
-        observed = set()
+        observed = {}
+        starts_with = {node.id: frozenset(node.addresses) for node in graph.nodes if node.enabled}
+        original_members = {target: {node.id for node in nodes} for target, nodes in members.items()}
+        local_failure = False
 
         async def worker():
-            nonlocal current_revision, current_targets, members, current_settings
+            nonlocal current_revision, current_targets, members, current_settings, local_failure
             for target in pending:
                 try:
                     ipaddress.ip_address(target)
@@ -218,7 +235,7 @@ class Monitor:
                     if resolved != target:
                         detail = f"DNS → {resolved}" + (f"; {detail}" if detail else "")
                 if status == "local_error":
-                    self.info["ping_error"] = True
+                    local_failure = True
                     status = "error"
                 # A topology edit may have removed the target while ping was in flight.
                 if self.store.revision() != current_revision:
@@ -227,11 +244,12 @@ class Monitor:
                     members = membership(current)
                     current_targets = set(members)
                     current_settings = current.settings
-                checked_at = self.now()
+                checked_at, tick = self.sample_time(), self.monotonic()
                 if target in current_targets:
+                    attributed = [node for node in members[target] if node.id in original_members[target]]
                     self.store.result(target, status, checked_at, rtt, detail,
-                                      nodes=members[target], gap_after=self.stale_after(current_settings))
-                    observed.add(target)
+                                      nodes=attributed, gap_after=self.stale_after(current_settings))
+                    observed[target] = (checked_at, tick)
                 self.info["completed"] += 1
                 self.info["last_progress"] = checked_at
                 self._progress_mono = self.monotonic()
@@ -244,19 +262,38 @@ class Monitor:
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
+        if local_failure:
+            async with self.probe_limit:
+                local_status, _, _ = await self.probe("127.0.0.1", graph.settings.timeout)
+            self.info["ping_error"] = local_status != "up"
         current, now, results = self.store.graph(), self.now(), self.store.results()
         self.settings = current.settings
         duration = self.monotonic() - started
         gap_after = self.stale_after(current.settings, duration=duration)
-        statuses = {node.id: node_status(node, results, now, gap_after)[0] for node in current.nodes}
-        watched = {node.id: set(node.addresses) for node in graph.nodes if node.netwatch_active
-                   and current.settings.timeout == graph.settings.timeout}
-        watch_nodes = {node.id for node in current.nodes if node.netwatch_active
-                       and watched.get(node.id) == set(node.addresses) and observed.issuperset(node.addresses)}
-        threshold = graph.settings.netwatch_minutes if self.netwatch_mail else None
-        self.store.node_results(current.nodes, statuses, now, gap_after,
-                                netwatch_minutes=threshold, watch_nodes=watch_nodes)
+        complete = []
+        observation_times = {}
+        for node in current.nodes:
+            if node.enabled and node.addresses:
+                if (current.settings.timeout != graph.settings.timeout
+                        or starts_with.get(node.id) != set(node.addresses)
+                        or not all(target in observed for target in node.addresses)):
+                    continue
+                observation_times[node.id] = max(observed[target] for target in node.addresses)
+            else:
+                observation_times[node.id] = (now, self.monotonic())
+            complete.append(node)
+        statuses = {node.id: node_status(node, results, observation_times[node.id][0], gap_after)[0]
+                    for node in complete}
+        watched = {node.id for node in graph.nodes if node.netwatch_active}
+        threshold = current.settings.netwatch_minutes if self.netwatch_mail else None
+        self.store.node_results(complete, statuses, now, gap_after, netwatch_minutes=threshold,
+                                watch_nodes=watched, observation_times=observation_times)
         self.store.statistics.prune(now)
+        if self.store.netwatch and self.store.statistics.next_prune != self.next_delivery_prune:
+            with self.store.conn:
+                self.store.netwatch.prune_delivery_events(now)
+            self.next_delivery_prune = self.store.statistics.next_prune
+        self.round_durations.append(duration)
         self._completed_mono = self.monotonic()
         self.info.update(last_completed=now, duration=duration, polling=False)
 
@@ -324,18 +361,26 @@ class Monitor:
             status = "starting"
         else:
             status = "ready" if data_age <= self.stale_after(settings) else "stale"
+        durations = list(self.round_durations)
         return dict(info, alive=alive, ready=status == "ready", status=status,
+                     interval=settings.interval, round_durations=durations,
+                     exceeds_interval=len(durations) >= 3 and all(d > settings.interval for d in durations[-3:]),
                     progress_age=progress_age, progress_limit=progress_limit,
                     data_age=data_age, stale_after=self.stale_after(settings))
 
-    def snapshot(self) -> dict:
-        graph, results, now = self.store.graph(), self.store.results(), self.now()
+    def snapshot(self, *, known_revision=None) -> dict:
+        if self.snapshot_graph.revision != self.store.revision():
+            self.snapshot_graph = self.store.graph()
+        graph, results, now = self.snapshot_graph, self.store.results(), self.now()
         stale_after = self.stale_after(graph.settings)
         nodes, counts = {}, {}
         for node in graph.nodes:
             status, addresses = node_status(node, results, now, stale_after)
             nodes[node.id] = {"status": status, "addresses": addresses}
             counts[status] = counts.get(status, 0) + 1
-        return {"graph": graph.model_dump(), "nodes": nodes, "counts": counts,
+        snapshot = {"revision": graph.revision, "nodes": nodes, "counts": counts,
                 "monitor": self.info | {"clock_error": self.clock_error}, "server_time": now, "stale_after": stale_after,
                 "history_since": self.store.history.since(), "netwatch_mail": self.netwatch_mail}
+        if known_revision != graph.revision:
+            snapshot["graph"] = graph.model_dump()
+        return snapshot

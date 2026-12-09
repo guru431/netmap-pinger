@@ -1,6 +1,6 @@
 'use strict';
 
-let watchNavigation=null,watchNavigationError=false,watchIncidentApplied=false;
+let watchNavigation=null,watchNavigationError=false,watchIncidentApplied=false,watchIncidentRevision=null;
 let watchIncidentWindow=null;
 const watchIncidentNodes=new Set();
 const watchQuery=new URLSearchParams(window.location.search);
@@ -97,7 +97,15 @@ function drawWatchLinks(node){
 }
 function applyWatchIncident(){
   if(!graph||!watchNavigation)return;
-  if(watchIncidentApplied){for(const id of watchIncidentNodes)nodeElements.get(id)?.group.classList.add('incident');return;}
+  const revision=JSON.stringify([serverGeneration,graph.revision]);
+  if(watchIncidentRevision===revision){
+    for(const id of watchIncidentNodes)nodeElements.get(id)?.group.classList.add('incident');
+    return;
+  }
+  watchIncidentRevision=revision;
+  for(const id of watchIncidentNodes)nodeElements.get(id)?.group.classList.remove('incident');
+  watchIncidentNodes.clear();
+  const first=!watchIncidentApplied;
   watchIncidentApplied=true;
   const wanted=[...new Set(watchQuery.getAll('canonical'))];if(!wanted.length)return;
   const since=Number(watchQuery.get('since')),until=Number(watchQuery.get('until'));
@@ -114,6 +122,14 @@ function applyWatchIncident(){
   banner.textContent=tr("Инцидент watch · {0} → {1} МСК · узлов: {2}", historyTime(since), historyTime(until), nodes.length)
     +(missing.length?tr(" · нет однозначного узла: ")+missing.join(', '):'')+(ambiguous.length?tr(" · неоднозначные узлы: ")+ambiguous.join(', '):'');
   for(const id of nodes){watchIncidentNodes.add(id);nodeElements.get(id)?.group.classList.add('incident');}
+  if(!first){
+    historyIncidentNodes=nodes.length<=200?nodes:[];
+    if($('history-dialog').open&&$('history-node').value===allIncidentNodes){
+      if(historyIncidentNodes.length)loadHistory();
+      else $('history-dialog').close();
+    }
+    return;
+  }
   if(!nodes.length||nodes.length>200){if(nodes.length>200)banner.append(document.createTextNode(tr(" · Для истории выберите не больше 200 узлов.")));return;}
   const selectedNodes=graph.nodes.filter(node=>nodes.includes(node.id));
   autoFit=false;
@@ -127,17 +143,22 @@ function applyWatchIncident(){
 }
 let watchRequestPending=false,watchRetryAt=0;
 async function loadWatchNavigation(){
-  if(watchNavigation||watchRequestPending||performance.now()<watchRetryAt)return;
+  if(watchRequestPending||performance.now()<watchRetryAt)return;
   watchRequestPending=true;
   try{
     const response=await fetch(state?.account?mapEndpoint('api/watch'):'../watch/navigation.json',
       {signal:AbortSignal.timeout(8000),cache:'no-store'});
     if(!response.ok)throw new Error('index unavailable');
-    watchNavigation=readWatchNavigation(await response.json());
+    const next=readWatchNavigation(await response.json());
+    if(JSON.stringify(next)!==JSON.stringify(watchNavigation)){
+      watchNavigation=next;
+      watchIncidentRevision=null;
+    }
+    watchRetryAt=performance.now()+60000;
     watchNavigationError=false;
   }catch{
     watchNavigationError=true;watchRetryAt=performance.now()+5000;
-    if(watchQuery.has('canonical')){
+    if(!watchNavigation&&watchQuery.has('canonical')){
       $('incident-context').hidden=false;
       $('incident-context').textContent=tr("Не удалось сопоставить объекты инцидента: индекс watch недоступен.");
     }

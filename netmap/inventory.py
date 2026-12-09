@@ -56,27 +56,34 @@ def records(network: dict) -> list[dict]:
         for key, entry in (network.get(section) or {}).items():
             if not isinstance(entry, dict):
                 continue
-            ips, retired = set(), set()
-            for interface in (entry.get("interfaces") or {}).values():
+            ips, active, retired = set(), {}, {}
+            for interface_name, interface in (entry.get("interfaces") or {}).items():
                 if not isinstance(interface, dict):
                     continue
                 destination = retired if re.search(r"удал[её]н|removed|retired|decommission",
-                                                  str(interface.get("note", "")), re.I) else ips
+                                                  str(interface.get("note", "")), re.I) else active
                 for field in IP_FIELDS:
-                    destination.update(ip for value in values(interface.get(field)) if (ip := ip_value(value)))
+                    for value in values(interface.get(field)):
+                        if ip := ip_value(value):
+                            destination.setdefault(ip, set()).add(interface_name)
             for field in IP_FIELDS:
                 ips.update(ip for value in values(entry.get(field)) if (ip := ip_value(value)))
             for vpn in values(entry.get("vpn")):
                 if isinstance(vpn, dict):
                     for field in IP_FIELDS:
                         ips.update(ip for value in values(vpn.get(field)) if (ip := ip_value(value)))
-            ips -= retired
+            ips.difference_update(retired.keys() - active.keys())
+            ips.update(active)
             aliases = set(names(key))
             for field in NAME_FIELDS:
                 aliases.update(names(entry.get(field)))
             result.append({"key": key, "section": section,
-                           "primary": ip_value(entry.get("ip")) or ip_value(entry.get("vpn_ip")),
-                           "ips": sorted(ips), "names": sorted(aliases)})
+                           "primary": next((ip for field in ("ip", "vpn_ip")
+                                            if (ip := ip_value(entry.get(field))) in ips), None),
+                           "ips": sorted(ips), "names": sorted(aliases),
+                           "interface_conflicts": [
+                               {"address": ip, "active": sorted(active[ip]), "retired": sorted(retired[ip])}
+                               for ip in sorted(active.keys() & retired.keys())]})
     return result
 
 
@@ -110,14 +117,13 @@ def match(node, candidates: list[dict]) -> dict | None:
         exact_primary = bool(primary and primary == record["primary"])
         overlap = known_ips.intersection(record["ips"])
         name_match = known_names.intersection(record["names"])
-        if exact_primary or overlap or name_match:
+        if overlap:
             score = 100 * exact_primary + 20 * bool(name_match) + min(len(overlap), 10)
             ranked.append((score, record))
     ranked.sort(key=lambda item: item[0], reverse=True)
     if not ranked or (len(ranked) > 1 and ranked[0][0] == ranked[1][0]):
         return None
-    # A domain alone is insufficient: its public IP may belong to a shared frontend.
-    return ranked[0][1] if known_ips.intersection(ranked[0][1]["ips"]) else None
+    return ranked[0][1]
 
 
 def enrich(graph: Graph, network: dict, dns: dict) -> tuple[Graph, dict]:
@@ -141,11 +147,23 @@ def enrich(graph: Graph, network: dict, dns: dict) -> tuple[Graph, dict]:
             name_owners.setdefault(alias, set()).update(owners)
     changes, unmatched, conflicts, skipped_shared = [], [], [], []
     prepared, map_owners, matched_owners = [], {}, {}
+    matches = {node.id: match(node, candidates) for node in updated.nodes}
+    nodes_by_record = {}
+    for node_id, record in matches.items():
+        if record:
+            nodes_by_record.setdefault(identity(record), []).append(node_id)
+    contested = {key: ids for key, ids in nodes_by_record.items() if len(ids) > 1}
+    conflicts.extend({"record": key, "nodes": ids} for key, ids in contested.items())
+    blocked_nodes = {node_id for ids in contested.values() for node_id in ids}
     for node in updated.nodes:
+        selected = matches[node.id]
+        by_name = {owner for alias in names(node.name) for owner in name_owners.get(alias, ())}
+        if selected and by_name and identity(selected) not in by_name:
+            conflicts.append({"node": node.id, "match_by_ip": identity(selected), "matches_by_name": sorted(by_name)})
         for target in node.addresses:
             if ip := ip_value(target):
                 map_owners.setdefault(ip, set()).add(node.id)
-        record = match(node, candidates)
+        record = matches[node.id] if node.id not in blocked_nodes else None
         owned = set(record["ips"] if record else ())
         if record:
             shared = {ip for ip in owned if len(ip_owners[ip]) > 1 and ip not in node.addresses}
@@ -178,9 +196,11 @@ def enrich(graph: Graph, network: dict, dns: dict) -> tuple[Graph, dict]:
         declared = name_owners.get(alias, set())
         shared = any(len(map_owners.get(ip, ())) > 1 for ip in resolved)
         mismatch = declared and any(records_by_node.get(node) not in declared for node in nodes)
-        if nodes and (len(nodes) > 1 or len(inventory_owners) > 1 or len(declared) > 1 or shared or mismatch):
+        unknown = sorted(ip for ip in resolved if not matched_owners.get(ip))
+        if (nodes or inventory_owners) and (len(nodes) != 1 or len(inventory_owners) > 1 or
+                len(declared) > 1 or shared or mismatch or unknown or nodes & blocked_nodes):
             ambiguous_dns.append({"alias": alias, "addresses": sorted(resolved), "nodes": sorted(nodes),
-                                  "inventory_owners": sorted(inventory_owners | declared)})
+                                  "inventory_owners": sorted(inventory_owners | declared), "unconfirmed": unknown})
         elif len(nodes) == 1:
             aliases_by_node.setdefault(next(iter(nodes)), []).append(alias)
     for node, record, proposed in prepared:
@@ -197,6 +217,8 @@ def enrich(graph: Graph, network: dict, dns: dict) -> tuple[Graph, dict]:
     updated = Graph.model_validate(updated.model_dump())
     return updated, {"changed_nodes": changes, "unmatched": unmatched, "conflicts": conflicts,
                      "skipped_shared": skipped_shared, "ambiguous_dns": ambiguous_dns,
+                     "interface_conflicts": [{"record": identity(record), **item}
+                                             for record in candidates for item in record["interface_conflicts"]],
                      "before": sum(len(n.addresses) for n in graph.nodes),
                      "after": sum(len(n.addresses) for n in updated.nodes)}
 

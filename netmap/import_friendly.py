@@ -9,6 +9,8 @@ import argparse
 import base64
 import json
 import re
+import tempfile
+from contextlib import closing
 from pathlib import Path
 
 from .model import Edge, Graph, Node, Settings
@@ -17,15 +19,21 @@ from .store import Store
 
 def sections(text: str) -> dict[str, dict]:
     data, current, nested = {}, None, None
+    duplicates = set()
     for line in text.splitlines():
         if match := re.fullmatch(r"\[([^]]+)\]", line):
-            current = data.setdefault(match[1], {})
+            key = match[1]
+            if key in data and re.fullmatch(r"(?:Device|Line)\d+", key):
+                duplicates.add(key)
+            current = data.setdefault(key, {})
             nested = None
         elif current is not None and (match := re.fullmatch(r"\s+\[([^]]+)\]", line)):
             nested = current.setdefault(match[1], {})
         elif current is not None and "=" in line:
             key, value = line.strip().split("=", 1)
             (nested if nested is not None and line.startswith("  ") else current)[key] = value
+    if duplicates:
+        raise ValueError("Повторяющиеся секции Friendly Pinger: " + ", ".join(sorted(duplicates)))
     return data
 
 
@@ -117,15 +125,18 @@ def main():
     parser.add_argument("bundle", type=Path, help="Sanitized Friendly Pinger export JSON")
     parser.add_argument("--db", type=Path, required=True)
     args = parser.parse_args()
-    graph = convert(json.loads(args.bundle.read_text(encoding="utf-8-sig")))
-    store = Store(args.db)
     try:
-        old = store.graph()
-        if old.nodes or old.edges or old.revision:
-            parser.error("Импорт разрешён только в новую пустую БД; существующая карта не заменена")
-        store.save(graph)
-    finally:
-        store.close()
+        graph = convert(json.loads(args.bundle.read_text(encoding="utf-8-sig")))
+        args.db.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=args.db.parent) as scratch:
+            staged = Path(scratch) / "netmap.sqlite"
+            with closing(Store(staged)) as store:
+                store.save(graph)
+            args.db.hardlink_to(staged)
+    except FileExistsError:
+        parser.error("Импорт разрешён только в новый файл БД; существующая БД не изменена")
+    except (OSError, ValueError, KeyError) as exc:
+        parser.error(str(exc))
     print(json.dumps({"nodes": len(graph.nodes), "edges": len(graph.edges),
                       "addresses": sum(len(n.addresses) for n in graph.nodes),
                       "import_notes": graph.import_notes}, ensure_ascii=False, indent=2))

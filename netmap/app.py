@@ -8,8 +8,10 @@ from functools import partial
 from ipaddress import ip_address
 import json
 import logging
+import math
 import os
 from pathlib import Path
+from secrets import token_urlsafe
 import subprocess
 from typing import Annotated, Literal
 from urllib.parse import urlsplit
@@ -17,14 +19,15 @@ from email.utils import make_msgid
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
+from starlette.background import BackgroundTask
 from fastapi.routing import APIRoute
 from fastapi.staticfiles import StaticFiles
 from starlette.concurrency import run_in_threadpool
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from pydantic import BaseModel, Field
 
-from .access import MAX_ID, LEVELS, LoginAttempts, PasswordWorkers, probe_network, require_admin, require_user, router
+from .access import MAX_ID, LEVELS, LoginAttempts, PasswordWorkers, permits_address, probe_network, require_admin, require_user, router
 from .accounts import Accounts, QuotaExceeded, password_bytes
 from .model import Channel, Graph, Node, Settings, address, replacement_preview
 from .diagnostics import Diagnostics
@@ -53,6 +56,19 @@ class TargetRequest(BaseModel):
     target: str = Field(min_length=1, max_length=253)
 
 
+class MaintenanceWindow(BaseModel):
+    node_id: str | None = Field(default=None, max_length=100)
+    site: str | None = Field(default=None, max_length=100)
+    since: float
+    until: float
+    reason: str = Field(min_length=1, max_length=500)
+    suppress_mail: bool = False
+
+
+class MaintenanceMail(BaseModel):
+    suppress_mail: bool
+
+
 class BodyLimit:
     """Bound bytes before JSON parsing, including requests without Content-Length."""
 
@@ -64,7 +80,7 @@ class BodyLimit:
             return await self.app(scope, receive, send)
         path = scope["path"]
         large = path in LARGE_BODY_PATHS or path.removeprefix(scope.get("root_path", "")) in LARGE_BODY_PATHS
-        limit = self.limit if large else min(self.limit, 8192 if path.endswith("probe-policy") else 4096)
+        limit = self.limit if large else min(self.limit, 8192 if "/probe-policy" in path or path.endswith("personal-probe-policy") else 4096)
         consumed = 0
 
         async def limited_receive():
@@ -230,9 +246,11 @@ def create_app(db_path=DEFAULT_DB, *, monitoring=True, probe=None, body_limit=MA
         store = Store(db_path)
         tasks = set()
         resolvers = []
+        mail_task = None
         try:
             accounts = Accounts(store.conn)
             app.state.store, app.state.accounts = store, accounts
+            app.state.generation = token_urlsafe(16)
             app.state.accounts_mode = accounts_required or accounts.enabled()
             app.state.login_attempts = LoginAttempts()
             app.state.password_attempts = LoginAttempts(source_limit=30, account_limit=5)
@@ -270,10 +288,7 @@ def create_app(db_path=DEFAULT_DB, *, monitoring=True, probe=None, body_limit=MA
 
             def make_monitor(map_id):
                 def permits(target):
-                    networks = app.state.policies.get(map_id)
-                    ip = ip_address(target)
-                    mapped = getattr(ip, "ipv4_mapped", None)
-                    return networks is None or any((mapped or ip) in network for network in networks)
+                    return permits_address(target, app.state.policies.get(map_id))
 
                 monitor = Monitor(store.for_map(map_id), netwatch_mail=map_id == 1 and mailer is not None,
                                   check_ping=probe is None and map_id == 1, permits=permits,
@@ -308,20 +323,24 @@ def create_app(db_path=DEFAULT_DB, *, monitoring=True, probe=None, body_limit=MA
                 sync_monitors()
             if mailer is not None:
                 def mail_finished(task):
-                    if not task.cancelled():
+                    if not task.cancelled() and task.exception() is not None:
                         store.netwatch.delivery["status"] = "stopped"
                         LOG.error("Netwatch delivery task stopped", exc_info=task.exception())
 
-                start_task(store.netwatch.deliver(
+                mail_task = start_task(store.netwatch.deliver(
                     mailer, lambda: "" if release_guard.exists() else app.state.monitor.settings.netwatch_recipient,
-                )).add_done_callback(mail_finished)
+                ))
+                mail_task.add_done_callback(mail_finished)
             yield
         finally:
-            for task in tasks:
+            store.netwatch.stop()
+            for task in tasks - {mail_task}:
                 task.cancel()
             try:
-                with suppress(asyncio.CancelledError):
-                    await asyncio.gather(*tasks)
+                if mail_task is not None:
+                    with suppress(asyncio.CancelledError, Exception):
+                        await asyncio.wait_for(mail_task, 30)
+                await asyncio.gather(*tasks, return_exceptions=True)
             finally:
                 for resolver in resolvers:
                     resolver.close()
@@ -364,11 +383,14 @@ def create_app(db_path=DEFAULT_DB, *, monitoring=True, probe=None, body_limit=MA
         return FileResponse(ROOT / "static" / "index.html")
 
     @app.get("/api/state")
-    async def state(request: Request, map_id: MapId = None):
+    async def state(request: Request, map_id: MapId = None, revision: int | None = Query(None, ge=0),
+                    generation: str | None = Query(None, max_length=100)):
         monitor, user, entry = resolve_map(request, map_id, allow_empty=True)
-        snapshot = monitor.snapshot() if monitor else {"graph": None}
-        snapshot["netwatch_ready"] = bool(monitor and monitor.netwatch_mail
-                                         and snapshot["graph"]["settings"]["netwatch_recipient"])
+        current_generation = request.app.state.generation
+        known_revision = revision if generation == current_generation else None
+        snapshot = monitor.snapshot(known_revision=known_revision) if monitor else {"graph": None}
+        snapshot["generation"] = current_generation
+        snapshot["netwatch_ready"] = bool(monitor and monitor.netwatch_mail and monitor.settings.netwatch_recipient)
         if user is None:
             snapshot["password_change"] = password_file is not None and request.url.scheme == "https"
             return snapshot
@@ -380,7 +402,7 @@ def create_app(db_path=DEFAULT_DB, *, monitoring=True, probe=None, body_limit=MA
         snapshot["netwatch_settings"] = bool(entry and can_configure_netwatch(user, entry))
         snapshot["probe_restricted"] = bool(entry and request.app.state.policies.get(entry["id"]) is not None)
         snapshot["watch_navigation"] = bool(entry and entry["id"] == 1 and watch_index)
-        if entry:
+        if entry and "graph" in snapshot:
             map_payload(snapshot["graph"], user, entry)
         return snapshot
 
@@ -435,6 +457,7 @@ def create_app(db_path=DEFAULT_DB, *, monitoring=True, probe=None, body_limit=MA
                       target: str | None = Query(None, max_length=253),
                       level: str = Query("address", pattern="^(node|address)$"),
                       problems: bool = False, cursor: str | None = Query(None, max_length=200),
+                      status: Literal["down", "error", "gap"] | None = None, download: bool = False,
                       limit: int = Query(200, ge=1, le=500), scope=Depends(map_scope)):
         monitor, _, _ = scope
         now = monitor.now()
@@ -442,14 +465,98 @@ def create_app(db_path=DEFAULT_DB, *, monitoring=True, probe=None, body_limit=MA
         start = since if since is not None else end - 86400
         query = dict(since=start, until=end, now=now, stale_after=monitor.stale_after(),
                      node_id=node_id, node_ids=node_ids, target=target, level=level, problems=problems,
-                     cursor=cursor, limit=limit)
+                     cursor=None if download else cursor, limit=500 if download else limit, status=status)
         try:
             database = request.app.state.store.path
+            method = "download" if download else "query"
             if database == ":memory:":
-                return monitor.store.history.query(**query)
-            return await run_in_threadpool(History.read_database, database, monitor.store.map_id, **query)
+                result = getattr(monitor.store.history, method)(**query)
+            else:
+                result = await run_in_threadpool(History.read_database, database, monitor.store.map_id, method, **query)
+            if download:
+                return StreamingResponse(iter(partial(result.read, 65536), b""), media_type="application/json",
+                                         headers={"Content-Disposition": 'attachment; filename="netmap-history.json"'},
+                                         background=BackgroundTask(result.close))
+            return result
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
+
+    @app.get("/api/history/sites")
+    async def history_sites(request: Request, since: float, until: float, scope=Depends(map_scope)):
+        monitor, _, _ = scope
+        database = request.app.state.store.path
+        query = dict(sites={node.id: node.site for node in monitor.store.graph().nodes},
+                     since=since, until=until, now=monitor.now(), stale_after=monitor.stale_after(),
+                     level="node", problems=True, limit=500)
+        try:
+            if database == ":memory:":
+                return monitor.store.history.coincident(**query)
+            return await run_in_threadpool(History.read_database, database, monitor.store.map_id, "coincident", **query)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @app.get("/api/maintenance")
+    async def maintenance(since: float, until: float, scope=Depends(map_scope)):
+        if not math.isfinite(since) or not math.isfinite(until) or since >= until:
+            raise HTTPException(422, "Начало периода должно быть раньше конца")
+        monitor, _, entry = scope
+        nodes = {node.id: node.name for node in monitor.store.graph().nodes}
+        rows = monitor.store.conn.execute("""SELECT id,node_id,site,since,until,reason,suppress_mail
+            FROM maintenance_windows WHERE map_id=? AND since<? AND until>? ORDER BY since,id""",
+                                          (entry["id"], until, since))
+        return {"items": [dict(row) | {"node_name": nodes.get(row["node_id"])} for row in rows]}
+
+    @app.post("/api/maintenance", status_code=201)
+    async def create_maintenance(body: MaintenanceWindow, scope=Depends(editable_map)):
+        monitor, user, entry = scope
+        graph = monitor.store.graph()
+        node_ids = {node.id for node in graph.nodes}
+        sites = {node.site for node in graph.nodes if node.site}
+        if (bool(body.node_id) == bool(body.site) or body.node_id and body.node_id not in node_ids
+                or body.site and body.site not in sites):
+            raise HTTPException(422, "Выберите узел или площадку")
+        if not math.isfinite(body.since) or not math.isfinite(body.until) or body.since >= body.until:
+            raise HTTPException(422, "Начало периода должно быть раньше конца")
+        if not body.reason.strip():
+            raise HTTPException(422, "Укажите причину плановых работ")
+        if body.suppress_mail and not can_configure_netwatch(user, entry):
+            raise HTTPException(403, "Влияние на рассылку задаёт администратор исходной карты")
+        with monitor.store.conn:
+            ident = monitor.store.conn.execute("""INSERT INTO maintenance_windows
+                (map_id,node_id,site,since,until,reason,suppress_mail) VALUES (?,?,?,?,?,?,?)""",
+                                               (entry["id"], body.node_id or None, body.site or None,
+                                                body.since, body.until, body.reason.strip(),
+                                                int(body.suppress_mail))).lastrowid
+        return {"id": ident}
+
+    @app.put("/api/maintenance/{window_id}/mail")
+    async def maintenance_mail(window_id: int, body: MaintenanceMail, scope=Depends(editable_map)):
+        monitor, user, entry = scope
+        if not can_configure_netwatch(user, entry):
+            raise HTTPException(403, "Влияние на рассылку задаёт администратор исходной карты")
+        if not 1 <= window_id <= MAX_ID:
+            raise HTTPException(404, "Окно работ не найдено")
+        with monitor.store.conn:
+            changed = monitor.store.conn.execute("""UPDATE maintenance_windows SET suppress_mail=?
+                WHERE map_id=? AND id=?""", (int(body.suppress_mail), entry["id"], window_id)).rowcount
+            if not changed:
+                raise HTTPException(404, "Окно работ не найдено")
+        return {"suppress_mail": body.suppress_mail}
+
+    @app.delete("/api/maintenance/{window_id}", status_code=204)
+    async def remove_maintenance(window_id: int, scope=Depends(editable_map)):
+        monitor, user, entry = scope
+        if not 1 <= window_id <= MAX_ID:
+            raise HTTPException(404, "Окно работ не найдено")
+        with monitor.store.conn:
+            row = monitor.store.conn.execute("SELECT suppress_mail FROM maintenance_windows WHERE map_id=? AND id=?",
+                                             (entry["id"], window_id)).fetchone()
+            if row is None:
+                raise HTTPException(404, "Окно работ не найдено")
+            if row["suppress_mail"] and not can_configure_netwatch(user, entry):
+                raise HTTPException(403, "Влияние на рассылку задаёт администратор исходной карты")
+            monitor.store.conn.execute("DELETE FROM maintenance_windows WHERE map_id=? AND id=?", (entry["id"], window_id))
+        return Response(status_code=204)
 
     @app.get("/api/statistics")
     async def statistics(period: Literal["3h", "1d", "1w", "1m", "1y"] = "3h",
@@ -463,16 +570,54 @@ def create_app(db_path=DEFAULT_DB, *, monitoring=True, probe=None, body_limit=MA
         return store.statistics.query(store.graph(), period=period, now=monitor.now(),
                                       node_id=node_id, target=target, site=site, channel=channel, page=page)
 
-    @app.get("/api/history/objects")
-    async def history_objects(q: str = Query(min_length=2, max_length=253), scope=Depends(map_scope)):
+    @app.get("/api/statistics/compare")
+    async def statistics_compare(series: Annotated[list[str], Query(min_length=2, max_length=4)],
+                                 period: Literal["3h", "1d", "1w", "1m", "1y"] = "3h",
+                                 scope=Depends(map_scope)):
         monitor, _, _ = scope
-        return {"items": monitor.store.history.search(q.strip()) if len(q.strip()) >= 2 else [],
-                "server_time": monitor.now()}
+        store, now = monitor.store, monitor.now()
+        graph = store.graph()
+        if len(set(series)) != len(series):
+            raise HTTPException(422, "Выберите разные адреса для сравнения")
+        items = []
+        for binding in series:
+            node_id, sep, target = binding.partition(":")
+            if not sep or not target or len(node_id) > 100 or len(target) > 253:
+                raise HTTPException(422, "Укажите узел и адрес")
+            page = store.statistics.query(graph, period=period, now=now, node_id=node_id, target=target)
+            if not page["items"]:
+                raise HTTPException(404, "Адрес не найден у выбранного узла")
+            items.append(page["items"][0])
+        return {key: page[key] for key in ("since", "until", "step")} | {"items": items}
+
+    @app.get("/api/history/objects")
+    async def history_objects(request: Request, q: str = Query(min_length=2, max_length=253),
+                              cursor: str | None = Query(None, max_length=200), scope=Depends(map_scope)):
+        monitor, _, _ = scope
+        database = request.app.state.store.path
+        text = q.strip()
+        try:
+            if len(text) < 2:
+                result = {"items": [], "next_cursor": None}
+            elif database == ":memory:":
+                result = monitor.store.history.search(text, cursor)
+            else:
+                result = await run_in_threadpool(History.read_database, database, monitor.store.map_id,
+                                                 "search", text=text, cursor=cursor)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        return result | {"server_time": monitor.now()}
+
+    def verify_generation(request):
+        generation = request.headers.get("x-netmap-generation")
+        if generation is not None and generation != request.app.state.generation:
+            raise revision_conflict("Карта изменилась. Проверьте текущую топологию.")
 
     @app.post("/api/map/preview")
     async def preview(graph: Graph, request: Request,
                       import_revision: int | None = Query(None, ge=0), scope=Depends(editable_map)):
         monitor, user, entry = scope
+        verify_generation(request)
         current = validate_replacement(graph, monitor, user, entry, request.app.state.accounts,
                                        body_limit, import_revision)
         return replacement_preview(current, graph)
@@ -482,6 +627,7 @@ def create_app(db_path=DEFAULT_DB, *, monitoring=True, probe=None, body_limit=MA
                    import_revision: int | None = Query(None, ge=0), scope=Depends(editable_map)):
         monitor, user, entry = scope
         accounts = request.app.state.accounts
+        verify_generation(request)
         validate_replacement(graph, monitor, user, entry, accounts, body_limit, import_revision)
         audit = None
         if user is not None:
@@ -490,7 +636,7 @@ def create_app(db_path=DEFAULT_DB, *, monitoring=True, probe=None, body_limit=MA
                                map_id=entry["id"], revisions=(graph.revision, graph.revision + 1))
         try:
             saved = monitor.store.save(graph, gap_after=monitor.stale_after(),
-                                       observed_at=monitor.now(), audit=audit)
+                                       observed_at=monitor.now(), audit=audit, snapshot=import_revision is not None)
         except Conflict as exc:
             raise revision_conflict(str(exc)) from exc
         monitor.settings = saved.settings
@@ -498,6 +644,31 @@ def create_app(db_path=DEFAULT_DB, *, monitoring=True, probe=None, body_limit=MA
         if request.app.state.paused_maps.get(entry["id"]) == "quota":
             request.app.state.sync_monitors()
         return map_payload(saved, user, entry)
+
+    @app.get("/api/map/versions")
+    async def topology_versions(scope=Depends(editable_map)):
+        monitor, _, _ = scope
+        rows = monitor.store.conn.execute("""SELECT id, revision, created_at, json_extract(body, '$.name') AS name
+            FROM topology_backups WHERE map_id=? ORDER BY id DESC""", (monitor.store.map_id,))
+        return {"versions": [dict(row) for row in rows]}
+
+    @app.get("/api/map/versions/{version_id}")
+    async def topology_version(version_id: int, scope=Depends(editable_map)):
+        monitor, user, entry = scope
+        if not 1 <= version_id <= MAX_ID:
+            raise HTTPException(404, "Версия карты не найдена")
+        row = monitor.store.conn.execute("SELECT body FROM topology_backups WHERE id=? AND map_id=?",
+                                         (version_id, entry["id"])).fetchone()
+        if row is None:
+            raise HTTPException(404, "Версия карты не найдена")
+        prior = Graph.model_validate_json(row["body"])
+        current = monitor.store.graph()
+        prior.revision = current.revision
+        prior.settings = current.settings
+        current_flags = {node.id: node.netwatch for node in current.nodes}
+        for node in prior.nodes:
+            node.netwatch = current_flags.get(node.id, Node.model_fields["netwatch"].default)
+        return map_payload(prior, user, entry)
 
     @app.post("/api/poll")
     async def poll(request: Request, scope=Depends(editable_map)):
@@ -561,12 +732,14 @@ def create_app(db_path=DEFAULT_DB, *, monitoring=True, probe=None, body_limit=MA
         if state.accounts_mode:
             user = require_user(request)
             entries = list(state.accounts.map_access(user, names=True))
-            maps = [{"id": row["id"], "name": row["name"], "collector": state.monitors[row["id"]].health()}
+            maps = [{"id": row["id"], "name": row["name"], "collector": state.monitors[row["id"]].health() | {"paused_reason": state.paused_maps.get(row["id"])}}
                     for row in entries]
             mail = state.store.netwatch.health(state.monitor.now()) if user["admin"] else None
         else:
             maps = [{"id": 1, "name": state.monitor.store.graph().name, "collector": state.monitor.health()}]
             mail = state.store.netwatch.health(state.monitor.now())
+        if mail is not None:
+            mail["events"] = state.store.netwatch.delivery_events(state.monitor.now())
         return {"maps": maps, "mail": mail}
 
     @app.post("/api/netwatch/test")

@@ -1,6 +1,7 @@
 'use strict';
 
-let statisticsRequest;
+let statisticsRequest,compareRequest;
+const comparisonSelection=new Map();
 const statNumber=new Intl.NumberFormat(uiLocale,{maximumFractionDigits:2});
 const statDateOptions={timeZone:'Europe/Moscow',day:'numeric',month:'short',hour:'2-digit',minute:'2-digit'};
 const statDate=new Intl.DateTimeFormat(uiLocale,statDateOptions);
@@ -26,7 +27,7 @@ function openStatistics(nodeId='',target=''){
   if(!graph)return;
   $('statistics-site').replaceChildren(new Option(tr("Все площадки"),''),...siteNames().map(site=>new Option(site,'site:'+site)),new Option(tr("Без площадки"),'site:'));
   $('statistics-channel').replaceChildren(...channelOptions(tr("Все каналы")));
-  statisticsNodes(nodeId,target);
+  statisticsNodes(nodeId,target);clearStatisticsComparison();
   $('statistics-dialog').showModal();
   loadStatistics();
 }
@@ -40,6 +41,20 @@ function statisticsChart(item,data){
   const heading=html('h3','',item.name+(item.target?' · '+item.target:''));
   const metadata=[item.site,channelLabels[item.channel],item.enabled?'':tr("Опрос приостановлен"),item.comment].filter(Boolean);
   card.append(heading);
+  if(item.target){
+    const binding=item.node_id+':'+item.target;
+    const field=html('label','check statistics-select'),choice=html('input');
+    choice.type='checkbox';choice.checked=comparisonSelection.has(binding);
+    choice.onchange=()=>{
+      if(choice.checked&&comparisonSelection.size===4){choice.checked=false;toast(tr("Выберите не больше четырёх адресов"));return;}
+      if(choice.checked)comparisonSelection.set(binding,heading.textContent);else comparisonSelection.delete(binding);
+      compareRequest?.abort();$('statistics-comparison').hidden=true;
+      updateCompareControls();
+    };
+    field.append(choice,document.createTextNode(tr("Сравнить")));card.append(field);
+    card.append(html('p','muted',tr("Измерения по адресу · заполнено интервалов: {0}",item.points.length)));
+    if(item.binding_since!=null)card.append(html('p','muted',tr("Привязка с {0} МСК. Корзины, пересекающие границу, исключены.",historyTime(item.binding_since))));
+  }
   if(metadata.length)card.append(html('p','muted statistics-meta',metadata.join(' · ')));
   if(!item.points.length){
     card.append(html('p','muted',item.target?tr("За выбранный период нет замеров."):tr("У узла нет адресов для опроса.")));
@@ -183,5 +198,95 @@ for(const id of ['site','channel','node']){
     loadStatistics();
   });
 }
-for(const id of ['period','target'])$('statistics-'+id).addEventListener('change',()=>loadStatistics());
-$('statistics-dialog').addEventListener('close',()=>statisticsRequest?.abort());
+for(const id of ['period','target'])$('statistics-'+id).addEventListener('change',()=>{
+  if(id==='period'){compareRequest?.abort();$('statistics-comparison').hidden=true;}
+  loadStatistics();
+});
+$('statistics-dialog').addEventListener('close',()=>{statisticsRequest?.abort();compareRequest?.abort();});
+
+function updateCompareControls(){
+  const count=comparisonSelection.size;
+  $('statistics-compare').disabled=count<2;
+  $('statistics-compare').textContent=count?tr("Сравнить адреса ({0})",count):tr("Сравнить адреса");
+  $('statistics-clear-comparison').hidden=!count;
+}
+function clearStatisticsComparison(){
+  comparisonSelection.clear();compareRequest?.abort();
+  $('statistics-comparison').hidden=true;updateCompareControls();
+  for(const choice of $('statistics-results').querySelectorAll('input[type=checkbox]'))choice.checked=false;
+}
+$('statistics-clear-comparison').addEventListener('click',clearStatisticsComparison);
+$('statistics-compare').addEventListener('click',async()=>{
+  compareRequest?.abort();
+  const controller=new AbortController();compareRequest=controller;
+  const query=new URLSearchParams({period:$('statistics-period').value});
+  for(const binding of comparisonSelection.keys())query.append('series',binding);
+  const output=$('statistics-comparison');
+  output.hidden=false;output.textContent=tr("Загрузка замеров…");
+  try{
+    const data=await api('api/statistics/compare?'+query,{signal:AbortSignal.any([controller.signal,AbortSignal.timeout(8000)])});
+    if(!controller.signal.aborted)renderStatisticsComparison(output,data);
+  }catch(error){if(!controller.signal.aborted)output.textContent=error.message;}
+});
+function renderStatisticsComparison(output,data){
+  const {since,until,step,items}=data;
+  const plot=html('canvas','statistics-plot');plot.width=1000;plot.height=160;plot.tabIndex=0;
+  plot.setAttribute('role','img');plot.setAttribute('aria-label',tr("Задержка и потери · {0}. Стрелки выбирают интервал.",tr("Сравнить адреса")));
+  const ctx=plot.getContext('2d'),width=plot.width,height=plot.height;
+  const styles=getComputedStyle($('statistics-dialog')),palette=['median','loss','received','error'].map(name=>styles.getPropertyValue('--chart-'+name).trim());
+  const chartBackground=styles.getPropertyValue('--chart-background').trim(),cursorColor=styles.getPropertyValue('--chart-cursor').trim();
+  const series=items.map((item,index)=>({item,color:palette[index],points:new Map(item.points.map(point=>[point.time,point]))}));
+  const maxRTT=Math.max(1,...items.map(item=>item.summary.rtt_ms?.max??0));
+  const size=Math.max(1,Math.ceil((until-since)/step));
+  const x=index=>Math.min(width-1,(index+.5)*step*width/(until-since));
+  const y=value=>height-5-(height-10)*value/maxRTT;
+  let index=size-1;
+  const legend=html('ol','comparison-series'),details=html('ul','comparison-series'),current=html('p','statistics-cursor');
+  current.setAttribute('aria-live','polite');
+  for(const row of series){
+    const li=html('li'),dot=html('i','dot');dot.style.backgroundColor=row.color;
+    li.append(dot,document.createTextNode(' '+row.item.name+' · '+row.item.target+' · '+
+      tr("Заполнено: {0}/{1} интервалов",row.item.points.length,size)));legend.append(li);
+  }
+  output.replaceChildren(html('h3','',tr("Сравнение RTT")),legend,html('p','muted','0 – '+statNumber.format(maxRTT)+tr(" мс")),plot,current,details);
+  function draw(){
+    const time=since+index*step;
+    current.textContent=historyTime(time)+' → '+historyTime(Math.min(time+step,until));
+    if(ctx){
+      ctx.fillStyle=chartBackground;ctx.fillRect(0,0,width,height);
+      ctx.fillStyle=cursorColor;ctx.fillRect(x(index),0,1.5,height);
+    }
+    details.replaceChildren();
+    for(const row of series){
+      const point=row.points.get(time);
+      const values=point?[tr("{0} пакетов · ошибок: {1}",point.sent,point.errors),
+        point.rtt_ms?tr("RTT {0} мс",statNumber.format(point.rtt_ms.median)):'',
+        point.loss!=null?tr("потери {0}",statisticsLoss(point.loss)):''].filter(Boolean).join(' · '):tr("Нет измерений");
+      details.append(html('li','',row.item.target+' · '+values));
+      if(!ctx)continue;
+      ctx.strokeStyle=ctx.fillStyle=row.color;ctx.lineWidth=2;
+      ctx.beginPath();
+      let previous=null;
+      for(const sample of row.item.points){
+        if(!sample.rtt_ms){previous=null;continue;}
+        const i=(sample.time-since)/step,px=x(i),py=y(sample.rtt_ms.median);
+        if(previous===i-1)ctx.lineTo(px,py);else ctx.moveTo(px,py);
+        ctx.fillRect(px-1.5,py-1.5,3,3);previous=i;
+      }
+      ctx.stroke();
+    }
+  }
+  function select(indexCandidate){
+    index=Math.max(0,Math.min(size-1,indexCandidate));draw();
+  }
+  plot.addEventListener('pointermove',event=>{
+    const rect=plot.getBoundingClientRect();
+    const next=Math.floor((event.clientX-rect.left)/rect.width*(until-since)/step);
+    if(next!==index)select(next);
+  });
+  plot.addEventListener('keydown',event=>{
+    const options={ArrowLeft:index-1,ArrowRight:index+1,Home:0,End:size-1};
+    if(Object.hasOwn(options,event.key)){event.preventDefault();select(options[event.key]);}
+  });
+  draw();plot.focus({preventScroll:true});
+}

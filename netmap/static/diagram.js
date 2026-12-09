@@ -248,6 +248,14 @@ function diagramPack(blocks, aspect, gap) {
 
 // Every site gets a short bar above its main device; each link to another site leaves the bar from its
 // own point and follows the free corridors between sites at right angles, never over a site or another link.
+function routeBetweenSites(route, from, to, cell) {
+  const dedicated=route(from,to,true);
+  if(dedicated)return {points:dedicated,routing:'dedicated'};
+  const shared=route(from,to,false);
+  if(shared)return {points:shared,routing:'shared'};
+  return {points:[[from.column*cell,from.row*cell],[to.column*cell,to.row*cell]],routing:'direct'};
+}
+
 function diagramSiteLinks(links, siteOf, blocks) {
   const pairs = new Map(), blockOf = new Map(blocks.map(block=>[block.name,block]));
   for (const edge of links) {
@@ -306,14 +314,16 @@ function diagramSiteLinks(links, siteOf, blocks) {
   // A* over grid cells with a direction per state: bends cost extra, running along another link is avoided.
   const dx = [0,1,0,-1], dy = [-1,0,1,0], offsets = [-columns,1,columns,-1];
   const cost = new Float64Array(columns*rows*4), previous = new Int32Array(cost.length);
+  const visited = new Uint32Array(cost.length);
   const heapStates = [], heapScores = [];
+  let generation = 0;
   function route(from, to, strict) {
     const own = [...reserve(from),...reserve(to)];
     for (const cellIndex of own) used[cellIndex] &= ~2;
     const start = index(from.column,from.row+from.side), goal = index(to.column,to.row+to.side);
     // Leave a port away from its site and enter the other port towards its site.
     const away = from.side<0 ? 0 : 2, towards = to.side<0 ? 2 : 0;
-    cost.fill(Infinity);
+    generation++;
     let heapSize = 0;
     const push = (state,score) => {
       let i = heapSize++;
@@ -327,7 +337,7 @@ function diagramSiteLinks(links, siteOf, blocks) {
     };
     const goalColumn = to.column-minColumn, goalRow = to.row+to.side-minRow;
     const startState = start*4+away;
-    cost[startState] = 0; previous[startState] = -1;
+    cost[startState] = 0; previous[startState] = -1; visited[startState] = generation;
     push(startState,Math.abs(from.column-minColumn-goalColumn)+Math.abs(from.row+from.side-minRow-goalRow));
     let found = -1;
     while (heapSize) {
@@ -357,7 +367,8 @@ function diagramSiteLinks(links, siteOf, blocks) {
         if (strict && used[next]&axis) continue;
         const step = 1+(turn!==direction?6:0)+(used[next]&axis?1000:used[next]?3:0)+(next===goal&&turn!==towards?12:0);
         const nextState = next*4+turn;
-        if (cost[state]+step<cost[nextState]) {
+        if (visited[nextState]!==generation || cost[state]+step<cost[nextState]) {
+          visited[nextState] = generation;
           cost[nextState] = cost[state]+step; previous[nextState] = state;
           push(nextState,cost[nextState]+Math.abs(nextColumn-goalColumn)+Math.abs(nextRow-goalRow));
         }
@@ -381,13 +392,11 @@ function diagramSiteLinks(links, siteOf, blocks) {
   }
   const distance = pair => Math.abs(pair.from.column-pair.to.column)+Math.abs(pair.from.row-pair.to.row);
   const siteLinks = [...list].sort((p,q)=>distance(p)-distance(q)||diagramByText(p.a.name+p.b.name,q.a.name+q.b.name)).map(pair=>{
-    // Overlapping another link is allowed only when no free corridor exists at all.
-    const points = route(pair.from,pair.to,true) || route(pair.from,pair.to,false) ||
-      [[pair.from.column*cell,pair.from.row*cell],[pair.to.column*cell,pair.to.row*cell]];
+    const path = routeBetweenSites(route,pair.from,pair.to,cell);
     const counts = new Map();
     for (const edge of pair.edges) if (edge.label) counts.set(edge.label,(counts.get(edge.label)||0)+1);
     const label = [...counts].sort((p,q)=>q[1]-p[1]||diagramByText(p[0],q[0]))[0]?.[0] || '';
-    return {sites:[pair.a.name,pair.b.name],edges:pair.edges.map(edge=>edge.id),points,
+    return {sites:[pair.a.name,pair.b.name],edges:pair.edges.map(edge=>edge.id),...path,
       label:pair.edges.length>1?`${label} ×${pair.edges.length}`.trim():label};
   });
   return {siteLinks,siteBars:bars.map(bar=>({site:bar.block.name,
@@ -536,8 +545,10 @@ function drawDiagramSiteBar({points,bar}) {
   return elem('path',{class:'diagram-site-bar',d});
 }
 
-function drawDiagramSiteLink({sites,edges,points,label}) {
+function drawDiagramSiteLink({sites,edges,points,label,routing}) {
   const group = elem('g',{class:'diagram-site-link'});
+  const fallback=routing==='shared'?tr('Общий коридор'):routing==='direct'?tr('Прямой маршрут'):'';
+  if(fallback)label=[label,fallback].filter(Boolean).join(' · ');
   const d = points.map(([x,y],i)=>`${i?'L':'M'}${x} ${y}`).join(' ');
   group.append(elem('path',{class:'diagram-site-link-path',d}),
     elem('title',{},`${sites.map(name=>name||tr("Без площадки")).join(' ↔ ')}${label?' · '+label:''}`));

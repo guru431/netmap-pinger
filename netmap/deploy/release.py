@@ -53,12 +53,19 @@ def stage_release(root, sha):
     return release
 
 
+def check_foreign_keys(connection):
+    violation = connection.execute("PRAGMA foreign_key_check").fetchone()
+    if violation:
+        raise RuntimeError(f"SQLite foreign_key_check failed in table {violation[0]}")
+
+
 def copy_database(database, destination):
     with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=10)) as source:
         with closing(sqlite3.connect(destination, timeout=10)) as copy:
             source.backup(copy)
             if copy.execute("PRAGMA quick_check").fetchall() != [("ok",)]:
                 raise RuntimeError("SQLite copy failed quick_check")
+            check_foreign_keys(copy)
 
 
 def backup_database(database, backup_dir, label="before"):
@@ -170,6 +177,8 @@ def preflight(args, release, python, database):
         os.chown(directory, account.pw_uid, gid)
         suffix = command("runuser", "-u", account.pw_name, "-g", grp.getgrgid(gid).gr_name,
                          "--", str(python), "-I", "-B", "-c", PREFLIGHT, str(release), str(copy))
+        with closing(sqlite3.connect(copy.as_uri() + "?mode=ro", uri=True)) as checked:
+            check_foreign_keys(checked)
         after = database_schema(copy)
     return {"before": before, "after": after, "guarded": suffix == b".deploying"}
 
@@ -233,6 +242,7 @@ def save_report(args, release, report):
 
 def deploy(args):
     current = args.root / "current"
+    python = service_python(args)
     guard = Path(str(args.database) + ".deploying")
     if guard.exists():
         raise RuntimeError(f"Previous deployment is still guarded: {guard}. Check its report and recover the service.")
@@ -243,7 +253,7 @@ def deploy(args):
         return
     if current.exists() and previous is None:
         raise RuntimeError("Refusing to replace a non-symlink current path")
-    python = service_python(args)
+    previous_python = python
     venv_link = args.root / "venv"
     previous_venv = None
     if args.venv is not None:
@@ -253,11 +263,12 @@ def deploy(args):
         if previous == release and args.venv == previous_venv:
             verify(args, release)
             return
+        previous_python = previous_venv / "bin/python"
         python = args.venv / "bin/python"
     try:
         schema = preflight(args, release, python, args.database)
-    except Exception:
-        save_report(args, release, {"result": "preflight_failed"})
+    except Exception as exc:
+        save_report(args, release, {"result": "preflight_failed", "error": str(exc)})
         raise
     report = {"schema": schema, "result": "preflight_passed"}
     incompatible = schema["before"] != schema["after"]
@@ -292,7 +303,15 @@ def deploy(args):
                     candidate_schema = database_schema(args.database)
                 except (sqlite3.Error, OSError):
                     candidate_schema = None
-                if candidate_schema != schema["before"]:
+                compatible = candidate_schema == schema["before"]
+                if compatible and previous is not None:
+                    try:
+                        result = preflight(args, previous, previous_python, args.database)
+                        compatible = result["before"] == result["after"]
+                    except (OSError, sqlite3.Error, RuntimeError, subprocess.SubprocessError) as exc:
+                        report["previous_preflight_error"] = str(exc)
+                        compatible = False
+                if not compatible:
                     if candidate_schema is None:
                         failed = preserve_unreadable(args.database, args.backup_dir)
                     else:
@@ -363,6 +382,9 @@ def main():
             try:
                 report["schema"] = preflight(args, release, python, args.rehearse.resolve(strict=True))
                 report["result"] = "rehearsed"
+            except Exception as exc:
+                report["error"] = str(exc)
+                raise
             finally:
                 report["duration_seconds"] = time.monotonic() - started
                 save_report(args, release, report)

@@ -1,5 +1,7 @@
 # Readable network diagram — Implementation Plan
 
+> Superseded implementation plan. The current site trees, symbols, address labels, routing and performance checks are described in [README](../../../README.md#виды-карты). Edit topology in the classic map.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Replace the «Схема» rendering with Cisco-style device symbols coloured by status, full interface lists, a deterministic two-level automatic layout grouped by site, and straight topology links.

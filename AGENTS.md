@@ -13,5 +13,6 @@ Keep one worker per database. Run `python -m pytest` from the repository root.
 Tests use synthetic maps and addresses. Keep site topology, exports, mail settings,
 password files, and production configuration out of Git.
 
-Use an authenticated HTTPS reverse proxy for shared access to the app and API.
-Keep browser mutation checks and topology revision checks when changing the API.
+Use HTTPS at the reverse proxy for shared access and require application sessions with
+`NETMAP_ACCOUNTS=1`. In the legacy single-map mode, require Apache Basic Auth for the
+page and API. Keep browser mutation checks and topology revision checks when changing the API.

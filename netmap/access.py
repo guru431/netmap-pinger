@@ -5,7 +5,6 @@ import asyncio
 from collections import Counter
 from functools import partial
 from ipaddress import ip_address, ip_network
-import json
 import sqlite3
 import time
 from typing import Annotated, Literal
@@ -17,6 +16,7 @@ from fastapi.routing import APIRoute
 from pydantic import BaseModel, Field, SecretStr, StringConstraints
 
 from .accounts import FAKE_HASH, LOGIN_PATTERN, SESSION_AGE, QuotaExceeded, hash_password, password_bytes, verify_password
+from .store import Conflict
 
 COOKIE = "netmap_session"
 MAX_ID = 2**63 - 1
@@ -65,6 +65,7 @@ class ArchiveRequest(BaseModel):
 
 class ProbePolicy(BaseModel):
     networks: list[Annotated[str, StringConstraints(max_length=60)]] | None = Field(max_length=100)
+    revision: int = Field(ge=0, le=MAX_ID)
 
 
 def probe_network(value):
@@ -82,8 +83,21 @@ def parse_policy(networks):
         raise HTTPException(422, "Укажите адреса или сети в формате CIDR") from None
 
 
-def policy_payload(networks):
-    return {"networks": [str(network) for network in networks] if networks is not None else None}
+def policy_payload(networks, revision):
+    return {"revision": revision, "networks": [str(network) for network in networks] if networks is not None else None}
+
+
+def permits_address(target, networks):
+    ip = ip_address(target)
+    return networks is None or any((getattr(ip, "ipv4_mapped", None) or ip) in network for network in networks)
+
+
+def save_policy_revision(request, accounts, map_id, networks, revision):
+    try:
+        values = [str(network) for network in networks] if networks is not None else None
+        return accounts.save_probe_policy(require_user(request), map_id, values, revision)
+    except Conflict as exc:
+        raise HTTPException(409, str(exc)) from exc
 
 
 class PrivateValidationRoute(APIRoute):
@@ -313,7 +327,10 @@ async def create_map(body: MapRequest, request: Request):
 async def archive_map(map_id: Identifier, body: ArchiveRequest, request: Request):
     user = require_user(request)
     try:
-        request.app.state.accounts.set_archived(user, map_id, body.archived)
+        monitor = request.app.state.monitors.get(map_id)
+        request.app.state.accounts.set_archived(user, map_id, body.archived,
+                                                observed_at=monitor.now() if monitor else None,
+                                                gap_after=monitor.stale_after() if monitor else 45)
     except LookupError as exc:
         raise HTTPException(404, str(exc)) from None
     except QuotaExceeded as exc:
@@ -395,20 +412,27 @@ async def grant(map_id: Identifier, body: GrantRequest, request: Request):
                        actor=require_user(request))
     except sqlite3.IntegrityError:
         raise HTTPException(404, "Пользователь или группа не найдены") from None
-    return {"access": body.access}
+    payload = {"access": body.access}
+    if body.kind == "user" and body.access is None:
+        user = accounts.conn.execute("SELECT id, admin, disabled FROM users WHERE id=?", (body.principal_id,)).fetchone()
+        effective = next(accounts.map_access(user, map_id), None) if user and not user["disabled"] else None
+        payload["effective_access"] = LEVELS[effective["access"]] if effective else None
+        payload["groups"] = accounts.inherited_grants(map_id, body.principal_id) if effective else []
+    return payload
 
 
 @router.get("/admin/personal-probe-policy")
 async def default_policy(request: Request):
-    return {"networks": require_admin(request).default_probe_policy()}
+    accounts = require_admin(request)
+    return policy_payload(accounts.default_probe_policy(), accounts.probe_policy_revision(None))
 
 
 @router.put("/admin/personal-probe-policy")
 async def save_default_policy(body: ProbePolicy, request: Request):
     accounts = require_admin(request)
-    payload = policy_payload(parse_policy(body.networks))
-    accounts.save_default_probe_policy(require_user(request), payload["networks"])
-    return payload
+    networks = parse_policy(body.networks)
+    revision = save_policy_revision(request, accounts, None, networks, body.revision)
+    return policy_payload(networks, revision)
 
 
 @router.get("/admin/maps/{map_id}/probe-policy")
@@ -416,7 +440,7 @@ async def policy(map_id: Identifier, request: Request):
     accounts = require_admin(request)
     if accounts.conn.execute("SELECT id FROM topology WHERE id=?", (map_id,)).fetchone() is None:
         raise HTTPException(404, "Карта не найдена")
-    return policy_payload(request.app.state.policies.get(map_id))
+    return policy_payload(request.app.state.policies.get(map_id), accounts.probe_policy_revision(map_id))
 
 
 @router.put("/admin/maps/{map_id}/probe-policy")
@@ -425,19 +449,34 @@ async def save_policy(map_id: Identifier, body: ProbePolicy, request: Request):
     if accounts.conn.execute("SELECT id FROM topology WHERE id=?", (map_id,)).fetchone() is None:
         raise HTTPException(404, "Карта не найдена")
     networks = parse_policy(body.networks)
-    with accounts.conn:
-        if networks is None:
-            accounts.conn.execute("DELETE FROM map_probe_policy WHERE map_id=?", (map_id,))
-        else:
-            accounts.conn.execute("""INSERT INTO map_probe_policy VALUES (?,?)
-                ON CONFLICT(map_id) DO UPDATE SET networks=excluded.networks""",
-                                  (map_id, json.dumps([str(network) for network in networks])))
-        accounts.audit(require_user(request), "probe_policy", map_id=map_id)
+    revision = save_policy_revision(request, accounts, map_id, networks, body.revision)
     request.app.state.policies[map_id] = networks
     monitor = request.app.state.monitors.get(map_id)
     if monitor is not None:
         monitor.wake.set()
-    return policy_payload(networks)
+    return policy_payload(networks, revision)
+
+
+@router.post("/admin/maps/{map_id}/probe-policy/preview")
+async def preview_policy(map_id: Identifier, body: ProbePolicy, request: Request):
+    accounts = require_admin(request)
+    if not accounts.shared(map_id):
+        raise HTTPException(404, "Предпросмотр доступен только для общих карт")
+    if body.revision != accounts.probe_policy_revision(map_id):
+        raise HTTPException(409, "Политика опроса изменилась. Проверьте актуальные сети.")
+    networks = parse_policy(body.networks)
+    monitor = request.app.state.monitors[map_id]
+    result = {"enabled": 0, "disabled": 0, "dns": 0, "revision": body.revision}
+    targets = {target for node in monitor.store.graph().nodes if node.enabled for target in node.addresses}
+    for target in targets:
+        try:
+            allowed = permits_address(target, networks)
+        except ValueError:
+            result["dns"] += 1
+            continue
+        if allowed != monitor.permits(target):
+            result["enabled" if allowed else "disabled"] += 1
+    return result
 
 
 @router.get("/admin/probe-maps")

@@ -18,6 +18,10 @@ def describe(target: str, entry: dict, network: dict) -> str:
         if target in values(entry.get("wan_domain")):
             return "Публичное DNS-имя (WAN)"
         return "Локальное DNS-имя узла" if "." not in target else "DNS-имя узла"
+    if ip.is_multicast:
+        return "Групповой IP-адрес (multicast)"
+    if ip.is_unspecified or ip.is_loopback or ip.is_link_local or ip.is_reserved:
+        return "IP-адрес специального назначения"
     for name, interface in (entry.get("interfaces") or {}).items():
         if not isinstance(interface, dict):
             continue

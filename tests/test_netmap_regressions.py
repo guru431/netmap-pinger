@@ -117,8 +117,8 @@ def test_history_search_returns_removed_objects_and_last_target_closes_immediate
             ("", "down", 160), ("192.0.2.1", "down", 160),
         ]
         assert not any(row["status"] == "gap" for row in rows)
-        assert store.history.search("СТАРЫЙ")[0]["node_id"] == node.id
-        assert store.history.search("192.0.2")[0]["target"] == "192.0.2.1"
+        assert store.history.search("СТАРЫЙ")["items"][0]["node_id"] == node.id
+        assert store.history.search("192.0.2")["items"][0]["target"] == "192.0.2.1"
 
 
 def test_long_round_with_an_edit_keeps_fresh_results_and_netwatch_recovery():
@@ -243,7 +243,7 @@ def test_netwatch_retries_database_read_and_ack_without_retransmitting(monkeypat
                     return store.conn.__enter__()
                 def __exit__(self, *exc):
                     result = store.conn.__exit__(*exc)
-                    if not exc[0]:
+                    if not exc[0] and not store.conn.execute("SELECT COUNT(*) FROM netwatch_outbox").fetchone()[0]:
                         committed.set()
                     return result
             monkeypatch.setattr(worker, "conn", FaultyConnection())
@@ -305,3 +305,147 @@ def test_inventory_normalizes_and_merges_equivalent_dns_keys():
         "managed.example": ["192.0.2.1"], "MANAGED.EXAMPLE.": ["192.0.2.2"]})
     assert variants == canonical
     assert variants[1]["ambiguous_dns"][0]["alias"] == "managed.example"
+
+
+def test_sample_times_follow_node_probe_and_repeated_wall_time_counts_once_per_probe():
+    async def scenario():
+        clock = [100.0]
+        with closing(Store(":memory:", clock=lambda: clock[0])) as store:
+            fast, slow = host(), host("slow", "192.0.2.2")
+            store.save(Graph(nodes=[fast, slow], settings=Settings(concurrency=1, netwatch_minutes=1)))
+            reached = False
+
+            async def probe(target, timeout):
+                if target == slow.addresses[0]:
+                    clock[0] += 25
+                return ("up", 5, "") if reached else ("down", None, "")
+
+            monitor = Monitor(store, probe=probe, clock=lambda: clock[0], monotonic=lambda: clock[0])
+            await monitor.round()
+            first = store.conn.execute("SELECT started_at FROM history WHERE node_id='one' AND target=''").fetchone()[0]
+            assert first == 100
+            assert store.conn.execute("SELECT started_at FROM netwatch_outages WHERE node_id='one'").fetchone()[0] == 100
+            clock[0] = 100
+            reached = True
+            await monitor.round()
+            state = store.results()[fast.addresses[0]]
+            assert state["status"] == "up"
+            store.result(fast.addresses[0], "up", state["checked_at"], 5, nodes=[fast])
+            summary = store.statistics.series(fast.addresses[0], 0, 130, 300)["summary"]
+            assert (summary["sent"], summary["received"]) == (2, 1)
+    asyncio.run(scenario())
+
+
+def test_node_history_keeps_old_name_and_breaks_when_all_addresses_change():
+    tick = [100]
+    with closing(Store(":memory:", clock=lambda: tick[0])) as store:
+        node = host()
+        node.name = "Old name"
+        graph = store.save(Graph(nodes=[node]))
+        store.result(node.addresses[0], "down", 100, None, nodes=[node])
+        store.node_results([node], {node.id: "down"}, 100, 45)
+        tick[0] = 110
+        graph.nodes[0].name = "New name"
+        graph = store.save(graph)
+        tick[0] = 115
+        graph.nodes[0].addresses = ["192.0.2.2"]
+        store.save(graph)
+        assert store.history.search("old name")["items"][0]["node_name"] == "Old name"
+        assert store.history.search("new name")["items"][0]["node_name"] == "New name"
+        assert store.history.query(since=101, until=109, now=115, stale_after=45, level="node")["items"][0]["node_name"] == "Old name"
+        store.node_results(graph.nodes, {node.id: "down"}, 119, 45)
+        states = store.history.query(since=100, until=120, now=120, stale_after=45, level="node")["items"]
+        assert [(row["status"], row["started_at"]) for row in states] == [
+            ("down", 119), ("unknown", 115), ("down", 110), ("down", 100)]
+
+
+def test_reassigned_address_discards_mixed_bucket_without_deleting_address_measurements():
+    tick = [100]
+    with closing(Store(":memory:", clock=lambda: tick[0])) as store:
+        old, new = host("old"), host("new")
+        graph = store.save(Graph(nodes=[old]))
+        store.result(old.addresses[0], "up", 100, 5, nodes=[old])
+        tick[0] = 150
+        graph.nodes = [new]
+        saved = store.save(graph)
+        store.result(new.addresses[0], "up", 200, 6, nodes=[new])
+        store.result(new.addresses[0], "up", 320, 7, nodes=[new])
+        item, = store.statistics.query(saved, period="3h", now=330)["items"]
+        assert item["binding_since"] == 150
+        assert item["summary"]["received"] == 1
+        assert store.statistics.series(new.addresses[0], 0, 330, 300)["summary"]["received"] == 3
+
+
+def test_maintenance_holds_mail_and_backwards_wall_time_does_not_hold_threshold():
+    async def scenario():
+        tick = [1000, 0]
+        with closing(Store(":memory:", clock=lambda: tick[0])) as store:
+            store.save(Graph(nodes=[host()], settings=Settings(netwatch_minutes=1)))
+            with store.conn:
+                store.conn.execute("""INSERT INTO maintenance_windows
+                    VALUES (1,1,'one',NULL,1000,1005,'Scheduled',1)""")
+            async def probe(target, timeout):
+                return "down", None, ""
+
+            monitor = Monitor(store, probe=probe, clock=lambda: tick[0], monotonic=lambda: tick[1],
+                              netwatch_mail=True)
+            await monitor.round()
+            for elapsed in (15, 30, 45, 60, 75):
+                tick[:] = [900 + elapsed, elapsed]
+                await monitor.round()
+            assert monitor.clock_error is True
+            assert store.netwatch.health(1000)["queued"] == 0
+            tick[:] = [1006, 90]
+            await monitor.round()
+            tick[:] = [1021, 105]
+            await monitor.round()
+            assert store.netwatch.health(1021)["queued"] == 1
+    asyncio.run(scenario())
+
+
+def test_netwatch_records_recovery_without_mail_and_finishes_inflight_send_on_stop(monkeypatch):
+    async def scenario():
+        with closing(Store(":memory:", clock=lambda: 175)) as store:
+            node = host()
+            for ts in (100, 115, 130, 145, 160):
+                store.node_results([node], {node.id: "down"}, ts, 45, netwatch_minutes=1)
+            store.node_results([node], {node.id: "up"}, 175, 45)
+            store.node_results([node], {node.id: "down"}, 190, 45)
+            assert store.conn.execute("SELECT started_at FROM netwatch_outages").fetchone()[0] == 190
+            assert [event["event"] for event in store.netwatch.delivery_events(190)] == ["recovery", "outage"]
+            started, release = asyncio.Event(), asyncio.Event()
+            async def smtp(function, *args, **kwargs):
+                started.set()
+                await release.wait()
+            monkeypatch.setattr("netmap.netwatch.asyncio.to_thread", smtp)
+            delivery = asyncio.create_task(store.netwatch.deliver(None, lambda: "alerts@example.test"))
+            await started.wait()
+            store.netwatch.stop()
+            release.set()
+            await delivery
+            assert store.netwatch.health(190)["queued"] == 1
+            newest, oldest = store.netwatch.delivery_events(190)
+            assert oldest["attempts"] == 1 and oldest["delivered_at"] == 175
+            assert newest["attempts"] == 0 and newest["delivered_at"] is None
+    asyncio.run(scenario())
+
+
+def test_inventory_rejects_multiple_nodes_and_partial_dns_and_keeps_moved_interface():
+    first = host("a", "192.0.2.1")
+    second = host("b", "192.0.2.2")
+    inventory_data = {"routers": {"unit": {"ip": "192.0.2.1",
+        "interfaces": {"retired": {"ip": "192.0.2.1", "note": "removed"},
+                       "current": {"ip": "192.0.2.1", "alt_ip": "192.0.2.2"}}},
+        "a": {"ip": "192.0.2.111"}}}
+    graph, report = inventory.enrich(Graph(nodes=[first, second]), inventory_data, {})
+    assert [node.addresses for node in graph.nodes] == [first.addresses, second.addresses]
+    assert report["conflicts"][0]["nodes"] == ["a", "b"]
+    assert report["interface_conflicts"][0]["active"] == ["current"]
+    graph, report = inventory.enrich(Graph(nodes=[first]), inventory_data,
+                                     {"pool.example": ["192.0.2.1", "192.0.2.99"]})
+    assert graph.nodes[0].addresses == ["192.0.2.1", "192.0.2.2"]
+    assert report["ambiguous_dns"][0]["unconfirmed"] == ["192.0.2.99"]
+    labeled, _ = labels.annotate(Graph(nodes=[host("wan", "router.example")]),
+                                 {"sites": {"Северный офис": {"wan_domain": "router.example"}}}, {})
+    assert labeled.nodes[0].site == "Северный офис" and labeled.nodes[0].address_channels == {"router.example": "wan"}
+    assert "multicast" in comments.describe("224.0.0.1", {}, {})

@@ -100,7 +100,7 @@ host = 10.0.0.2
     }]})
     inventory = {"sites": {"site-b": {"subnets": ["10.0.0.0/24"], "wan_domain": ["wan.example"]}}}
     updated, report = annotate(graph, inventory, smokeping_targets(config))
-    assert updated.nodes[0].site == "SITE-B"
+    assert updated.nodes[0].site == "site-b"
     assert updated.nodes[0].addresses == graph.nodes[0].addresses
     assert updated.nodes[0].address_channels == {
         "10.0.0.1": "sites-vpn", "10.0.0.2": "lan", "wan.example": "wan", "198.51.100.1": "internet",

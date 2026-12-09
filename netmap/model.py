@@ -124,8 +124,9 @@ class Node(StrictModel):
 
     @model_validator(mode="after")
     def current_address_metadata(self):
-        self.address_comments = {a: c for a, c in self.address_comments.items() if a in self.addresses}
-        self.address_channels = {a: c for a, c in self.address_channels.items() if a in self.addresses}
+        targets = set(self.addresses)
+        self.address_comments = {a: c for a, c in self.address_comments.items() if a in targets}
+        self.address_channels = {a: c for a, c in self.address_channels.items() if a in targets}
         return self
 
 
@@ -199,8 +200,11 @@ def replacement_preview(current: Graph, proposed: Graph) -> dict:
                    for id_ in sorted(before.keys() & after.keys())
                    if before[id_] != after[id_] or (geometry and
                        edge_geometry(before[id_], current) != edge_geometry(after[id_], proposed))]
+        shared = before.keys() & after.keys()
+        reordered = [key for key in before if key in shared] != [key for key in after if key in shared]
         return {"added": sorted(added, key=lambda row: row["id"]),
-                "removed": sorted(removed, key=lambda row: row["id"]), "changed": changed}
+                "removed": sorted(removed, key=lambda row: row["id"]), "changed": changed,
+                "reordered": reordered}
 
     def node_description(node, graph):
         return node.model_dump()
@@ -209,7 +213,7 @@ def replacement_preview(current: Graph, proposed: Graph) -> dict:
 
     def edge_geometry(edge, graph):
         nodes = current_nodes if graph is current else proposed_nodes
-        points = list(edge.points) or [None, None]
+        points = list(edge.points) if len(edge.points) >= 2 else [None, None]
         for endpoint, index in ((edge.from_id, 0), (edge.to_id, -1)):
             if endpoint in nodes:
                 node = nodes[endpoint]
@@ -233,6 +237,7 @@ def replacement_preview(current: Graph, proposed: Graph) -> dict:
         "settings": {key: {"before": value, "after": proposed_settings[key]}
                      for key, value in current_settings.items() if value != proposed_settings[key]},
         "stopped_targets": sorted(current_targets - proposed_targets),
+        "single_point_edges": sorted(edge.id for edge in proposed.edges if len(edge.points) == 1),
         "metadata": {key: {"before": getattr(current, key), "after": getattr(proposed, key)}
                      for key in ("name", "source", "import_notes") if getattr(current, key) != getattr(proposed, key)},
     }

@@ -52,3 +52,26 @@ def test_map_backup_is_scoped_and_restores_history_details_and_aggregates(tmp_pa
         restore_backup(destination, archive, "new")
     with closing(Store(destination)) as store:
         assert store.conn.execute("SELECT COUNT(*) FROM topology").fetchone()[0] == 2
+
+
+@pytest.mark.parametrize("damage,error", [
+    ("INSERT INTO history SELECT id+1,map_id,node_id,node_name,target,'down',1203,1204,1205,0,'' FROM history",
+     "Overlapping history"),
+    ("UPDATE probe_statistics SET total=500", "latency sums"),
+])
+def test_verification_rejects_bad_intervals_and_rtt(tmp_path, damage, error):
+    from netmap.map_backup import verify_backup
+
+    source, archive = tmp_path / "source.db", tmp_path / "archive.db"
+    with closing(Store(source, clock=lambda: 1200)) as store:
+        node = Node(id="one", name="One", x=1, y=2, addresses=["192.0.2.1"])
+        store.save(Graph(name="Source", nodes=[node]))
+        store.result(node.addresses[0], "up", 1201, 5, nodes=[node])
+    export_backup(source, 1, archive)
+    report = verify_backup(archive)
+    assert report["verified"] and report["source_revision"] == 1
+    assert report["history"] == {"intervals": 1, "first_at": 1201, "last_at": 1201}
+    with closing(sqlite3.connect(archive)) as copy, copy:
+        copy.execute(damage)
+    with pytest.raises(ValueError, match=error):
+        verify_backup(archive)

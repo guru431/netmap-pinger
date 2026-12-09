@@ -282,7 +282,7 @@ def test_probe_policy_checks_resolved_target_and_mail_test_uses_no_queue(managed
         assert client.put("/api/map", headers=admin, json=settings).status_code == 200
         policy = "/api/admin/maps/1/probe-policy"
         assert client.put(policy, headers=viewer, json={"networks": []}).status_code == 403
-        assert client.put(policy, headers=admin, json={"networks": ["192.0.2.0/24"]}).status_code == 200
+        assert client.put(policy, headers=admin, json={"networks": ["192.0.2.0/24"], "revision": 0}).status_code == 200
         async def resolve(*args):
             return "198.51.100.15"
         monitor = client.app.state.monitor
@@ -378,19 +378,23 @@ def test_initial_probe_policy_is_saved_with_personal_map(managed_db):
         owner = sign_in(client, "owner")
         defaults = "/api/admin/personal-probe-policy"
         assert client.get(defaults, headers=owner).status_code == 403
-        assert client.put(defaults, headers=admin, json={
-            "networks": ["::ffff:192.0.2.0/120", "192.0.2.0/24", "2001:db8::/32"]
-        }).json() == {"networks": ["192.0.2.0/24", "2001:db8::/32"]}
+        initial = client.get(defaults, headers=admin).json()
+        saved = client.put(defaults, headers=admin, json={
+            "revision": initial["revision"], "networks": ["::ffff:192.0.2.0/120", "192.0.2.0/24", "2001:db8::/32"]
+        }).json()
+        assert saved["networks"] == ["192.0.2.0/24", "2001:db8::/32"]
         personal = client.post("/api/maps", headers=owner, json={"name": "Private"}).json()["id"]
         monitor = client.app.state.monitors[personal]
         assert all(monitor.permits(target) for target in ["::ffff:192.0.2.1", "192.0.2.1", "2001:db8::1"])
         assert all(not monitor.permits(target) for target in ["::ffff:192.0.3.1", "2001:db9::1"])
-        assert client.put(defaults, headers=admin, json={"networks": []}).status_code == 200
+        assert client.put(defaults, headers=admin, json={"networks": [], "revision": saved["revision"]}).status_code == 200
+        assert client.put(defaults, headers=admin, json=saved).status_code == 409
         assert monitor.permits("192.0.2.1")
         second = client.post("/api/maps", headers=owner, json={"name": "Blocked"}).json()["id"]
         assert not client.app.state.monitors[second].permits("192.0.2.1")
         policy = f"/api/admin/maps/{personal}/probe-policy"
-        assert client.put(policy, headers=admin, json={"networks": None}).status_code == 200
+        assert client.put(policy, headers=admin, json={"networks": None, "revision": 0}).status_code == 200
+        assert client.put(policy, headers=admin, json={"networks": [], "revision": 0}).status_code == 409
         assert monitor.permits("192.0.3.1")
 
 
@@ -476,3 +480,76 @@ def test_audit_omits_repeated_removal_of_access_and_membership(managed_db):
             directory.membership(group, user, False, actor=admin)
         assert [row["action"] for row in directory.audit_entries()] == [
             "group_member_removed", "grant_user_revoke", "group_member_added", "grant_user_view"]
+
+
+def test_policy_preview_and_conditional_state_keep_map_permissions(managed_db):
+    with TestClient(create_app(managed_db, monitoring=False), base_url="https://testserver") as client:
+        admin = sign_in(client, "admin")
+        other_admin_tab = sign_in(client, "admin")
+        viewer_id = create_user(client, admin, "viewer")
+        viewer = sign_in(client, "viewer")
+        grant_path = "/api/admin/maps/1/access"
+        grant = {"kind": "user", "principal_id": viewer_id, "access": "view"}
+        assert client.put(grant_path, headers=admin, json=grant).status_code == 200
+        policy = "/api/admin/maps/1/probe-policy"
+        old = client.get(policy, headers=other_admin_tab).json()
+        proposed = old | {"networks": []}
+        assert client.post(policy + "/preview", headers=admin, json=proposed).json() == {
+            "enabled": 0, "disabled": 1, "dns": 0, "revision": old["revision"]}
+        assert client.put(policy, headers=admin, json=proposed).status_code == 200
+        assert client.put(policy, headers=other_admin_tab, json=old).status_code == 409
+        assert client.post(policy + "/preview", headers=viewer, json=proposed).status_code == 403
+        snapshot = client.get("/api/state?map_id=1", headers=viewer).json()
+        params = dict(map_id=1, revision=snapshot["revision"], generation=snapshot["generation"])
+        assert "graph" not in client.get("/api/state", params=params, headers=viewer).json()
+        graph = snapshot["graph"]
+        graph["name"] = "Updated map"
+        draft = admin | {"X-Netmap-Generation": "another-instance"}
+        assert client.put("/api/map?map_id=1", headers=draft, json=graph).status_code == 409
+        assert client.put("/api/map?map_id=1", headers=admin, json=graph).status_code == 200
+        assert client.get("/api/state", params=params, headers=viewer).json()["graph"]["name"] == "Updated map"
+        assert client.put(grant_path, headers=admin, json=grant | {"access": None}).status_code == 200
+        assert client.get("/api/state", params=params, headers=viewer).status_code == 404
+
+
+def test_previous_topology_is_retained_and_previewed_without_old_settings(managed_db):
+    with TestClient(create_app(managed_db, monitoring=False), base_url="https://testserver") as client:
+        admin = sign_in(client, "admin")
+        initial = client.get("/api/export?map_id=1", headers=admin).json()
+        replacement = initial | {"nodes": []}
+        replacement["settings"] = initial["settings"] | {"interval": 7.5}
+        response = client.put("/api/map", params={"map_id": 1, "import_revision": initial["revision"]},
+                              headers=admin, json=replacement)
+        assert response.status_code == 200
+        version, = client.get("/api/map/versions?map_id=1", headers=admin).json()["versions"]
+        endpoint = f"/api/map/versions/{version['id']}"
+        previous = client.get(endpoint, params={"map_id": 1}, headers=admin).json()
+        assert previous["nodes"] == initial["nodes"]
+        assert previous["revision"] == response.json()["revision"] and previous["settings"]["interval"] == 7.5
+        other = client.post("/api/maps", headers=admin, json={"name": "Other", "personal": False}).json()["id"]
+        assert client.get(endpoint, params={"map_id": other}, headers=admin).status_code == 404
+        assert client.post("/api/map/preview", params={"map_id": 1, "import_revision": previous["revision"]},
+                           headers=admin, json=previous).json()["nodes"]["added"][0]["id"] == "same-id"
+
+
+def test_archive_and_resume_preserve_planned_pause_in_history(managed_db):
+    with TestClient(create_app(managed_db, monitoring=False), base_url="https://testserver") as client:
+        admin = sign_in(client, "admin")
+        create_user(client, admin, "owner")
+        owner = sign_in(client, "owner")
+        map_id = client.post("/api/maps", headers=owner, json={"name": "Private archive"}).json()["id"]
+    with closing(Store(managed_db, clock=lambda: 100)) as db:
+        store = db.for_map(map_id)
+        node = Node(id="unit", name="Unit", x=0, y=0, addresses=[TARGET])
+        graph = store.graph()
+        graph.nodes = [node]
+        store.save(graph)
+        store.node_results([node], {node.id: "down"}, 100, 45)
+        directory = accounts.Accounts(db.conn)
+        actor = directory.user("owner")
+        directory.set_archived(actor, map_id, True, observed_at=110)
+        directory.set_archived(actor, map_id, False, observed_at=500)
+        rows = store.history.query(since=100, until=510, now=510, stale_after=45, level="node")["items"]
+        assert [(row["status"],row["started_at"],row["ended_at"]) for row in rows] == [
+            ("unknown", 500, None), ("paused", 110, 500), ("down", 100, 110)]
+        assert rows[1]["detail"] == "Карта в архиве"

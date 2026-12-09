@@ -12,7 +12,7 @@ const staticRoot = path.resolve(__dirname, '../netmap/static');
 const fixture = () => ({revision:1,name:'Layout test',source:'',import_notes:[],
   settings:{interval:15,timeout:1,concurrency:32,netwatch_recipient:'alerts@example.org',netwatch_minutes:10},
   nodes:[['a',100,100],['b',260,100],['c',550,240],['d',100,400]].map(([id,x,y])=>({
-    id,name:id,kind:{a:'Server',b:'Router',c:'Switch',d:'Firewall'}[id],x,y,addresses:id==='a'?['192.0.2.1','router.example']:[],notes:id==='a'?'Template notes':'',
+    id,name:id,kind:{a:'Server',b:'Router',c:'Switch',d:'Firewall'}[id],x,y,addresses:{a:['192.0.2.1','router.example'],b:['192.0.2.2'],c:['192.0.2.3','192.0.2.4'],d:['192.0.2.5']}[id],notes:id==='a'?'Template notes':'',
     enabled:id!=='a',allow_offline:id==='a',site:id==='a'?'Site B':'',
     address_comments:id==='a'?{'192.0.2.1':'LAN','router.example':'DNS'}:{},
     address_channels:id==='a'?{'192.0.2.1':'lan','router.example':'wan'}:{}})),
@@ -51,7 +51,7 @@ async function check(browserType, mobile=false) {
     });
     const errors=[];page.on('pageerror',error=>errors.push(error.message));
     let stored=fixture(),writes=0,rejectSave=false,diagnosticCalls=0,statisticsQuery;
-    let availableWatch=null,watchRequests=0,remoteRevisions=0;
+    let availableWatch=null,watchRequests=0,remoteRevisions=0,heldSave=null;
     const historyQueries=[];
     let account=null;
     const directory={users:[{id:1,username:'fixture-admin',admin:true}],groups:[],members:[]};
@@ -60,15 +60,24 @@ async function check(browserType, mobile=false) {
     const assets=new Map(await Promise.all((await fs.readdir(staticRoot,{recursive:true}))
       .filter(file=>/\.(?:js|css|html|webmanifest)$/.test(file))
       .map(async file=>[file.replaceAll(path.sep,'/'),await fs.readFile(path.join(staticRoot,file))])));
-    await page.route('http://netmap.test/**',async route=>{
+    await page.route('https://netmap.test/**',async route=>{
       const url=new URL(route.request().url()),name=url.pathname;
       if(name==='/api/state'){
         const map=account&&maps.find(map=>map.id===Number(url.searchParams.get('map_id')||1));
-        return route.fulfill({json:{graph:map?{...stored,name:map.name}:stored,nodes:{b:{status:'down'},c:{status:'partial'},d:{status:'stale'},
-          a:{status:'up',addresses:[{target:'192.0.2.1',status:'up',checked_at:100,rtt_ms:1}]}},server_time:100,stale_after:45,
+        const nodes=Object.fromEntries(stored.nodes.map(node=>{
+          const status=!node.enabled?'paused':!node.addresses.length?'unmonitored':
+            ({b:'down',c:node.addresses.includes('broken.example')?'error':node.addresses.length>1?'partial':'up',d:'stale'})[node.id]||'up';
+          const addresses=node.addresses.map((target,i)=>{
+            const sample=status==='partial'?(i===0?'up':'down'):status;
+            return {target,status:sample,checked_at:sample==='paused'?null:sample==='stale'?40:100,rtt_ms:sample==='up'?1:null};
+          });
+          return [node.id,{status,addresses}];
+        }));
+        return route.fulfill({json:{graph:map?{...stored,name:map.name}:stored,nodes,server_time:100,stale_after:45,
           monitor:{last_completed:100,running:true,duration:0,completed:0,targets:0},
           ...(map&&{account,map_id:map.id,personal:map.personal,access:account.admin||map.personal?'edit':'view'})}});
       }
+      if(name==='/api/maintenance')return route.fulfill({json:{items:[]}});
       if(name==='/watch/navigation.json'||name==='/api/watch'){
         watchRequests++;
         return availableWatch?route.fulfill({json:availableWatch}):route.fulfill({status:503,body:'Fixture outage'});
@@ -97,7 +106,13 @@ async function check(browserType, mobile=false) {
         grants.set(mapId,grant.access?[grant]:[]);
         return route.fulfill({json:{access:grant.access}});
       }
+      if(name==='/api/export'){
+        const map=maps.find(item=>item.id===Number(url.searchParams.get('map_id')||1));
+        return route.fulfill({json:{...stored,name:map.name},
+          headers:{'Content-Disposition':'attachment; filename="network-map.json"'}});
+      }
       if(name==='/api/map'){
+        if(heldSave)await heldSave;
         if(rejectSave){
           if(rejectSave==='node'){
             remoteRevisions++;
@@ -117,6 +132,8 @@ async function check(browserType, mobile=false) {
         assert.equal(next.revision,stored.revision);
         assert.equal(next.nodes.length,stored.nodes.length);
         assert.equal(next.edges.length,stored.edges.length);
+        if(account)return route.fulfill({json:{revision:stored.revision,nodes:{added:[],removed:[],changed:[]},
+          edges:{added:[],removed:[],changed:[]},metadata:{},settings:{},stopped_targets:[]}});
         return route.fulfill({json:{revision:stored.revision,
           nodes:{added:[newNode],removed:[stored.nodes.find(n=>n.id==='d')],
             changed:[{before:{...newNode,x:0},after:{...newNode,x:100}}]},
@@ -193,7 +210,7 @@ async function check(browserType, mobile=false) {
       await page.waitForFunction(revision=>graph?.revision===revision&&!saving,count+1+remoteRevisions);
       assert.equal(writes,count);
     };
-    await page.goto('http://netmap.test/');
+    await page.goto('https://netmap.test/');
     await page.locator('.map-node').first().waitFor();
     // Imported endpoints can sit outside today's icons; only attached ends snap to node centers.
     assert.deepEqual(await page.locator('#edge-layer .edge-path').evaluateAll(paths=>paths.map(p=>p.getAttribute('d'))),[
@@ -217,7 +234,7 @@ async function check(browserType, mobile=false) {
     assert.equal(await page.locator('.diagram .diagram-symbol-hit').count(),stored.nodes.length);
     // The whole device symbol carries the node state, as the icon does on the classic map.
     assert.deepEqual(await page.locator('.diagram .map-node').evaluateAll(nodes=>nodes.map(node=>node.style.getPropertyValue('--device'))),
-      ['var(--up)','var(--down)','var(--partial)','var(--stale)']);
+      ['var(--stale)','var(--down)','var(--partial)','var(--stale)']);
     const deviceFronts=await page.locator('.diagram .map-node').evaluateAll(nodes=>nodes.map(node=>getComputedStyle(node).getPropertyValue('--device-front')));
     assert.notEqual(deviceFronts[0],deviceFronts[1]);
     assert.equal(await page.locator('.diagram-status-mark, .diagram-state-ring, .diagram-more').count(),0);
@@ -229,13 +246,15 @@ async function check(browserType, mobile=false) {
     const fitWidth=await page.evaluate(()=>view.w);
     await page.locator('#diagram-overview').click();
     assert.equal(await page.locator('#map').isHidden(),true);
-    await page.locator('#site-overview').getByRole('button',{name:/Site B.*Доступен/}).press('Enter');
+    await page.locator('#site-overview').getByRole('button',{name:/Site B.*Недоступность допускается/}).press('Enter');
     assert.equal(await page.locator('#site-overview').isHidden(),true);
     assert.equal(await page.locator('#diagram-site').inputValue(),'site:Site B');
     await page.locator('#diagram-site').selectOption('');
     await page.locator('.diagram-site-title[aria-label="Приблизить площадку Site B"]').click();
     assert.ok(await page.evaluate(previous=>view.w<previous,fitWidth));
     assert.equal(await page.locator('#diagram-site').inputValue(),'site:Site B');
+    assert.equal(await page.locator('#edit-tools').isHidden(),true);
+    await page.locator('#edit-tools-toggle').click();
     await page.locator('#add-node').click();
     assert.equal(await page.locator('#node-site').inputValue(),'Site B');
     await page.locator('#node-dialog').getByRole('button',{name:'Отмена',exact:true}).click();
@@ -258,8 +277,8 @@ async function check(browserType, mobile=false) {
     assert.deepEqual(await page.locator('.diagram-site-link').evaluateAll(links=>links.map(link=>[link.dataset.edges,link.textContent])),
       [['internal new','Без площадки ↔ Site B · ×2']]);
     assert.equal(await page.locator('.edge-open, .edge-end').count(),0);
-    assert.deepEqual(await page.locator('.diagram-target').allTextContents(),['192.0.2.1','router.example']);
-    assert.deepEqual(await page.locator('.diagram-channel').allTextContents(),['LAN','WAN']);
+    assert.deepEqual(await page.locator('[data-id="a"] .diagram-target').allTextContents(),['192.0.2.1','router.example']);
+    assert.deepEqual(await page.locator('[data-id="a"] .diagram-channel').allTextContents(),['LAN','WAN']);
     await page.locator('.map-node[data-id="a"] .diagram-symbol-hit').click();
     // The real links of the selected device show up over the summary line.
     assert.deepEqual(await page.locator('#edge-layer > g.diagram-link-active .edge-path').evaluateAll(paths=>paths.map(path=>path.getAttribute('d'))),
@@ -308,8 +327,14 @@ async function check(browserType, mobile=false) {
     await page.evaluate(async()=>{await refresh();await refresh();});
     assert.equal(await page.evaluate(()=>document.activeElement.getAttribute('href')),focused);
     assert.equal(await watchBox.locator('a').count(),12);
-    await page.locator('#close-details').click();
+    const fresh={...valid[0],url:'/watch/2026-12-09.html#object-0000000000000020',day:'2026-12-09'};
+    availableWatch.objects['test-router'].unshift(fresh);
+    await page.evaluate(async()=>{watchRetryAt=0;await loadWatchNavigation();});
+    assert.equal(await watchBox.locator('a').first().getAttribute('href'),fresh.url);
     availableWatch=null;
+    await page.evaluate(async()=>{watchRetryAt=0;await loadWatchNavigation();});
+    assert.equal(await watchBox.locator('a').first().getAttribute('href'),fresh.url);
+    await page.locator('#close-details').click();
     const incidentSources=await page.evaluate(()=>{
       const row={day:'2026-11-15',url:'/watch/2026-11-15.html#object-0000000000000000',observed_from:0,observed_until:86400};
       const index=readWatchNavigation({version:2,identities:{},objects:{host:[
@@ -352,6 +377,7 @@ async function check(browserType, mobile=false) {
     assert.equal(await page.locator('#diagnostic-status').textContent(),'Diagnostic unavailable (test)');
     await page.locator('#diagnostic-dialog [data-close]').first().click();
     await page.locator('#diagnostic-dialog').waitFor({state:'hidden'});
+    if(await page.locator('#edit-tools').isHidden())await page.locator('#edit-tools-toggle').click();
     await page.locator('#edit-layout').click();
     if(mobile)await page.locator('#group-select').click();
     await clickNode('a',null,mobile);await clickNode('b',mobile?null:'Control',mobile);
@@ -498,6 +524,7 @@ async function check(browserType, mobile=false) {
     await page.locator('#node-dialog').getByRole('button',{name:'Подтвердить сохранение'}).click();await waitWrites(5);
     assert.deepEqual(stored.nodes[0],{...original,name:'Original renamed',notes:'New note from another window',netwatch:true});
     assert.deepEqual(stored.nodes.at(-1),copy);
+    if(await page.locator('#edit-tools').isHidden())await page.locator('#edit-tools-toggle').click();
     await page.locator('#add-node').click();
     assert.equal(await page.locator('#node-name').inputValue(),'');
     assert.equal(await page.locator('#node-netwatch').isChecked(),true);
@@ -547,7 +574,7 @@ async function check(browserType, mobile=false) {
     await page.locator('#history-summary').getByText(/Fixture error/).waitFor();
     assert.equal(await page.locator('#history-rows tr').count(),0);
     assert.equal(await page.locator('#history-more').isVisible(),false);
-    await page.locator('#history-dialog summary').click();
+    await page.locator('#history-dialog summary:has-text("Поиск по истории узлов и адресов")').click();
     await page.locator('#history-search').fill('удалённый');
     await page.locator('#history-search-form button').click();
     await page.locator('#history-search-results button').first().click();
@@ -719,12 +746,14 @@ async function check(browserType, mobile=false) {
       const nodes=Array.from({length:500},(_,i)=>({id:`p${i}`,name:`Perf node ${i}`,kind:'Server',site:`Site ${i%8}`,
         x:(i%25)*40,y:Math.floor(i/25)*40,addresses:['192.0.2.1','192.0.2.2'],address_channels:{}}));
       const edges=nodes.slice(1).map((node,i)=>({id:`pe${i}`,from_id:nodes[i].id,to_id:node.id,points:[]}));
-      const started=performance.now();layoutDiagram(nodes,edges,svg);return performance.now()-started;
+      layoutDiagram(nodes,edges,svg);
+      const samples=Array.from({length:3},()=>{const start=performance.now();layoutDiagram(nodes,edges,svg);return performance.now()-start;});
+      return samples.sort((a,b)=>a-b)[1];
     });
     console.log(`  diagram layout of 500 nodes: ${Math.round(layoutTime)} ms`);
-    assert.ok(layoutTime<1500,`diagram layout took ${layoutTime} ms`);
-    for (const {name,problems,time,used} of await page.evaluate(checkDiagramQuality)) {
-      if(name==='many-singles')console.log(`  many-singles layout: ${time} ms`);
+    assert.ok(layoutTime<500,`diagram layout took ${layoutTime} ms`);
+    for (const {name,problems,time,used} of await page.evaluate(checkDiagramQuality,browserType.name()==='chromium'&&!mobile)) {
+      if(['many-singles','dense-inter-site-performance'].includes(name))console.log(`  ${name} layout: ${time} ms`);
       assert.deepEqual(problems,[],`diagram rules broken on the "${name}" map (${time} ms, ${used}% filled)`);
     }
     await page.locator('#view-classic').click();
@@ -733,8 +762,24 @@ async function check(browserType, mobile=false) {
     assert.equal(writes,9);
 
     account=directory.users[0];
-    await page.goto('http://netmap.test/?map=2');
+    await page.goto('https://netmap.test/?map=2');
     await page.locator('#maps-button').waitFor();
+    assert.equal(await page.locator('#maps-button').textContent(),'Shared map');
+    await page.evaluate(()=>previewImport(JSON.stringify(graph),graph.revision,topologyEpoch));
+    const exportLink=page.locator('#import-export');
+    assert.equal(await exportLink.getAttribute('href'),'api/export?map_id=2');
+    let savedMap;
+    if(browserType.name()==='firefox'){
+      const downloading=page.waitForEvent('download');
+      await exportLink.click();
+      savedMap=JSON.parse(await fs.readFile(await (await downloading).path(),'utf8'));
+    }else{
+      savedMap=await exportLink.evaluate(async link=>(await fetch(link.href)).json());
+    }
+    assert.equal(savedMap.name,'Shared map');
+    assert.equal(savedMap.revision,stored.revision);
+    assert.deepEqual(savedMap.nodes,stored.nodes);
+    await page.locator('#import-dialog [data-close]').first().click();
     await page.locator('#settings-button').click();
     await settings.getByRole('button',{name:'Пользователи',exact:true}).click();
     await settings.getByLabel('Логин',{exact:true}).fill('fixture-viewer');
@@ -771,7 +816,7 @@ async function check(browserType, mobile=false) {
     await mapsDialog.locator('[data-close]').click();
 
     account=directory.users[1];
-    await page.goto('http://netmap.test/?map=2');
+    await page.goto('https://netmap.test/?map=2');
     await page.locator('#maps-button').waitFor();
     await page.locator('#settings-button').click();
     assert.equal(await settings.getByRole('button',{name:/^(Пользователи|Группы)$/}).count(),0);
@@ -782,6 +827,94 @@ async function check(browserType, mobile=false) {
     await page.locator('#maps-button').click();
     assert.equal(await mapsDialog.getByRole('button',{name:'Доступ к текущей карте'}).count(),0);
     await mapsDialog.getByRole('button',{name:'Создать карту'}).waitFor();
+    if(browserType.name()==='chromium'){
+      account=null;stored={...fixture(),revision:10};
+      await page.goto('https://netmap.test/');
+      await page.locator('.map-node[data-id="a"]').waitFor();
+      for(const conflict of [false,true]){
+        await page.evaluate(()=>openNode('a'));
+        await page.locator('#node-name').fill('Saving another node');
+        let release;
+        heldSave=new Promise(resolve=>{release=resolve;});
+        const request=page.waitForRequest(req=>req.url().endsWith('/api/map')&&req.method()==='PUT');
+        try{
+          await page.locator('#node-form button[type=submit]').click();
+          await request;
+          await page.locator('#node-dialog [data-close]').first().click();
+          await page.evaluate(()=>openNode('b'));
+          await page.locator('#node-name').fill('Unsubmitted draft');
+          rejectSave=conflict;
+        }finally{release();heldSave=null;}
+        await page.waitForFunction(()=>!saving);
+        assert.equal(await page.locator('#node-dialog').isVisible(),true);
+        assert.equal(await page.locator('#node-name').inputValue(),'Unsubmitted draft');
+        assert.equal(await page.locator('#node-conflict').isHidden(),true);
+        assert.equal(await page.locator('#node-edit-error').textContent(),'');
+        await page.locator('#node-dialog [data-close]').first().click();
+      }
+      await page.evaluate(()=>openNode('b'));
+      await page.locator('#node-name').fill('My draft survives rollback');
+      stored={...fixture(),revision:2};
+      await page.evaluate(()=>refresh());
+      assert.equal(await page.evaluate(()=>graph.revision),2);
+      assert.equal(await page.locator('#node-name').inputValue(),'My draft survives rollback');
+      await page.locator('#node-form button[type=submit]').click();
+      await page.locator('#node-conflict').waitFor();
+      await page.locator('#node-dialog [data-close]').first().click();
+      stored={...fixture(),revision:3};
+      stored.nodes.forEach(node=>{node.site='Склад';});
+      stored.nodes.find(node=>node.id==='b').addresses=[];
+      stored.nodes.find(node=>node.id==='c').addresses=['broken.example'];
+      await page.evaluate(()=>refresh());
+      for(const [id,visual,label] of [['a','optional','Мониторинг приостановлен'],['b','unmonitored','Без мониторинга'],['c','error','Ошибка проверки']]){
+        const status=await page.evaluate(id=>{
+          selectNode(id);
+          return {list:listElements.get(id).dot.className,map:nodeElements.get(id).icon.style.color,
+            detail:$('detail-status').textContent};
+        },id);
+        assert.equal(status.list,'dot '+visual);
+        assert.equal(status.map,{optional:'var(--stale)',unmonitored:'var(--quiet)',error:'var(--probe-error)'}[visual]);
+        assert.equal(status.detail,label);
+      }
+      await page.locator('#close-details').click();
+      await page.locator('#view-diagram').click();
+      await page.locator('#diagram-overview').click();
+      await page.locator('#site-overview [data-site="Склад"]').press('Enter');
+      await page.locator('#edit-tools-toggle').click();
+      await page.locator('#add-node').click();
+      assert.equal(await page.locator('#node-site').inputValue(),'Склад');
+      await page.locator('#node-dialog [data-close]').first().click();
+      await page.locator('#edit-tools-toggle').click();
+      await page.locator('#diagram-overview').click();
+      await page.evaluate(()=>selectNode('b'));
+      await page.locator('#focus-node').press('Enter');
+      assert.equal(await page.locator('#map').isVisible(),true);
+      assert.equal(await page.evaluate(()=>document.activeElement.dataset.id),'b');
+      const bounds=()=>page.locator('#zoom-in').boundingBox();
+      if(mobile){
+        assert.ok((await bounds()).width>=43.9&&(await bounds()).height>=43.9);
+        await openAppearance();
+        await scale.selectOption('75');
+        await settings.locator('[data-close]').first().click();
+        assert.ok((await bounds()).width>=43.9&&(await bounds()).height>=43.9);
+        stored.revision++;
+        stored.nodes.find(node=>node.id==='d').site='Площадка с длинным названием';
+        await page.evaluate(()=>refresh());
+        await page.setViewportSize({width:320,height:640});
+        await openAppearance();
+        await scale.selectOption('100');
+        await font.press('End');
+        await settings.locator('[data-close]').first().click();
+        const selectorFits=()=>page.locator('#diagram-site').evaluate(el=>
+          el.getBoundingClientRect().right<=innerWidth+.5&&document.documentElement.scrollWidth<=innerWidth);
+        assert.ok(await selectorFits());
+        await openAppearance();
+        await language.selectOption('en');
+        await page.waitForFunction(()=>document.documentElement.lang==='en');
+        await page.locator('.diagram .map-node').first().waitFor();
+        assert.ok(await selectorFits());
+      }
+    }
     assert.deepEqual(errors,[]);
     console.log(`${browserType.name()} ${mobile?'390px touch':'1366px'}: layout, appearance, settings and current map access OK`);
     await context.close();

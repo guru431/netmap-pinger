@@ -108,7 +108,7 @@ def test_netwatch_uses_complete_rounds_and_persists_one_alert_per_transition(tmp
                             node.model_copy(update={"id": "opt-out", "netwatch": False}),
                             node.model_copy(update={"id": "no-addresses", "addresses": []})]
             store.save(graph)
-            monitor = Monitor(store, probe=probe, clock=lambda: now, netwatch_mail=True)
+            monitor = Monitor(store, probe=probe, clock=lambda: now, monotonic=lambda: now, netwatch_mail=True)
             for now in range(1000, 1600, 15):
                 await monitor.round()
             assert netwatch_queue(store) == []
@@ -119,7 +119,7 @@ def test_netwatch_uses_complete_rounds_and_persists_one_alert_per_transition(tmp
             assert pending[0][1] == "Netwatch · Сервер · недоступен 10 мин."
 
         with closing(Store(path)) as store:
-            monitor = Monitor(store, probe=probe, clock=lambda: now, netwatch_mail=True)
+            monitor = Monitor(store, probe=probe, clock=lambda: now, monotonic=lambda: now, netwatch_mail=True)
             now += 15
             await monitor.round()
             assert netwatch_queue(store) == pending
@@ -146,7 +146,7 @@ def test_netwatch_applies_changed_threshold_to_an_outage_in_progress():
         nonlocal now
         with closing(Store(":memory:", clock=lambda: now)) as store:
             graph = store.save(topology(["192.0.2.1"]))
-            monitor = Monitor(store, probe=probe, clock=lambda: now, netwatch_mail=True)
+            monitor = Monitor(store, probe=probe, clock=lambda: now, monotonic=lambda: now, netwatch_mail=True)
             for now in range(1000, 1120, 15):
                 await monitor.round()
             assert netwatch_queue(store) == []
@@ -584,7 +584,11 @@ def test_ping_parsing_uses_argv_and_reaps_cancelled_children(monkeypatch):
         process = Process(b"Destination host unreachable.", 0)
         assert (await ping("server.example", 3))[0] == "down"
         process = Process(b"DNS error", 2)
-        assert (await ping("server.example", 3))[0] == "error"
+        assert (await ping("server.example", 3))[0] == "local_error"
+        process = Process(b"time=800 ms")
+        assert (await ping("server.example", .2))[0] == "down"
+        process = Process(b"time=150 ms")
+        assert await ping("server.example", .2) == ("up", 150, "")
         process = Process(None)
         with pytest.raises(asyncio.CancelledError):
             await ping("server.example", 3)

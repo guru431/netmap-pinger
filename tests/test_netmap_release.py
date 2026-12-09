@@ -205,3 +205,42 @@ def test_failed_first_install_reports_stopped_service(deployment, monkeypatch):
     result = json.loads(report.read_text())
     assert result["result"] == "first_install_failed" and result["service_state"] == "stopped"
     assert "previous unit" in result["recovery"]
+
+
+def test_sqlite_backup_rejects_broken_foreign_keys(tmp_path):
+    source, destination = tmp_path / "source.sqlite", tmp_path / "copy.sqlite"
+    with closing(sqlite3.connect(source)) as conn, conn:
+        conn.execute("CREATE TABLE parent (id INTEGER PRIMARY KEY)")
+        conn.execute("CREATE TABLE child (parent_id INTEGER REFERENCES parent(id))")
+        conn.execute("INSERT INTO child VALUES (1)")
+    with pytest.raises(RuntimeError, match="foreign_key_check failed in table child"):
+        release.copy_database(source, destination)
+
+
+def test_same_schema_rollback_checks_legacy_topology_reader(deployment, monkeypatch):
+    args, current, previous, candidate = deployment
+    schema = release.database_schema(args.database)
+    checked = []
+    def preflight(args, path, python, database):
+        checked.append(path)
+        if path == previous:
+            raise RuntimeError("Legacy topology rejects candidate metadata")
+        return {"before": schema, "after": schema, "guarded": True}
+    def service(*command):
+        if command[1] == "start" and current.resolve() == candidate:
+            with closing(sqlite3.connect(args.database)) as conn, conn:
+                conn.execute("UPDATE state SET revision=43")
+    def verify(args, path):
+        if path == candidate:
+            raise RuntimeError("candidate failed")
+        with closing(sqlite3.connect(args.database)) as conn:
+            assert conn.execute("SELECT revision FROM state").fetchone()[0] == 42
+    monkeypatch.setattr(release, "preflight", preflight)
+    monkeypatch.setattr(release, "command", service)
+    monkeypatch.setattr(release, "verify", verify)
+    with pytest.raises(RuntimeError, match="candidate failed"):
+        release.deploy(args)
+    assert checked == [candidate, previous]
+    saved, = args.backup_dir.glob("netmap-failed-candidate-*.sqlite")
+    with closing(sqlite3.connect(saved)) as conn:
+        assert conn.execute("SELECT revision FROM state").fetchone()[0] == 43

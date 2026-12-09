@@ -346,3 +346,54 @@ def test_narrow_recent_window_skips_old_closed_intervals():
         result = store.history.query(since=50_001, until=50_004, now=50_050, stale_after=10, limit=1)
         assert [row["status"] for row in result["items"]] == ["gap"]
         assert len(steps) < 20
+
+
+def test_search_cursor_and_full_download_include_deleted_objects(tmp_path):
+    path = tmp_path / "export.db"
+    with closing(Store(path, clock=lambda: 100)) as store, store.conn:
+        store.conn.executemany("""INSERT INTO history
+            (node_id,node_name,target,status,started_at,last_at,ended_at)
+            VALUES (?,?,'','down',100,102,105)""",
+                               ((f"node-{index}", f"Removed server {index}",) for index in range(510)))
+    with TestClient(create_app(path, monitoring=False)) as client:
+        first = client.get("/api/history/objects", params={"q": "removed"}).json()
+        more = client.get("/api/history/objects", params={"q": "removed", "cursor": first["next_cursor"]}).json()
+        assert len(first["items"]) == len(more["items"]) == 50
+        assert not {item["id"] for item in first["items"]}.intersection(item["id"] for item in more["items"])
+        response = client.get("/api/history", params={"level": "node", "since": 101, "until": 104, "download": True})
+        assert response.status_code == 200 and "attachment" in response.headers["content-disposition"]
+        data = response.json()
+        assert len(data["items"]) == 510 and data["timezone"] == "Europe/Moscow"
+        assert data["items"][0]["started_at"] == 100 and data["items"][0]["display_start"] == 101
+        assert data["items"][0]["ended_at"] == 105 and data["items"][0]["display_end"] == 104
+
+
+def test_site_overlap_and_maintenance_filters(tmp_path):
+    path = tmp_path / "site.db"
+    with closing(Store(path, clock=lambda: 100)) as store:
+        nodes = [node().model_copy(update={"id": f"unit-{index}", "site": "Branch"}) for index in range(3)]
+        store.save(Graph(nodes=nodes))
+        for index, status in enumerate(("down", "down", "error")):
+            item = nodes[index]
+            store.node_results([item], {item.id: status}, 100 + index, 45)
+            store.node_results([item], {item.id: "up"}, 115 + index, 45)
+    with TestClient(create_app(path, monitoring=False)) as client:
+        client.app.state.monitor.clock = lambda: 200
+        dates = {"since": 99, "until": 120}
+        response = client.get("/api/history/sites", params=dates)
+        assert response.status_code == 200
+        groups = {item["status"]: item for item in response.json()["items"]}
+        assert set(groups) == {"down", "gap"}
+        assert groups["down"]["site"] == groups["gap"]["site"] == "Branch"
+        assert {item["node_id"] for item in groups["down"]["members"]} == {"unit-0", "unit-1"}
+        assert len(groups["gap"]["members"]) == 3
+        headers = {"X-Netmap-Request": "1"}
+        body = {"site": "Branch", "since": 105, "until": 107, "reason": "Synthetic work", "suppress_mail": True}
+        response = client.post("/api/maintenance", json=body, headers=headers)
+        assert response.status_code == 201
+        window, = client.get("/api/maintenance", params=dates).json()["items"]
+        assert window["id"] == response.json()["id"] and window["reason"] == body["reason"]
+        endpoint = f"/api/maintenance/{window['id']}"
+        assert client.put(endpoint + "/mail", headers=headers, json={"suppress_mail": False}).status_code == 200
+        assert client.delete(endpoint, headers=headers).status_code == 204
+        assert client.get("/api/maintenance", params=dates).json()["items"] == []

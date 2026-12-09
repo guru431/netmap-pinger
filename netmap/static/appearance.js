@@ -26,9 +26,12 @@
   const font = savedFont >= 85 && savedFont <= 150 && savedFont % 5 === 0 ? savedFont : 100;
   const scale = scales.includes(savedScale) ? Math.max(scaleFloor, savedScale) : 100;
   const language = read(keys.language) === 'en' ? 'en' : 'ru';
-  const theme = read(keys.theme) === 'dark' ? 'dark' : 'light';
+  const systemTheme=matchMedia('(prefers-color-scheme: dark)');
+  const savedTheme=read(keys.theme);
+  let theme=['dark','light','system'].includes(savedTheme)?savedTheme:'light';
 
   function applyTheme(value) {
+    if(value==='system')value=systemTheme.matches?'dark':'light';
     root.dataset.theme = value;
     document.querySelector('meta[name="theme-color"]').content = value === 'dark' ? '#1b242e' : '#132a3b';
   }
@@ -44,6 +47,7 @@
     document.querySelector('link[rel="manifest"]').href = 'static/pwa/manifest.en.webmanifest';
   }
   applyTheme(theme);
+  systemTheme.addEventListener('change',()=>{if(theme==='system')applyTheme(theme);});
   applySizes(font, scale);
 
   document.addEventListener('DOMContentLoaded', () => {
@@ -51,7 +55,8 @@
       choice.checked = choice.value === theme;
       choice.addEventListener('change', () => {
         if (!choice.checked) return;
-        applyTheme(choice.value);
+        theme=choice.value;
+        applyTheme(theme);
         save(keys.theme, choice.value);
       });
     }

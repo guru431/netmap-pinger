@@ -238,3 +238,38 @@ def test_asgi_cancellation_scope_reaps_process_before_releasing_slot():
         assert process.killed and runner.active == 0
 
     asyncio.run(scenario())
+
+
+def test_friendly_cli_refuses_existing_database_and_duplicate_sections(tmp_path, monkeypatch):
+    import base64
+    from contextlib import closing
+
+    from netmap.accounts import Accounts
+    from netmap.import_friendly import convert, main
+
+    duplicated = "[Device1]\nID=first\n[Device1]\nID=second\n"
+    with pytest.raises(ValueError, match="Device1"):
+        convert({"map": base64.b64encode(duplicated.encode()).decode(), "config": ""})
+
+    existing = tmp_path / "existing.sqlite"
+    with closing(Store(existing)) as store:
+        directory = Accounts(store.conn)
+        owner = directory.create_user("owner", "fixture")
+        map_id = directory.create_map("Second map", owner)
+        second = store.for_map(map_id)
+        second.save(Graph(name="Second map", nodes=graph().nodes))
+    source = tmp_path / "friendly.json"
+    data = "[Device1]\nID=synthetic\nAddress=192.0.2.1\n"
+    source.write_text(json.dumps({"map": base64.b64encode(data.encode()).decode(), "config": ""}))
+    monkeypatch.setattr("sys.argv", ["import_friendly", str(source), "--db", str(existing)])
+    with pytest.raises(SystemExit) as error:
+        main()
+    assert error.value.code == 2
+    with closing(Store(existing)) as store:
+        assert store.revision() == 0
+        assert store.for_map(map_id).graph().nodes[0].id == "one"
+    fresh = tmp_path / "new.sqlite"
+    monkeypatch.setattr("sys.argv", ["import_friendly", str(source), "--db", str(fresh)])
+    main()
+    with closing(Store(fresh)) as store:
+        assert store.graph().nodes[0].id == "fp-synthetic"

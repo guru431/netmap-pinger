@@ -2,7 +2,7 @@
 
 // Runs inside the page: lays out synthetic maps of very different shapes and reports every broken rule.
 // The rules hold for any map, so the layout is checked on combinations rather than on one network.
-function checkDiagramQuality() {
+function checkDiagramQuality(runDensePerformance=false) {
   const random = seed => () => {
     seed = seed + 0x6D2B79F5 | 0;
     let t = Math.imul(seed ^ seed >>> 15, 1 | seed);
@@ -94,6 +94,25 @@ function checkDiagramQuality() {
   };
   const segments = points => points.slice(1).map((point, i) => [points[i], point]);
   const report = [];
+  const fallbackFrom={column:1,row:2},fallbackTo={column:5,row:6};
+  const throughCorridor=[[10,20],[50,20],[50,60]];
+  const shared=routeBetweenSites((from,to,strict)=>strict?null:throughCorridor,fallbackFrom,fallbackTo,10);
+  const direct=routeBetweenSites(()=>null,fallbackFrom,fallbackTo,10);
+  const fallbackProblems=[];
+  if(shared.routing!=='shared'||JSON.stringify(shared.points)!==JSON.stringify(throughCorridor))fallbackProblems.push('shared corridor fallback is incorrect');
+  if(direct.routing!=='direct'||JSON.stringify(direct.points)!=='[[10,20],[50,60]]')fallbackProblems.push('direct fallback is incorrect');
+  report.push({name:'route-fallbacks',problems:fallbackProblems,time:0,used:0});
+  if(runDensePerformance){
+    const denseNodes=Array.from({length:16},(_,i)=>({id:'m'+i,name:'Mesh '+i,kind:'Router',site:'S'+i,
+      x:0,y:0,addresses:['192.0.2.1'],address_channels:{}}));
+    const denseEdges=denseNodes.flatMap((from,i)=>denseNodes.slice(i+1).map(to=>({
+      id:from.id+'-'+to.id,from_id:from.id,to_id:to.id,points:[]
+    })));
+    layoutDiagram(denseNodes,denseEdges,svg);
+    const denseSamples=Array.from({length:3},()=>{const start=performance.now();layoutDiagram(denseNodes,denseEdges,svg);return performance.now()-start;});
+    const densityTime=Math.round(denseSamples.sort((a,b)=>a-b)[1]);
+    report.push({name:'dense-inter-site-performance',problems:densityTime>900?['dense routing exceeded 900 ms']:[],time:densityTime,used:0});
+  }
   for (const {name, nodes, edges} of families) {
     const problems = [], started = performance.now();
     const layout = layoutDiagram(nodes, edges, svg);
@@ -137,7 +156,7 @@ function checkDiagramQuality() {
     const aspect = innerWidth >= innerHeight ? 1.6 : .8;
     if ((layout.sites.length > 2 || name==='long-chain') && (width / height > aspect * 3 || width / height < aspect / 3)) problems.push(`diagram is ${Math.round(width)}×${Math.round(height)}`);
     if (used < .12) problems.push(`devices fill only ${Math.round(used * 100)}% of the diagram`);
-    if (time > 1500) problems.push(`layout took ${Math.round(time)} ms`);
+    if (time > 900) problems.push(`layout took ${Math.round(time)} ms`);
     report.push({name, problems: [...new Set(problems)], time: Math.round(time), used: Math.round(used * 100)});
   }
   return report;
