@@ -558,37 +558,50 @@ def create_app(db_path=DEFAULT_DB, *, monitoring=True, probe=None, body_limit=MA
             monitor.store.conn.execute("DELETE FROM maintenance_windows WHERE map_id=? AND id=?", (entry["id"], window_id))
         return Response(status_code=204)
 
+    async def read_statistics(request, monitor, query):
+        database = request.app.state.store.path
+        read = partial(query, now=monitor.now())
+        if database == ":memory:":
+            return read(monitor.store)
+        return await run_in_threadpool(Store.read_map, database, monitor.store.map_id, read)
+
     @app.get("/api/statistics")
-    async def statistics(period: Literal["3h", "1d", "1w", "1m", "1y"] = "3h",
+    async def statistics(request: Request, period: Literal["3h", "1d", "1w", "1m", "1y"] = "3h",
                          node_id: str | None = Query(None, max_length=100),
                          target: str | None = Query(None, max_length=253),
                          site: str | None = Query(None, max_length=100),
                          channel: Channel | None = None, page: int = Query(1, ge=1, le=1000000),
                          scope=Depends(map_scope)):
         monitor, _, _ = scope
-        store = monitor.store
-        return store.statistics.query(store.graph(), period=period, now=monitor.now(),
-                                      node_id=node_id, target=target, site=site, channel=channel, page=page)
+
+        def query(store, *, now):
+            return store.statistics.query(store.graph(), period=period, now=now, node_id=node_id,
+                                          target=target, site=site, channel=channel, page=page)
+
+        return await read_statistics(request, monitor, query)
 
     @app.get("/api/statistics/compare")
-    async def statistics_compare(series: Annotated[list[str], Query(min_length=2, max_length=4)],
+    async def statistics_compare(request: Request, series: Annotated[list[str], Query(min_length=2, max_length=4)],
                                  period: Literal["3h", "1d", "1w", "1m", "1y"] = "3h",
                                  scope=Depends(map_scope)):
         monitor, _, _ = scope
-        store, now = monitor.store, monitor.now()
-        graph = store.graph()
         if len(set(series)) != len(series):
             raise HTTPException(422, "Выберите разные адреса для сравнения")
-        items = []
-        for binding in series:
-            node_id, sep, target = binding.partition(":")
-            if not sep or not target or len(node_id) > 100 or len(target) > 253:
-                raise HTTPException(422, "Укажите узел и адрес")
-            page = store.statistics.query(graph, period=period, now=now, node_id=node_id, target=target)
-            if not page["items"]:
-                raise HTTPException(404, "Адрес не найден у выбранного узла")
-            items.append(page["items"][0])
-        return {key: page[key] for key in ("since", "until", "step")} | {"items": items}
+
+        def query(store, *, now):
+            graph = store.graph()
+            items = []
+            for binding in series:
+                node_id, sep, target = binding.partition(":")
+                if not sep or not target or len(node_id) > 100 or len(target) > 253:
+                    raise HTTPException(422, "Укажите узел и адрес")
+                page = store.statistics.query(graph, period=period, now=now, node_id=node_id, target=target)
+                if not page["items"]:
+                    raise HTTPException(404, "Адрес не найден у выбранного узла")
+                items.append(page["items"][0])
+            return {key: page[key] for key in ("since", "until", "step")} | {"items": items}
+
+        return await read_statistics(request, monitor, query)
 
     @app.get("/api/history/objects")
     async def history_objects(request: Request, q: str = Query(min_length=2, max_length=253),

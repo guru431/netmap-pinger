@@ -102,6 +102,7 @@ class History:
         conn.execute("""CREATE UNIQUE INDEX IF NOT EXISTS history_open ON history(map_id, node_id, target)
                         WHERE ended_at IS NULL""")
         conn.execute("CREATE INDEX IF NOT EXISTS history_node_time ON history(map_id, node_id, target, started_at)")
+        conn.execute("CREATE INDEX IF NOT EXISTS history_target_time ON history(map_id, target, started_at, node_id)")
         conn.execute("CREATE INDEX IF NOT EXISTS history_time ON history(map_id, started_at, id)")
         conn.execute("CREATE INDEX IF NOT EXISTS history_end ON history(map_id, ended_at)")
         conn.execute("""

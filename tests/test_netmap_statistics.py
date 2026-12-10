@@ -1,5 +1,8 @@
 """ICMP statistics keep real gaps, distinct errors and independently labeled endpoints."""
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+from itertools import chain
+from threading import Event
 
 from fastapi.testclient import TestClient
 import pytest
@@ -7,7 +10,7 @@ import pytest
 from netmap.app import create_app
 from netmap.labels import annotate, smokeping_targets
 from netmap.model import Graph, replacement_preview
-from netmap.statistics import DAY, HOUR, PERIODS
+from netmap.statistics import DAY, HOUR, PERIODS, ProbeStatistics
 from netmap.store import Store
 
 
@@ -78,7 +81,61 @@ def test_statistics_api_filters_addresses_and_shows_nodes_without_targets(tmp_pa
         assert not data["items"][0]["points"]
         data = client.get("/api/statistics", params={"site": ""}).json()
         assert [r["node_id"] for r in data["items"]] == ["empty"]
+        response = client.get("/api/statistics/compare", params={"series": [
+            "dual:192.0.2.1", "site-b:wan.example",
+        ]})
+        assert response.status_code == 200
+        assert [item["node_id"] for item in response.json()["items"]] == ["dual", "site-b"]
         assert client.get("/api/statistics", params={"period": "15h"}).status_code == 422
+
+
+def test_legacy_binding_search_is_bounded_by_address_history():
+    with closing(Store(":memory:")) as store:
+        unrelated = (("unrelated", "other.example", "up", at) for at in range(6000))
+        bindings = [
+            ("node", "unique.example", "up", 6000),
+            ("previous", "shared.example", "up", 6001),
+            ("node", "shared.example", "up", 6001),
+            ("node", "shared.example", "paused", 6002),
+            ("node", "shared.example", "up", 6003),
+        ]
+        with store.conn:
+            store.conn.executemany("""
+                INSERT INTO history (node_id, node_name, target, status, started_at, last_at, ended_at)
+                VALUES (?, '', ?, ?, ?, ?, ?)
+            """, (
+                (node, target, status, at, at, at)
+                for node, target, status, at in chain(unrelated, bindings)
+            ))
+        # Cap SQLite instructions so the test is independent of the host's speed.
+        store.conn.set_progress_handler(lambda: 1, 5000)
+        try:
+            assert store.statistics.binding_boundary("node", "unique.example") is None
+            assert store.statistics.binding_boundary("node", "shared.example") == 6003
+        finally:
+            store.conn.set_progress_handler(None, 0)
+
+
+def test_statistics_read_does_not_block_the_map(tmp_path, monkeypatch):
+    started, finish = Event(), Event()
+    original_query = ProbeStatistics.query
+
+    def delayed_query(self, *args, **kwargs):
+        started.set()
+        assert finish.wait(5)
+        return original_query(self, *args, **kwargs)
+
+    monkeypatch.setattr(ProbeStatistics, "query", delayed_query)
+    with TestClient(create_app(tmp_path / "map.sqlite", monitoring=False)) as client:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            statistics = pool.submit(client.get, "/api/statistics")
+            try:
+                assert started.wait(3)
+                state = pool.submit(client.get, "/api/state").result(timeout=3)
+                assert state.status_code == 200
+            finally:
+                finish.set()
+            assert statistics.result(timeout=3).status_code == 200
 
 
 def test_label_import_uses_fping_and_network_inventory_without_adding_targets():

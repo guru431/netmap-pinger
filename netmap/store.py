@@ -4,6 +4,7 @@ from __future__ import annotations
 import os
 import sqlite3
 import time
+from contextlib import closing
 from pathlib import Path
 
 from .history import History
@@ -177,6 +178,14 @@ class Store(MapStore):
 
     def for_map(self, map_id):
         return self if map_id == 1 else MapStore(self.conn, self.clock, map_id)
+
+    @staticmethod
+    def read_map(path, map_id, read):
+        uri = Path(path).resolve().as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True)) as conn:
+            conn.row_factory = sqlite3.Row
+            conn.execute("BEGIN")
+            return read(MapStore(conn, time.time, map_id))
 
     def close(self):
         self.conn.close()

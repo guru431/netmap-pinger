@@ -136,13 +136,14 @@ class ProbeStatistics:
             return bound[0]
         if not target:
             return None
-        # Older maps have no explicit binding timestamp. Exclude observations that
-        # precede this object's first interval when another object also used the target.
-        return self.conn.execute("""SELECT min(h.started_at) FROM history h
-            WHERE h.map_id=? AND h.node_id=? AND h.target=? AND h.status NOT IN ('paused','unmonitored')
-            AND EXISTS (SELECT 1 FROM history other WHERE other.map_id=h.map_id AND other.target=h.target
-                        AND other.node_id<>h.node_id AND other.started_at<h.started_at)
-        """, (self.map_id, node_id, target)).fetchone()[0]
+        # Legacy maps infer the binding from the first active interval after another node used this address.
+        return self.conn.execute("""SELECT min(started_at) FROM history
+            WHERE map_id=:map_id AND node_id=:node_id AND target=:target AND status NOT IN ('paused','unmonitored')
+            AND started_at > (
+                SELECT min(started_at) FROM history INDEXED BY history_target_time
+                WHERE map_id=:map_id AND target=:target AND node_id<>:node_id
+            )
+        """, {"map_id": self.map_id, "node_id": node_id, "target": target}).fetchone()[0]
 
     def record(self, target: str, status: str, ts: float, rtt: float | None):
         sent = int(status in ("up", "down"))
