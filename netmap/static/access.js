@@ -247,9 +247,25 @@ async function loadOperations(){
       const parts=[paused[collector.paused_reason]||operationStatus[status]||status,tr("{0}/{1} адресов",completed,targets)];
       if(collector.interval!==undefined)parts.push(tr('Период опроса — {0} с',collector.interval));
       if(collector.round_durations?.length)parts.push(tr('Последние раунды, с: {0}',collector.round_durations.map(sec=>sec.toFixed(1)).join(' / ')));
+      let timing;
+      if(collector.round_timings?.length){
+        timing=html('details');
+        timing.append(html('summary','',tr("Время этапов опроса")));
+        const phases={worker_wait:tr("Очередь раунда"),dns_wait:tr("Ожидание DNS"),dns:tr("Разрешение DNS"),
+          probe_wait:tr("Ожидание ICMP"),probe:tr("Проверка ICMP"),write:tr("Запись замеров")};
+        for(const round of collector.round_timings.toReversed()){
+          const metrics=Object.entries(round.phases).map(([name,{count,median,p95}])=>
+            tr("{0} ({1}): медиана {2} с, P95 {3} с",phases[name],count,median.toFixed(3),p95.toFixed(3)));
+          const item=html('div','access-row');
+          item.append(html('strong','',tr("Раунд {0} с · сводная запись {1} с",round.duration.toFixed(3),round.final_write.toFixed(3))),
+            html('p','muted',metrics.join(' · ')));
+          timing.append(item);
+        }
+      }
       if(collector.exceeds_interval)parts.push(tr('Три последних раунда превысили период опроса'));
       if(last_completed!==null)parts.push(tr("Последний цикл — {0} МСК",historyTime(last_completed)));
       const row=html('div','access-row');row.append(html('strong','',name),html('p','',parts.join(' · ')));
+      if(timing)row.append(timing);
       return row;
     });
     if(mail){
@@ -268,6 +284,8 @@ async function loadOperations(){
           events.append(html('li','',details.join(' · ')));
         }
         rows.push(html('h4','',tr('Журнал доставки за 30 дней')),events);
+        if(mail.events_total>mail.events.length)rows.push(html('p','muted',tr('Последние {0} из {1} событий. Скрыто {2}.',
+          mail.events.length,mail.events_total,mail.events_total-mail.events.length)));
       }
     }
     body.replaceChildren(...rows);
@@ -279,13 +297,30 @@ for(const id of ['operations-button','account-operations'])$(id).addEventListene
   $('operations-results').replaceChildren();$('operations-dialog').showModal();loadOperations();
 });
 $('operations-refresh').addEventListener('click',loadOperations);
+let testMailVersion=0,testMailPending=false;
+const mailRecipient=$('settings-netwatch-recipient');
+function syncTestMail(){
+  const dialog=$('settings-dialog');
+  $('netwatch-test').disabled=testMailPending||!graph?.settings.netwatch_recipient||
+    mailRecipient.value.trim()!==graph.settings.netwatch_recipient||
+    Number(dialog.dataset.revision)!==graph.revision||Number(dialog.dataset.generation)!==topologyEpoch;
+}
+function resetTestMail(){
+  testMailVersion++;notice('netwatch-test-status');syncTestMail();
+}
+mailRecipient.addEventListener('input',resetTestMail);
 $('netwatch-test').addEventListener('click',async()=>{
-  const button=$('netwatch-test');button.disabled=true;notice('netwatch-test-status',tr('Отправка'));
+  syncTestMail();
+  if($('netwatch-test').disabled)return;
+  const dialog=$('settings-dialog'), version=++testMailVersion, instance=dialog.dataset.instance;
+  const current=()=>dialog.open&&dialog.dataset.instance===instance&&testMailVersion===version;
+  testMailPending=true;syncTestMail();notice('netwatch-test-status',tr('Отправка'));
   try{
-    await api('api/netwatch/test',{method:'POST',signal:AbortSignal.timeout(60000)});
-    notice('netwatch-test-status',tr('Пробное письмо отправлено'));
-  }catch(error){notice('netwatch-test-status',error.message);}
-  finally{button.disabled=false;}
+    const {recipient}=await api('api/netwatch/test?revision='+graph.revision,
+      {method:'POST',headers:topologyHeaders(),signal:AbortSignal.timeout(60000)});
+    if(current())notice('netwatch-test-status',recipient?tr('Пробное письмо отправлено на {0}',recipient):tr('Пробное письмо отправлено'));
+  }catch(error){if(current())notice('netwatch-test-status',error.message);}
+  finally{testMailPending=false;syncTestMail();}
 });
 
 let auditBefore=null;
@@ -313,7 +348,8 @@ async function loadAudit(){
         parts.push([role,row.subject_name,'#'+row.subject_id].filter(Boolean).join(' '));
       }
       if(row.related_id!==null){
-        const role=row.action==='transfer_private_map'?tr('Прежний владелец'):tr('Участник группы');
+        const role=row.action==='transfer_private_map'?tr('Прежний владелец'):
+          row.related_kind==='group'?tr('Группа'):tr('Пользователь');
         parts.push([role,row.related_name,'#'+row.related_id].filter(Boolean).join(' '));
       }
       if(row.from_revision!==null)parts.push(`${row.from_revision} → ${row.to_revision}`);

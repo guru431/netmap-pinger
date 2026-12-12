@@ -22,10 +22,10 @@ def test_map_backup_is_scoped_and_restores_history_details_and_aggregates(tmp_pa
         personal.result(target, "up", 1201, 4, "first", nodes=[node])
         personal.result(target, "up", 1202, 6, "second", nodes=[node])
         store.result(target, "down", 1201, None, "outside", nodes=[node])
-        export_backup(source, personal.map_id, archive)
+        export_backup(source, personal.map_id, archive, clock=lambda: 1203)
     with closing(sqlite3.connect(archive)) as copy:
         assert {row[0] for row in copy.execute("SELECT name FROM sqlite_schema WHERE type='table'")} == {
-            "map_data", "history", "history_detail", "probe_statistics"}
+            "map_data", "history", "history_detail", "probe_statistics", "probe_bindings"}
         assert copy.execute("SELECT detail FROM history").fetchall() == [("second",)]
         assert "test@example.test" not in copy.execute("SELECT graph FROM map_data").fetchone()[0]
     with closing(Store(destination)) as store:
@@ -74,4 +74,29 @@ def test_verification_rejects_bad_intervals_and_rtt(tmp_path, damage, error):
     with closing(sqlite3.connect(archive)) as copy, copy:
         copy.execute(damage)
     with pytest.raises(ValueError, match=error):
+        verify_backup(archive)
+
+
+def test_map_backup_checks_histogram_and_leaves_wrong_destination_alone(tmp_path):
+    from netmap.map_backup import verify_backup
+
+    source, destination, archive = (tmp_path / name for name in ("source.db", "other.db", "map.db"))
+    target = "192.0.2.1"
+    with closing(Store(source, clock=lambda: 100)) as store:
+        node = Node(id="one", name="One", x=1, y=2, addresses=[target])
+        store.save(Graph(nodes=[node]))
+        store.result(target, "up", 101, 10, nodes=[node])
+        store.result(target, "up", 102, 100, nodes=[node])
+        export_backup(source, 1, archive, clock=lambda: 120)
+
+    with closing(sqlite3.connect(destination)) as other:
+        other.execute("CREATE TABLE unrelated(example)")
+    before = destination.read_bytes()
+    with pytest.raises(ValueError, match="initialized Netmap"):
+        restore_backup(destination, archive, "missing")
+    assert destination.read_bytes() == before
+
+    with closing(sqlite3.connect(archive)) as copy, copy:
+        copy.execute("UPDATE probe_statistics SET histogram=?", ('{"0":2}',))
+    with pytest.raises(ValueError, match="histogram"):
         verify_backup(archive)

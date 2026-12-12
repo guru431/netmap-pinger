@@ -100,11 +100,14 @@ async def ping(target: str, timeout: float) -> tuple[str, float | None, str]:
             await proc.wait()
 
 
-def node_status(node, results: dict, now: float, stale_after: float) -> tuple[str, list[dict]]:
+def node_status(node, results: dict, now: float, stale_after: float, *, memberships=None, paused=False) -> tuple[str, list[dict]]:
     items = []
     for target in node.addresses:
         sample = results.get(target)
-        if not node.enabled:
+        binding = memberships.get((node.id, target)) if memberships is not None else None
+        if sample is not None and binding is not None and binding[1] != sample["checked_at"]:
+            sample = None
+        if paused or not node.enabled:
             item = {"target": target, "status": "paused", "checked_at": None, "rtt_ms": None, "detail": ""}
         elif sample is None:
             item = {"target": target, "status": "unknown", "checked_at": None, "rtt_ms": None, "detail": ""}
@@ -114,7 +117,7 @@ def node_status(node, results: dict, now: float, stale_after: float) -> tuple[st
                 item["status"] = "stale"
         items.append(item)
     states = [item["status"] for item in items]
-    if not node.enabled:
+    if paused or not node.enabled:
         status = "paused"
     elif not states:
         status = "unmonitored"
@@ -131,6 +134,14 @@ def node_status(node, results: dict, now: float, stale_after: float) -> tuple[st
     else:
         status = "unknown"
     return status, items
+
+
+def phase_summary(values):
+    values = sorted(values)
+    middle = len(values) // 2
+    median = values[middle] if len(values) % 2 else (values[middle - 1] + values[middle]) / 2
+    p95 = values[math.ceil(0.95 * len(values)) - 1]
+    return {"count": len(values), "median": median, "p95": p95}
 
 
 class Monitor:
@@ -150,6 +161,8 @@ class Monitor:
         self._progress_mono = self._completed_mono = self._started_mono = None
         self._last_wall = self._last_observed = self._last_sample = store.latest_observation()
         self.round_durations = deque(maxlen=5)
+        self.round_timings = deque(maxlen=5)
+        self.progress = 0
         self.next_delivery_prune = 0
         self.clock_error = False
         self.info = {"running": False, "round_started": None, "last_completed": None,
@@ -197,6 +210,7 @@ class Monitor:
         self.info.update(round_started=now, last_progress=now, polling=True,
                          completed=0, targets=len(targets), last_error="")
         started = self._progress_mono = self._started_mono = self.monotonic()
+        self.progress += 1
         if self.check_ping and (self.info["last_completed"] is None or self.info["ping_error"]):
             async with self.probe_limit:
                 status, _, _ = await self.probe("127.0.0.1", graph.settings.timeout)
@@ -206,30 +220,62 @@ class Monitor:
         self.info["ping_error"] = False
         pending = iter(targets)
         current_revision = graph.revision
-        current_targets = set(targets)
-        current_settings = graph.settings
+        original_bindings = bindings = self.store.probe_memberships()
         observed = {}
         starts_with = {node.id: frozenset(node.addresses) for node in graph.nodes if node.enabled}
         original_members = {target: {node.id for node in nodes} for target, nodes in members.items()}
         local_failure = False
+        timings = {phase: [] for phase in ("worker_wait", "dns_wait", "dns", "probe_wait", "probe", "write")}
+
+        def refresh_members():
+            nonlocal current_revision, members, bindings
+            if self.store.revision() != current_revision:
+                current = self.store.graph()
+                current_revision = current.revision
+                members = membership(current)
+                bindings = self.store.probe_memberships()
+
+        def eligible(target):
+            refresh_members()
+            attributed = []
+            for node in members.get(target, ()):
+                key = (node.id, target)
+                if (node.id in original_members[target]
+                        and bindings.get(key, (0,))[0] == original_bindings.get(key, (0,))[0]):
+                    attributed.append(node)
+            return attributed
 
         async def worker():
-            nonlocal current_revision, current_targets, members, current_settings, local_failure
+            nonlocal local_failure
             for target in pending:
+                if not eligible(target):
+                    continue
+                timings["worker_wait"].append(self.monotonic() - started)
                 try:
                     ipaddress.ip_address(target)
                 except ValueError:
-                    # The LAN resolver is shared with other checks; bound DNS consumers separately.
+                    wait_started = self.monotonic()
                     async with self.dns_limit:
+                        if not eligible(target):
+                            continue
+                        phase_started = self.monotonic()
+                        timings["dns_wait"].append(phase_started - wait_started)
                         resolved = await self.resolver(target, graph.settings.timeout)
+                        timings["dns"].append(self.monotonic() - phase_started)
                 else:
                     resolved = target
                 if resolved is None:
                     status, rtt, detail = "error", None, "Не удалось разрешить DNS-имя"
                 else:
+                    wait_started = self.monotonic()
                     async with self.probe_limit:
+                        if not eligible(target):
+                            continue
+                        phase_started = self.monotonic()
+                        timings["probe_wait"].append(phase_started - wait_started)
                         if self.permits(resolved):
                             status, rtt, detail = await self.probe(resolved, graph.settings.timeout)
+                            timings["probe"].append(self.monotonic() - phase_started)
                         else:
                             status, rtt, detail = "error", None, "Направление запрещено политикой опроса"
                     if resolved != target:
@@ -237,22 +283,17 @@ class Monitor:
                 if status == "local_error":
                     local_failure = True
                     status = "error"
-                # A topology edit may have removed the target while ping was in flight.
-                if self.store.revision() != current_revision:
-                    current = self.store.graph()
-                    current_revision = current.revision
-                    members = membership(current)
-                    current_targets = set(members)
-                    current_settings = current.settings
                 checked_at, tick = self.sample_time(), self.monotonic()
-                if target in current_targets:
-                    attributed = [node for node in members[target] if node.id in original_members[target]]
+                attributed = eligible(target)
+                if attributed:
                     self.store.result(target, status, checked_at, rtt, detail,
-                                      nodes=attributed, gap_after=self.stale_after(current_settings))
-                    observed[target] = (checked_at, tick)
+                                      nodes=attributed, gap_after=self.stale_after(graph.settings))
+                    timings["write"].append(self.monotonic() - tick)
+                    observed[target] = (checked_at, tick, {node.id for node in attributed})
                 self.info["completed"] += 1
                 self.info["last_progress"] = checked_at
                 self._progress_mono = self.monotonic()
+                self.progress += 1
 
         tasks = [asyncio.create_task(worker()) for _ in range(min(graph.settings.concurrency, len(targets)))]
         try:
@@ -266,19 +307,23 @@ class Monitor:
             async with self.probe_limit:
                 local_status, _, _ = await self.probe("127.0.0.1", graph.settings.timeout)
             self.info["ping_error"] = local_status != "up"
+        refresh_members()
         current, now, results = self.store.graph(), self.now(), self.store.results()
         self.settings = current.settings
         duration = self.monotonic() - started
-        gap_after = self.stale_after(current.settings, duration=duration)
+        gap_after = self.stale_after(graph.settings, duration=max(duration, self.info["duration"]))
         complete = []
         observation_times = {}
         for node in current.nodes:
             if node.enabled and node.addresses:
-                if (current.settings.timeout != graph.settings.timeout
-                        or starts_with.get(node.id) != set(node.addresses)
-                        or not all(target in observed for target in node.addresses)):
+                if (starts_with.get(node.id) != set(node.addresses)
+                        or not all(target in observed and node.id in observed[target][2]
+                                   for target in node.addresses)):
                     continue
-                observation_times[node.id] = max(observed[target] for target in node.addresses)
+                if any(bindings.get((node.id, target), (0,))[0] != original_bindings.get((node.id, target), (0,))[0]
+                       for target in node.addresses):
+                    continue
+                observation_times[node.id] = max(observed[target][:2] for target in node.addresses)
             else:
                 observation_times[node.id] = (now, self.monotonic())
             complete.append(node)
@@ -286,14 +331,21 @@ class Monitor:
                     for node in complete}
         watched = {node.id for node in graph.nodes if node.netwatch_active}
         threshold = current.settings.netwatch_minutes if self.netwatch_mail else None
+        write_started = self.monotonic()
         self.store.node_results(complete, statuses, now, gap_after, netwatch_minutes=threshold,
-                                watch_nodes=watched, observation_times=observation_times)
+                                watch_nodes=watched, observation_times=observation_times, clock_error=self.clock_error)
         self.store.statistics.prune(now)
         if self.store.netwatch and self.store.statistics.next_prune != self.next_delivery_prune:
             with self.store.conn:
                 self.store.netwatch.prune_delivery_events(now)
             self.next_delivery_prune = self.store.statistics.next_prune
         self.round_durations.append(duration)
+        self.round_timings.append({
+            "duration": duration,
+            "final_write": self.monotonic() - write_started,
+            "phases": {name: phase_summary(values) for name, values in timings.items() if values},
+        })
+        self.progress += 1
         self._completed_mono = self.monotonic()
         self.info.update(last_completed=now, duration=duration, polling=False)
 
@@ -363,21 +415,28 @@ class Monitor:
             status = "ready" if data_age <= self.stale_after(settings) else "stale"
         durations = list(self.round_durations)
         return dict(info, alive=alive, ready=status == "ready", status=status,
-                     interval=settings.interval, round_durations=durations,
+                     interval=settings.interval, round_durations=durations, progress=self.progress,
+                     round_timings=list(self.round_timings),
                      exceeds_interval=len(durations) >= 3 and all(d > settings.interval for d in durations[-3:]),
                     progress_age=progress_age, progress_limit=progress_limit,
                     data_age=data_age, stale_after=self.stale_after(settings))
 
-    def snapshot(self, *, known_revision=None) -> dict:
+    def snapshot(self, *, known_revision=None, paused=False, selected_node=None) -> dict:
         if self.snapshot_graph.revision != self.store.revision():
             self.snapshot_graph = self.store.graph()
         graph, results, now = self.snapshot_graph, self.store.results(), self.now()
         stale_after = self.stale_after(graph.settings)
         nodes, counts = {}, {}
+        memberships = self.store.probe_memberships()
         for node in graph.nodes:
-            status, addresses = node_status(node, results, now, stale_after)
+            status, addresses = node_status(node, results, now, stale_after, memberships=memberships, paused=paused)
             nodes[node.id] = {"status": status, "addresses": addresses}
             counts[status] = counts.get(status, 0) + 1
+            if node.id == selected_node and node.netwatch_active and self.store.netwatch:
+                nodes[node.id]["netwatch"] = self.store.netwatch.node_state(
+                    node, now, stale_after, graph.settings.netwatch_minutes,
+                    self.store.mail_suppressed_until(node, now),
+                    self.netwatch_mail and bool(graph.settings.netwatch_recipient))
         snapshot = {"revision": graph.revision, "nodes": nodes, "counts": counts,
                 "monitor": self.info | {"clock_error": self.clock_error}, "server_time": now, "stale_after": stale_after,
                 "history_since": self.store.history.since(), "netwatch_mail": self.netwatch_mail}

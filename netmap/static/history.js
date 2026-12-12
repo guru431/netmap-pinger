@@ -3,6 +3,7 @@
 let historyItems=[],historyCursor=null,historyWindow=null,historyRequest=0,historyBusy=false,historyPage=null;
 let historyIncidentNodes=[];
 let historySearch=0,searchPage=null,historyStatus=null,maintenanceWindows=[];
+let historyContext=0,maintenanceRequest=0,historyExactWindow=null;
 const allIncidentNodes=':incident';
 const historyDate=new Intl.DateTimeFormat(uiLocale,{timeZone:'Europe/Moscow',year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit'});
 function historyTime(ts){return historyDate.format(new Date(ts*1000));}
@@ -29,12 +30,13 @@ function openHistory(nodeId='',target=null,context=null){
   if(!graph)return;
   historyIncidentNodes=context?.nodes||[];
   historyStatus=context?.status??null;
+  historyExactWindow=context?{since:context.since,until:context.until}:null;
   maintenanceWindows=[];
   $('maintenance-panel').open=false;
   $('history-site-results').hidden=true;
   $('history-share-row').hidden=true;
   $('history-node').replaceChildren(new Option(tr("Все узлы"),''),...graph.nodes.map(n=>new Option(n.name,n.id)));
-  $('history-node').value=nodeId||'';$('history-level').value='address';$('history-problems').checked=target===null;
+  $('history-node').value=nodeId||'';$('history-level').value=nodeId&&!target?'node':'address';$('history-problems').checked=target===null;
   $('history-period').value=target?'3600':'86400';historyTargets(target||'');historyPeriod();
   if(context){
     $('history-period').value='custom';$('history-from').value=moscowInput(context.since,true);$('history-until').value=moscowInput(context.until,true);
@@ -100,7 +102,11 @@ async function loadHistory(more=false){
   const version=++historyRequest;historyBusy=true;$('history-more').disabled=true;
   try{
     if(!more){
-      historyItems=[];historyCursor=null;historyWindow=null;historyPage=null;
+      historyContext++;
+      historyItems=[];historyCursor=null;historyWindow=null;historyPage=null;maintenanceWindows=[];
+      for(const id of ['history-site-results','history-coverage','maintenance-items'])$(id).replaceChildren();
+      $('history-site-results').hidden=true;$('maintenance-form').hidden=true;
+      notice('maintenance-status');
       for(const id of ['history-download','history-share','history-share-row','history-sites'])$(id).hidden=true;
       drawHistory();$('history-empty').hidden=true;
     }
@@ -109,7 +115,8 @@ async function loadHistory(more=false){
       query=new URLSearchParams(historyPage);
       query.set('cursor',historyCursor);
     }else{
-      const since=Date.parse($('history-from').value+'+03:00')/1000,until=Date.parse($('history-until').value+'+03:00')/1000;
+      const since=historyExactWindow?.since??Date.parse($('history-from').value+'+03:00')/1000;
+      const until=historyExactWindow?.until??Date.parse($('history-until').value+'+03:00')/1000;
       if(!Number.isFinite(since)||!Number.isFinite(until)||since>=until)throw new Error(tr("Укажите корректный период истории"));
       query=new URLSearchParams({since:String(since),until:String(until),level:$('history-level').value,problems:String($('history-problems').checked)});
       if($('history-node').value===allIncidentNodes)for(const id of historyIncidentNodes)query.append('node_ids',id);
@@ -127,6 +134,7 @@ async function loadHistory(more=false){
       $('history-share').hidden=query.has('node_ids');
       $('history-sites').hidden=false;
     }
+    if(!more)drawHistoryCoverage(data.summary);
     historyItems=more?[...historyItems,...data.items]:data.items;historyCursor=data.next_cursor;
     historyWindow=[Number(query.get('since')),Number(query.get('until'))];
     $('history-summary').textContent=data.recorded_since===null?tr("История начнётся после первой проверки новым сборщиком."):tr("История ведётся с {0} МСК · показано событий: {1}{2}", historyTime(data.recorded_since), historyItems.length, historyCursor?tr(" · есть ещё"):'');
@@ -138,6 +146,23 @@ async function loadHistory(more=false){
     if(!more)loadMaintenance();
   }catch(error){if(version===historyRequest){$('history-summary').textContent=tr("Не удалось получить историю: ")+error.message;}}
   finally{if(version===historyRequest){historyBusy=false;$('history-more').disabled=false;}}
+}
+
+function drawHistoryCoverage(summary){
+  const box=$('history-coverage');
+  if(!summary)return;
+  const percent=new Intl.NumberFormat(uiLocale,{style:'percent',maximumFractionDigits:1}).format(summary.observed/summary.duration);
+  const title=html('strong','',tr("Наблюдалось {0} из {1} ({2})",historyDuration(summary.observed),historyDuration(summary.duration),percent));
+  const parts=['up','down','partial','error','paused','gap','unknown','unmonitored','stale'].filter(state=>summary.states[state])
+    .map(state=>labels[state]+' · '+historyDuration(summary.states[state]));
+  const covered=Object.values(summary.states).reduce((sum,time)=>sum+time,0);
+  if(covered<summary.duration)parts.push(tr("Вне интервалов наблюдения — {0}",historyDuration(summary.duration-covered)));
+  if(summary.maintenance){
+    const during=Object.entries(summary.states_during_maintenance).filter(([,time])=>time>0)
+      .map(([state,time])=>labels[state]+' '+historyDuration(time));
+    parts.push(tr("Плановые работы — {0}",historyDuration(summary.maintenance))+(during.length?' ('+during.join(', ')+')':''));
+  }
+  box.replaceChildren(title,html('p','muted',parts.join(' · ')));
 }
 
 async function searchHistory(more=false){
@@ -156,7 +181,7 @@ async function searchHistory(more=false){
       const button=html('button','text-button',[item.node_name,item.target,historyTime(item.started_at)].filter(Boolean).join(' · '));
       button.type='button';
       button.addEventListener('click',()=>{
-        historyStatus=null;
+        historyStatus=null;historyExactWindow=null;
         const node=$('history-node');
         if(!Array.from(node.options).some(option=>option.value===item.node_id))node.add(new Option(item.node_name,item.node_id));
         node.value=item.node_id;
@@ -180,12 +205,14 @@ $('node-history').addEventListener('click',()=>openHistory(selected));
 $('history-filters').addEventListener('submit',event=>{event.preventDefault();historyPeriod();loadHistory();});
 $('history-node').addEventListener('change',()=>{historyStatus=null;historyTargets();loadHistory();});
 $('history-level').addEventListener('change',()=>{historyStatus=null;historyTargets();loadHistory();});
-$('history-target').addEventListener('change',()=>{$('history-problems').checked=false;loadHistory();});
-$('history-period').addEventListener('change',()=>{historyPeriod();loadHistory();});
+$('history-target').addEventListener('change',()=>{historyStatus=null;$('history-problems').checked=false;loadHistory();});
+$('history-period').addEventListener('change',()=>{historyStatus=null;historyExactWindow=null;historyPeriod();loadHistory();});
 $('history-problems').addEventListener('change',()=>{historyStatus=null;loadHistory();});
-for(const id of ['history-from','history-until'])$(id).addEventListener('input',()=>$('history-period').value='custom');
+for(const id of ['history-from','history-until'])$(id).addEventListener('input',()=>{
+  historyStatus=null;historyExactWindow=null;$('history-period').value='custom';
+});
 $('history-more').addEventListener('click',()=>loadHistory(true));
-$('history-dialog').addEventListener('close',()=>{historyRequest++;historySearch++;historyBusy=false;});
+$('history-dialog').addEventListener('close',()=>{historyRequest++;historyContext++;historySearch++;historyBusy=false;});
 
 function shareURL(query){
   const url=new URL(location.pathname,location.href);
@@ -230,17 +257,16 @@ function openSharedLink(){
 
 $('history-sites').addEventListener('click',async()=>{
   if(!historyWindow)return;
-  const page=historyPage, [since,until]=historyWindow, result=$('history-site-results');
+  const context=historyContext, [since,until]=historyWindow, result=$('history-site-results');
   result.hidden=false;result.textContent=tr("Загрузка истории…");
   try{
     const {items}=await api('api/history/sites?'+new URLSearchParams({since,until}));
-    if(page!==historyPage||!$('history-dialog').open)return;
+    if(context!==historyContext||!$('history-dialog').open)return;
     result.replaceChildren(...items.map(group=>{
       const details=html('details');
       const nodes=new Set(group.members.map(item=>item.node_id));
-      const first=Math.min(...group.members.map(item=>item.started_at)),last=Math.max(...group.members.map(item=>item.last_at));
       details.append(html('summary','',[group.site,labels[group.status],tr("{0} узлов",nodes.size),
-        historyTime(first)+' → '+historyTime(last)].join(' · ')));
+        historyTime(group.since)+' → '+historyTime(group.until)].join(' · ')));
       for(const member of group.members){
         const button=html('button','text-button',member.node_name+' · '+historyTime(member.started_at));
         button.onclick=()=>openHistory(member.node_id,null,{since:Math.floor(member.display_start)-1,
@@ -250,21 +276,23 @@ $('history-sites').addEventListener('click',async()=>{
       return details;
     }));
     if(!items.length)result.textContent=tr("Совпадений за выбранный период не найдено");
-  }catch(error){if(page===historyPage)result.textContent=error.message;}
+  }catch(error){if(context===historyContext)result.textContent=error.message;}
 });
 
 async function loadMaintenance(){
   if(!historyWindow)return;
-  const page=historyPage,[since,until]=historyWindow;
+  const context=historyContext,request=++maintenanceRequest,[since,until]=historyWindow;
+  const isCurrent=()=>$('history-dialog').open&&context===historyContext&&request===maintenanceRequest;
   const form=$('maintenance-form'),target=$('maintenance-target'),selection=target.value;
-  form.hidden=!canEditMap();$('maintenance-mail-row').hidden=!!state?.account&&!state.netwatch_settings;
+  form.hidden=true;$('maintenance-mail-row').hidden=!!state?.account&&!state.netwatch_settings;
   target.replaceChildren(new Option(tr("Выберите узел или площадку"),''),
     ...siteNames().map(site=>new Option(tr("Площадка")+' · '+site,'site:'+site)),
     ...graph.nodes.map(node=>new Option(tr("Узел")+' · '+node.name,'node:'+node.id)));
   if(selection&&Array.from(target.options).some(option=>option.value===selection))target.value=selection;
   try{
     const {items}=await api('api/maintenance?'+new URLSearchParams({since,until}));
-    if(page!==historyPage||!$('history-dialog').open)return;
+    if(!isCurrent())return;
+    form.hidden=!canEditMap();
     maintenanceWindows=items;drawHistoryTimeline();
     $('maintenance-items').replaceChildren(...items.map(window=>{
       const row=html('div','access-row');
@@ -274,23 +302,24 @@ async function loadMaintenance(){
       if(canEditMap()&&!$('maintenance-mail-row').hidden){
         const toggle=html('button','text-button',window.suppress_mail?tr("Возобновить уведомления"):tr("Приостановить уведомления"));
         toggle.onclick=async()=>{
-          try{await api('api/maintenance/'+window.id+'/mail',jsonOptions('PUT',{suppress_mail:!window.suppress_mail}));await loadMaintenance();}
-          catch(error){notice('maintenance-status',error.message);}
+          if(!isCurrent())return;
+          try{await api('api/maintenance/'+window.id+'/mail',jsonOptions('PUT',{suppress_mail:!window.suppress_mail,version:window.version}));if(isCurrent())await loadMaintenance();}
+          catch(error){if(isCurrent()){notice('maintenance-status',error.message);if(error.status===409)await loadMaintenance();}}
         };
         row.append(toggle);
       }
       if(canEditMap()&&(!window.suppress_mail||!$('maintenance-mail-row').hidden)){
         const remove=html('button','text-button',tr("Удалить окно работ"));
         remove.onclick=async()=>{
-          if(!confirm(tr("Удалить это окно плановых работ?")))return;
-          try{await api('api/maintenance/'+window.id,{method:'DELETE'});await loadMaintenance();}
-          catch(error){notice('maintenance-status',error.message);}
+          if(!isCurrent()||!confirm(tr("Удалить это окно плановых работ?")))return;
+          try{await api('api/maintenance/'+window.id+'?'+new URLSearchParams({version:window.version}),{method:'DELETE'});if(isCurrent())await loadMaintenance();}
+          catch(error){if(isCurrent()){notice('maintenance-status',error.message);if(error.status===409)await loadMaintenance();}}
         };
         row.append(remove);
       }
       return row;
     }));
-  }catch(error){if(page===historyPage)notice('maintenance-status',error.message);}
+  }catch(error){if(isCurrent())notice('maintenance-status',error.message);}
 }
 bindMaintenanceForm();
 function bindMaintenanceForm(){
@@ -301,11 +330,12 @@ function bindMaintenanceForm(){
       until:Date.parse($('maintenance-until').value+'+03:00')/1000,
       reason:$('maintenance-reason').value,suppress_mail:!$('maintenance-mail-row').hidden&&$('maintenance-mail').checked};
     body[kind==='node'?'node_id':'site']=value.join(':');
-    const button=event.currentTarget.querySelector('button');button.disabled=true;
+    const context=historyContext,button=event.currentTarget.querySelector('button');button.disabled=true;
     try{
       await api('api/maintenance',jsonOptions('POST',body));
+      if(context!==historyContext)return;
       event.target.reset();notice('maintenance-status',tr("Окно работ сохранено"));await loadMaintenance();
-    }catch(error){notice('maintenance-status',error.message);}
+    }catch(error){if(context===historyContext)notice('maintenance-status',error.message);}
     finally{button.disabled=false;}
   });
 }

@@ -33,7 +33,7 @@ from .model import Channel, Graph, Node, Settings, address, replacement_preview
 from .diagnostics import Diagnostics
 from .history import History
 from .monitor import Monitor, WindowsDNS, resolve_host
-from .netwatch import send_email
+from .netwatch import MAIL_SHUTDOWN_TIMEOUT, send_bounded
 from .password import PasswordFile
 from .store import Conflict, Store
 
@@ -67,6 +67,7 @@ class MaintenanceWindow(BaseModel):
 
 class MaintenanceMail(BaseModel):
     suppress_mail: bool
+    version: int | None = Field(default=None, ge=0, le=MAX_ID)
 
 
 class BodyLimit:
@@ -200,7 +201,7 @@ def validate_replacement(graph, monitor, user, entry, accounts, body_limit, impo
         try:
             accounts.check_quota(user["id"], graph=graph, map_id=entry["id"])
         except QuotaExceeded as exc:
-            raise HTTPException(409, str(exc)) from None
+            raise HTTPException(409, exc.detail) from None
     return current
 
 
@@ -241,7 +242,7 @@ def create_app(db_path=DEFAULT_DB, *, monitoring=True, probe=None, body_limit=MA
             port = int(os.environ.get("NETMAP_SMTP_PORT", "587"))
             if not 1 <= port <= 65535:
                 raise ValueError("NETMAP_SMTP_PORT must be between 1 and 65535")
-            mailer = partial(send_email, host=smtp_host, sender=sender, password=password,
+            mailer = partial(send_bounded, host=smtp_host, sender=sender, password=password,
                              port=port)
         store = Store(db_path)
         tasks = set()
@@ -339,7 +340,7 @@ def create_app(db_path=DEFAULT_DB, *, monitoring=True, probe=None, body_limit=MA
             try:
                 if mail_task is not None:
                     with suppress(asyncio.CancelledError, Exception):
-                        await asyncio.wait_for(mail_task, 30)
+                        await asyncio.wait_for(mail_task, MAIL_SHUTDOWN_TIMEOUT)
                 await asyncio.gather(*tasks, return_exceptions=True)
             finally:
                 for resolver in resolvers:
@@ -384,11 +385,14 @@ def create_app(db_path=DEFAULT_DB, *, monitoring=True, probe=None, body_limit=MA
 
     @app.get("/api/state")
     async def state(request: Request, map_id: MapId = None, revision: int | None = Query(None, ge=0),
-                    generation: str | None = Query(None, max_length=100)):
+                    generation: str | None = Query(None, max_length=100),
+                    selected_node: str | None = Query(None, max_length=100)):
         monitor, user, entry = resolve_map(request, map_id, allow_empty=True)
         current_generation = request.app.state.generation
         known_revision = revision if generation == current_generation else None
-        snapshot = monitor.snapshot(known_revision=known_revision) if monitor else {"graph": None}
+        snapshot = (monitor.snapshot(known_revision=known_revision, selected_node=selected_node,
+                                     paused=entry is not None and entry["id"] in request.app.state.paused_maps)
+                    if monitor else {"graph": None})
         snapshot["generation"] = current_generation
         snapshot["netwatch_ready"] = bool(monitor and monitor.netwatch_mail and monitor.settings.netwatch_recipient)
         if user is None:
@@ -446,7 +450,7 @@ def create_app(db_path=DEFAULT_DB, *, monitoring=True, probe=None, body_limit=MA
         info = monitor.health()
         mail_status = request.app.state.store.netwatch.delivery["status"]
         if request.app.state.accounts_mode:
-            info = {key: info[key] for key in ("alive", "ready", "status", "last_completed")}
+            info = {key: info[key] for key in ("alive", "ready", "status", "last_completed", "last_progress")}
         info["mail_status"] = mail_status
         return JSONResponse(info, status_code=200 if info["ready"] else 503)
 
@@ -501,7 +505,7 @@ def create_app(db_path=DEFAULT_DB, *, monitoring=True, probe=None, body_limit=MA
             raise HTTPException(422, "Начало периода должно быть раньше конца")
         monitor, _, entry = scope
         nodes = {node.id: node.name for node in monitor.store.graph().nodes}
-        rows = monitor.store.conn.execute("""SELECT id,node_id,site,since,until,reason,suppress_mail
+        rows = monitor.store.conn.execute("""SELECT id,node_id,site,since,until,reason,suppress_mail,version
             FROM maintenance_windows WHERE map_id=? AND since<? AND until>? ORDER BY since,id""",
                                           (entry["id"], until, since))
         return {"items": [dict(row) | {"node_name": nodes.get(row["node_id"])} for row in rows]}
@@ -537,22 +541,31 @@ def create_app(db_path=DEFAULT_DB, *, monitoring=True, probe=None, body_limit=MA
         if not 1 <= window_id <= MAX_ID:
             raise HTTPException(404, "Окно работ не найдено")
         with monitor.store.conn:
-            changed = monitor.store.conn.execute("""UPDATE maintenance_windows SET suppress_mail=?
-                WHERE map_id=? AND id=?""", (int(body.suppress_mail), entry["id"], window_id)).rowcount
-            if not changed:
+            monitor.store.conn.execute("BEGIN IMMEDIATE")
+            window = monitor.store.conn.execute("SELECT version FROM maintenance_windows WHERE map_id=? AND id=?",
+                                                (entry["id"], window_id)).fetchone()
+            if window is None:
                 raise HTTPException(404, "Окно работ не найдено")
+            if body.version is not None and window["version"] != body.version:
+                raise HTTPException(409, "Окно работ изменилось. Обновите список.")
+            monitor.store.conn.execute("""UPDATE maintenance_windows SET suppress_mail=?,version=version+1
+                WHERE map_id=? AND id=?""", (int(body.suppress_mail), entry["id"], window_id))
         return {"suppress_mail": body.suppress_mail}
 
     @app.delete("/api/maintenance/{window_id}", status_code=204)
-    async def remove_maintenance(window_id: int, scope=Depends(editable_map)):
+    async def remove_maintenance(window_id: int, version: int | None = Query(None, ge=0, le=MAX_ID),
+                                 scope=Depends(editable_map)):
         monitor, user, entry = scope
         if not 1 <= window_id <= MAX_ID:
             raise HTTPException(404, "Окно работ не найдено")
         with monitor.store.conn:
-            row = monitor.store.conn.execute("SELECT suppress_mail FROM maintenance_windows WHERE map_id=? AND id=?",
+            monitor.store.conn.execute("BEGIN IMMEDIATE")
+            row = monitor.store.conn.execute("SELECT suppress_mail,version FROM maintenance_windows WHERE map_id=? AND id=?",
                                              (entry["id"], window_id)).fetchone()
             if row is None:
                 raise HTTPException(404, "Окно работ не найдено")
+            if version is not None and row["version"] != version:
+                raise HTTPException(409, "Окно работ изменилось. Обновите список.")
             if row["suppress_mail"] and not can_configure_netwatch(user, entry):
                 raise HTTPException(403, "Влияние на рассылку задаёт администратор исходной карты")
             monitor.store.conn.execute("DELETE FROM maintenance_windows WHERE map_id=? AND id=?", (entry["id"], window_id))
@@ -560,7 +573,12 @@ def create_app(db_path=DEFAULT_DB, *, monitoring=True, probe=None, body_limit=MA
 
     async def read_statistics(request, monitor, query):
         database = request.app.state.store.path
-        read = partial(query, now=monitor.now())
+        now = monitor.now()
+
+        def read(store):
+            latest = store.conn.execute("SELECT MAX(checked_at) FROM probes WHERE map_id=?", (store.map_id,)).fetchone()[0]
+            return query(store, now=math.nextafter(latest, math.inf) if latest is not None and latest >= now else now)
+
         if database == ":memory:":
             return read(monitor.store)
         return await run_in_threadpool(Store.read_map, database, monitor.store.map_id, read)
@@ -633,7 +651,7 @@ def create_app(db_path=DEFAULT_DB, *, monitoring=True, probe=None, body_limit=MA
         verify_generation(request)
         current = validate_replacement(graph, monitor, user, entry, request.app.state.accounts,
                                        body_limit, import_revision)
-        return replacement_preview(current, graph)
+        return replacement_preview(current, graph) | {"effects": monitor.store.replacement_effects(current, graph)}
 
     @app.put("/api/map")
     async def save(graph: Graph, request: Request,
@@ -752,14 +770,20 @@ def create_app(db_path=DEFAULT_DB, *, monitoring=True, probe=None, body_limit=MA
             maps = [{"id": 1, "name": state.monitor.store.graph().name, "collector": state.monitor.health()}]
             mail = state.store.netwatch.health(state.monitor.now())
         if mail is not None:
-            mail["events"] = state.store.netwatch.delivery_events(state.monitor.now())
+            now = state.monitor.now()
+            mail["events"] = state.store.netwatch.delivery_events(now)
+            mail["events_total"] = state.store.netwatch.delivery_event_count(now)
         return {"maps": maps, "mail": mail}
 
     @app.post("/api/netwatch/test")
-    async def test_mail(request: Request):
+    async def test_mail(request: Request, revision: int | None = Query(None, ge=0)):
         state = request.app.state
         if state.accounts_mode:
             require_admin(request)
+        if revision is not None:
+            verify_generation(request)
+            if revision != state.monitor.store.revision():
+                raise revision_conflict("Карта изменилась. Проверьте текущего получателя.")
         recipient = state.monitor.settings.netwatch_recipient
         if state.mailer is None or not recipient:
             raise HTTPException(409, "Настройте SMTP и сохраните адрес получателя")
@@ -779,7 +803,7 @@ def create_app(db_path=DEFAULT_DB, *, monitoring=True, probe=None, body_limit=MA
             await asyncio.shield(asyncio.create_task(send()))
         except OSError:
             raise HTTPException(503, "Не удалось отправить пробное письмо. Проверьте журнал сервиса") from None
-        return {"sent": True}
+        return {"sent": True, "recipient": recipient} if revision is not None else {"sent": True}
 
     @app.get("/api/watch")
     async def watch(scope=Depends(map_scope)):

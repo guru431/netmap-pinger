@@ -36,6 +36,10 @@ function statisticsLoss(value){
   return value===null?'—':statNumber.format(value)+'%';
 }
 
+function historyFromChart(item, since, until){
+  openHistory(item.node_id,item.target,{since,until,level:'address',problems:false});
+}
+
 function statisticsChart(item,data){
   const card=html('article','statistics-card');
   const heading=html('h3','',item.name+(item.target?' · '+item.target:''));
@@ -44,16 +48,17 @@ function statisticsChart(item,data){
   if(item.target){
     const binding=item.node_id+':'+item.target;
     const field=html('label','check statistics-select'),choice=html('input');
-    choice.type='checkbox';choice.checked=comparisonSelection.has(binding);
+    choice.type='checkbox';choice.dataset.binding=binding;choice.checked=comparisonSelection.has(binding);
     choice.onchange=()=>{
       if(choice.checked&&comparisonSelection.size===4){choice.checked=false;toast(tr("Выберите не больше четырёх адресов"));return;}
-      if(choice.checked)comparisonSelection.set(binding,heading.textContent);else comparisonSelection.delete(binding);
+      if(choice.checked)comparisonSelection.set(binding,{label:heading.textContent,channel:item.channel});
+      else comparisonSelection.delete(binding);
       compareRequest?.abort();$('statistics-comparison').hidden=true;
       updateCompareControls();
     };
     field.append(choice,document.createTextNode(tr("Сравнить")));card.append(field);
     card.append(html('p','muted',tr("Измерения по адресу · заполнено интервалов: {0}",item.points.length)));
-    if(item.binding_since!=null)card.append(html('p','muted',tr("Привязка с {0} МСК. Корзины, пересекающие границу, исключены.",historyTime(item.binding_since))));
+    if(item.binding_since!=null)card.append(html('p','muted',tr("Привязка с {0} МСК. Учтены корзины, в которых первый замер сделан после привязки.",historyTime(item.binding_since))));
   }
   if(metadata.length)card.append(html('p','muted statistics-meta',metadata.join(' · ')));
   if(!item.points.length){
@@ -103,7 +108,13 @@ function statisticsChart(item,data){
   figure.append(axes,plot,times);
   const cursor=html('p','statistics-cursor');
   cursor.setAttribute('aria-live','polite');
-  card.append(figure,cursor);
+  const history=html('button','text-button',tr("История за интервал"));
+  history.type='button';
+  card.append(figure,cursor,history);
+  history.onclick=()=>{
+    const time=data.since+index*data.step,point=byTime.get(time);
+    historyFromChart(item,Math.max(point?.since??time,item.binding_since??time),point?.until??Math.min(time+data.step,data.until));
+  };
 
   function render(){
     if(ctx){
@@ -111,7 +122,7 @@ function statisticsChart(item,data){
       ctx.fillStyle=palette.line;ctx.fillRect(0,latencyBottom,width,1);ctx.fillRect(0,lossTop,width,1);
       let previous=null;
       for(const point of item.points){
-        const left=x(point.time),right=Math.min(width,x(point.time+data.step)),center=(left+right)/2;
+        const left=x(point.since??point.time),right=Math.min(width,x(point.until??point.time+data.step)),center=(left+right)/2;
         const r=point.rtt_ms;
         if(r){
           ctx.fillStyle=palette.range;ctx.fillRect(left,y(r.max),right-left,Math.max(1,y(r.min)-y(r.max)));
@@ -137,7 +148,9 @@ function statisticsChart(item,data){
       const left=x(time),right=Math.min(width,x(time+data.step));
       ctx.fillRect((left+right)/2,0,1.5,height);
     }
-    const interval=`${date.format(time*1000)} — ${date.format(Math.min(time+data.step,data.until)*1000)}`;
+    const left=Math.max(point?.since??time,item.binding_since??time),right=point?.until??Math.min(time+data.step,data.until);
+    history.disabled=left>=right;
+    const interval=`${date.format((left<right?left:time)*1000)} — ${date.format(right*1000)}`;
     const detail=point?[
       point.rtt_ms?tr("RTT {0} мс", statNumber.format(point.rtt_ms.median)):'',
       point.sent?tr("потери {0} · ответы {1}/{2}", statisticsLoss(point.loss), point.received, point.sent):'',
@@ -191,7 +204,10 @@ async function loadStatistics(page=1){
 
 $('statistics-button').addEventListener('click',()=>openStatistics());
 $('node-statistics').addEventListener('click',()=>openStatistics(selected));
-$('statistics-filters').addEventListener('submit',event=>{event.preventDefault();loadStatistics();});
+$('statistics-filters').addEventListener('submit',event=>{
+  event.preventDefault();loadStatistics();
+  if(!$('statistics-comparison').hidden&&comparisonSelection.size>=2)loadStatisticsComparison(false);
+});
 for(const id of ['site','channel','node']){
   $('statistics-'+id).addEventListener('change',()=>{
     statisticsNodes($('statistics-node').value,$('statistics-target').value);
@@ -209,6 +225,26 @@ function updateCompareControls(){
   $('statistics-compare').disabled=count<2;
   $('statistics-compare').textContent=count?tr("Сравнить адреса ({0})",count):tr("Сравнить адреса");
   $('statistics-clear-comparison').hidden=!count;
+  const list=$('statistics-selected');
+  list.hidden=!count;
+  list.replaceChildren(...Array.from(comparisonSelection,([binding,{label,channel}])=>{
+    const row=html('li','history-actions');
+    const remove=html('button','text-button',tr("Удалить из сравнения"));
+    remove.type='button';
+    remove.setAttribute('aria-label',tr("Удалить из сравнения: {0}",label));
+    remove.onclick=()=>{
+      const index=Array.from(list.querySelectorAll('button')).indexOf(remove);
+      comparisonSelection.delete(binding);compareRequest?.abort();$('statistics-comparison').hidden=true;
+      for(const check of $('statistics-results').querySelectorAll('input[data-binding]')){
+        if(check.dataset.binding===binding)check.checked=false;
+      }
+      updateCompareControls();
+      const buttons=list.querySelectorAll('button');
+      (buttons[Math.min(index,buttons.length-1)]||$('statistics-period')).focus();
+    };
+    row.append(html('span','',[label,channelLabels[channel]].filter(Boolean).join(' · ')),remove);
+    return row;
+  }));
 }
 function clearStatisticsComparison(){
   comparisonSelection.clear();compareRequest?.abort();
@@ -216,7 +252,7 @@ function clearStatisticsComparison(){
   for(const choice of $('statistics-results').querySelectorAll('input[type=checkbox]'))choice.checked=false;
 }
 $('statistics-clear-comparison').addEventListener('click',clearStatisticsComparison);
-$('statistics-compare').addEventListener('click',async()=>{
+async function loadStatisticsComparison(focus=true){
   compareRequest?.abort();
   const controller=new AbortController();compareRequest=controller;
   const query=new URLSearchParams({period:$('statistics-period').value});
@@ -225,10 +261,11 @@ $('statistics-compare').addEventListener('click',async()=>{
   output.hidden=false;output.textContent=tr("Загрузка замеров…");
   try{
     const data=await api('api/statistics/compare?'+query,{signal:AbortSignal.any([controller.signal,AbortSignal.timeout(8000)])});
-    if(!controller.signal.aborted)renderStatisticsComparison(output,data);
+    if(!controller.signal.aborted)renderStatisticsComparison(output,data,focus);
   }catch(error){if(!controller.signal.aborted)output.textContent=error.message;}
-});
-function renderStatisticsComparison(output,data){
+}
+$('statistics-compare').addEventListener('click',()=>loadStatisticsComparison());
+function renderStatisticsComparison(output,data,focus=true){
   const {since,until,step,items}=data;
   const plot=html('canvas','statistics-plot');plot.width=1000;plot.height=160;plot.tabIndex=0;
   plot.setAttribute('role','img');plot.setAttribute('aria-label',tr("Задержка и потери · {0}. Стрелки выбирают интервал.",tr("Сравнить адреса")));
@@ -238,7 +275,7 @@ function renderStatisticsComparison(output,data){
   const series=items.map((item,index)=>({item,color:palette[index],points:new Map(item.points.map(point=>[point.time,point]))}));
   const maxRTT=Math.max(1,...items.map(item=>item.summary.rtt_ms?.max??0));
   const size=Math.max(1,Math.ceil((until-since)/step));
-  const x=index=>Math.min(width-1,(index+.5)*step*width/(until-since));
+  const x=time=>Math.max(0,Math.min(width-1,(time-since)*width/(until-since)));
   const y=value=>height-5-(height-10)*value/maxRTT;
   let index=size-1;
   const legend=html('ol','comparison-series'),details=html('ul','comparison-series'),current=html('p','statistics-cursor');
@@ -248,14 +285,29 @@ function renderStatisticsComparison(output,data){
     li.append(dot,document.createTextNode(' '+row.item.name+' · '+row.item.target+' · '+
       tr("Заполнено: {0}/{1} интервалов",row.item.points.length,size)));legend.append(li);
   }
-  output.replaceChildren(html('h3','',tr("Сравнение RTT")),legend,html('p','muted','0 – '+statNumber.format(maxRTT)+tr(" мс")),plot,current,details);
+  const historyActions=html('div','history-actions'), chooser=html('select');
+  const label=html('label','',tr("Адрес для истории"));
+  chooser.replaceChildren(...items.map((item,i)=>new Option(item.name+' · '+item.target,String(i))));
+  const inspect=html('button','text-button',tr("История за интервал"));
+  inspect.type='button';label.append(chooser);historyActions.append(label,inspect);
+  function chosenBounds(){
+    const row=series[Number(chooser.value)],time=since+index*step,point=row?.points.get(time);
+    return [row,Math.max(point?.since??time,row?.item.binding_since??time),point?.until??Math.min(time+step,until)];
+  }
+  inspect.onclick=()=>{
+    const [row,left,right]=chosenBounds();
+    if(row&&left<right)historyFromChart(row.item,left,right);
+  };
+  chooser.onchange=()=>{const [row,left,right]=chosenBounds();inspect.disabled=!row||left>=right;};
+  output.replaceChildren(html('h3','',tr("Сравнение RTT")),legend,html('p','muted','0 – '+statNumber.format(maxRTT)+tr(" мс")),plot,current,details,historyActions);
   function draw(){
     const time=since+index*step;
     current.textContent=historyTime(time)+' → '+historyTime(Math.min(time+step,until));
     if(ctx){
       ctx.fillStyle=chartBackground;ctx.fillRect(0,0,width,height);
-      ctx.fillStyle=cursorColor;ctx.fillRect(x(index),0,1.5,height);
+      ctx.fillStyle=cursorColor;ctx.fillRect(x((time+Math.min(time+step,until))/2),0,1.5,height);
     }
+    chooser.onchange();
     details.replaceChildren();
     for(const row of series){
       const point=row.points.get(time);
@@ -269,7 +321,9 @@ function renderStatisticsComparison(output,data){
       let previous=null;
       for(const sample of row.item.points){
         if(!sample.rtt_ms){previous=null;continue;}
-        const i=(sample.time-since)/step,px=x(i),py=y(sample.rtt_ms.median);
+        const i=(sample.time-since)/step;
+        const middle=((sample.since??sample.time)+(sample.until??Math.min(sample.time+step,until)))/2;
+        const px=x(middle),py=y(sample.rtt_ms.median);
         if(previous===i-1)ctx.lineTo(px,py);else ctx.moveTo(px,py);
         ctx.fillRect(px-1.5,py-1.5,3,3);previous=i;
       }
@@ -288,5 +342,5 @@ function renderStatisticsComparison(output,data){
     const options={ArrowLeft:index-1,ArrowRight:index+1,Home:0,End:size-1};
     if(Object.hasOwn(options,event.key)){event.preventDefault();select(options[event.key]);}
   });
-  draw();plot.focus({preventScroll:true});
+  draw();if(focus)plot.focus({preventScroll:true});
 }

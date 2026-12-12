@@ -6,15 +6,20 @@ from contextlib import suppress
 from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
 from email.utils import make_msgid
+import json
 import logging
 import smtplib
 import sqlite3
 import ssl
+import subprocess
+import sys
 import time
 
 from .model import Graph, Node
 
 RETRY_SECONDS = 60
+SMTP_DEADLINE = 25
+MAIL_SHUTDOWN_TIMEOUT = 30
 MSK = timezone(timedelta(hours=3))
 log = logging.getLogger(__name__)
 
@@ -36,6 +41,16 @@ def send_email(message_id: str, subject: str, body: str, *, recipient: str,
         client.close()
 
 
+def send_bounded(message_id, subject, body, **settings):
+    # The child can be stopped even when the OS resolver or TLS handshake hangs.
+    payload = json.dumps(dict(settings, message_id=message_id, subject=subject, body=body))
+    try:
+        subprocess.run([sys.executable, "-m", "netmap.netwatch"], input=payload, text=True,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True, timeout=SMTP_DEADLINE)
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
+        raise OSError("SMTP delivery failed or exceeded its deadline") from exc
+
+
 class Netwatch:
     def __init__(self, conn, clock=time.time):
         self.conn, self.clock = conn, clock
@@ -45,8 +60,10 @@ class Netwatch:
         self.delivery = {"status": "disabled", "last_delivered": None}
         conn.execute("""CREATE TABLE IF NOT EXISTS netwatch_outages (
                 node_id TEXT PRIMARY KEY, started_at REAL NOT NULL, last_down_at REAL NOT NULL,
-                announced INTEGER NOT NULL DEFAULT 0
+                announced INTEGER NOT NULL DEFAULT 0, elapsed REAL
             )""")
+        if "elapsed" not in {row[1] for row in conn.execute("PRAGMA table_info(netwatch_outages)")}:
+            conn.execute("ALTER TABLE netwatch_outages ADD COLUMN elapsed REAL")
         conn.execute("""CREATE TABLE IF NOT EXISTS netwatch_outbox (
                 id INTEGER PRIMARY KEY, message_id TEXT NOT NULL, subject TEXT NOT NULL, body TEXT NOT NULL,
                 queued_at REAL
@@ -60,19 +77,26 @@ class Netwatch:
             message_id TEXT PRIMARY KEY, node_id TEXT NOT NULL, node_name TEXT NOT NULL,
             event TEXT NOT NULL, queued_at REAL NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, delivered_at REAL
         )""")
+        conn.execute("CREATE INDEX IF NOT EXISTS netwatch_events_node ON netwatch_delivery_events(node_id, queued_at DESC)")
         previous = conn.execute("SELECT last_delivered FROM netwatch_delivery WHERE id=1").fetchone()
         if previous is not None:
             self.delivery["last_delivered"] = previous[0]
 
-    def topology_changed(self, previous: Graph, current: Graph):
+    @staticmethod
+    def topology_actions(previous: Graph, current: Graph):
         tracked = {node.id: set(node.addresses) for node in current.nodes if node.netwatch_active}
-        removed = [node.id for node in previous.nodes
-                   if node.netwatch_active and tracked.get(node.id) != set(node.addresses)]
-        self.conn.executemany("DELETE FROM netwatch_outages WHERE node_id=?", ((ident,) for ident in removed))
-        for ident in removed:
-            self.down_durations.pop(ident, None)
+        for node in previous.nodes:
+            if not node.netwatch_active or tracked.get(node.id) == set(node.addresses):
+                continue
+            yield node, bool(tracked.get(node.id, set()).intersection(node.addresses))
 
-    def observe(self, node: Node, status: str, now: float, gap_after: float, *, threshold_minutes: int | None, tick=None, suppress_mail=False):
+    def topology_changed(self, previous: Graph, current: Graph):
+        for node, retain_announced in self.topology_actions(previous, current):
+            self.conn.execute("DELETE FROM netwatch_outages WHERE node_id=? AND (announced=0 OR ?=0)",
+                              (node.id, retain_announced))
+            self.down_durations.pop(node.id, None)
+
+    def observe(self, node: Node, status: str, now: float, gap_after: float, *, threshold_minutes: int | None, tick=None, suppress_mail=False, clock_error=False):
         """Update the episode and outbox in the same transaction as the observation."""
         episode = self.conn.execute("SELECT * FROM netwatch_outages WHERE node_id=?", (node.id,)).fetchone()
         if episode is not None and now <= episode["last_down_at"]:
@@ -90,27 +114,23 @@ class Netwatch:
         started = episode["started_at"] if episode is not None else now
         elapsed = 0
         if not announced and episode is not None:
-            if tick is None:
-                if now - episode["last_down_at"] <= gap_after:
-                    elapsed = now - started
-                else:
-                    started = now
+            wall_delta = now - episode["last_down_at"]
+            previous_tick = self.down_durations.get(node.id)
+            delta = wall_delta if tick is None or previous_tick is None else tick - previous_tick
+            if 0 <= delta <= gap_after and wall_delta <= gap_after and (previous_tick is not None or not clock_error):
+                saved_elapsed = episode["elapsed"]
+                elapsed = (episode["last_down_at"] - started if saved_elapsed is None else saved_elapsed) + delta
             else:
-                previous_tick, previous_elapsed = self.down_durations.get(node.id, (None, 0))
-                delta = None if previous_tick is None else tick - previous_tick
-                if delta is not None and 0 <= delta <= gap_after:
-                    elapsed = previous_elapsed + delta
-                else:
-                    started = now
+                started = now
         if tick is not None:
-            self.down_durations[node.id] = (tick, elapsed)
+            self.down_durations[node.id] = tick
         if not announced and not suppress_mail and threshold_minutes is not None and elapsed >= threshold_minutes * 60:
             self.enqueue(node, started, now, threshold_minutes=threshold_minutes)
             announced = True
-        self.conn.execute("""INSERT INTO netwatch_outages VALUES (?, ?, ?, ?)
+        self.conn.execute("""INSERT INTO netwatch_outages VALUES (?, ?, ?, ?, ?)
             ON CONFLICT(node_id) DO UPDATE SET started_at=excluded.started_at,
-                last_down_at=excluded.last_down_at, announced=excluded.announced""",
-                          (node.id, started, now, int(announced)))
+                last_down_at=excluded.last_down_at, announced=excluded.announced, elapsed=excluded.elapsed""",
+                          (node.id, started, now, int(announced), elapsed))
 
     def enqueue(self, node: Node, started: float, now: float, *, threshold_minutes: int | None = None):
         name = " ".join(node.name.split()) or node.id
@@ -128,11 +148,31 @@ class Netwatch:
                           (message_id, node.id, name, "recovery" if threshold_minutes is None else "outage", now))
         self.queued.set()
 
-    def delivery_events(self, now):
+    def node_state(self, node, now, gap_after, threshold, suppressed_until, ready):
+        episode = self.conn.execute("SELECT * FROM netwatch_outages WHERE node_id=?", (node.id,)).fetchone()
+        event = self.conn.execute("""SELECT event, delivered_at, attempts, message_id IN
+            (SELECT message_id FROM netwatch_outbox) AS pending FROM netwatch_delivery_events
+            WHERE node_id=? ORDER BY queued_at DESC, rowid DESC LIMIT 1""", (node.id,)).fetchone()
+        if episode and not episode["announced"] and now - episode["last_down_at"] > gap_after:
+            episode = None
+        elapsed = (episode["elapsed"] or 0) if episode else 0
+        remaining = max(0, threshold * 60 - elapsed) if episode and not episode["announced"] else None
+        return {"ready": ready, "started_at": episode["started_at"] if episode else None,
+                "remaining": remaining, "suppressed_until": suppressed_until,
+                "delivery": dict(event) if event else None}
+
+    def delivery_events(self, now, limit=100):
         cutoff = now - 30 * 86400
         return [dict(row) for row in self.conn.execute("""SELECT node_id,node_name,event,queued_at,attempts,delivered_at
-            FROM netwatch_delivery_events WHERE queued_at>=? OR delivered_at>=?
-            ORDER BY queued_at DESC, rowid DESC LIMIT 100""", (cutoff, cutoff))]
+            FROM netwatch_delivery_events WHERE queued_at>=? OR delivered_at>=? OR message_id IN
+                (SELECT message_id FROM netwatch_outbox)
+            ORDER BY queued_at DESC, rowid DESC LIMIT ?""", (cutoff, cutoff, limit))]
+
+    def delivery_event_count(self, now):
+        cutoff = now - 30 * 86400
+        return self.conn.execute("""SELECT COUNT(*) FROM netwatch_delivery_events
+            WHERE queued_at>=? OR delivered_at>=? OR message_id IN (SELECT message_id FROM netwatch_outbox)""",
+                                 (cutoff, cutoff)).fetchone()[0]
 
     def stop(self):
         self.stopping.set()
@@ -194,8 +234,8 @@ class Netwatch:
                 await self.retry()
 
     def prune_delivery_events(self, now):
-        self.conn.execute("""DELETE FROM netwatch_delivery_events WHERE queued_at<?
-            AND (delivered_at IS NULL OR delivered_at<?)""", (now - 30 * 86400, now - 30 * 86400))
+        self.conn.execute("""DELETE FROM netwatch_delivery_events WHERE delivered_at<?
+            OR (delivered_at IS NULL AND queued_at<? AND message_id NOT IN (SELECT message_id FROM netwatch_outbox))""", (now - 30 * 86400, now - 30 * 86400))
 
     def health(self, now):
         info = self.delivery.copy()
@@ -205,3 +245,7 @@ class Netwatch:
         except sqlite3.Error:
             return info | {"status": "database_error", "queued": None, "oldest_age": None}
         return info | {"queued": count, "oldest_age": max(0, now - oldest) if oldest is not None else None}
+
+
+if __name__ == "__main__":
+    send_email(**json.load(sys.stdin))

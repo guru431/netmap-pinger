@@ -1,7 +1,7 @@
 'use strict';
 
 let watchNavigation=null,watchNavigationError=false,watchIncidentApplied=false,watchIncidentRevision=null;
-let watchIncidentWindow=null;
+let watchIncidentWindow=null,watchLastLoaded=null;
 const watchIncidentNodes=new Set();
 const watchQuery=new URLSearchParams(window.location.search);
 
@@ -110,7 +110,7 @@ function applyWatchIncident(){
   const wanted=[...new Set(watchQuery.getAll('canonical'))];if(!wanted.length)return;
   const since=Number(watchQuery.get('since')),until=Number(watchQuery.get('until'));
   const banner=$('incident-context');banner.hidden=false;
-  if(!watchQuery.has('since')||!watchQuery.has('until')||!Number.isFinite(since)||!Number.isFinite(until)||since>=until||wanted.length>200){banner.textContent=tr("Ссылка инцидента содержит некорректный период или список объектов.");return;}
+  if(!watchQuery.has('since')||!watchQuery.has('until')||!Number.isFinite(since)||!Number.isFinite(until)||since>=until||Math.max(Math.abs(since),Math.abs(until))>8.63e12||wanted.length>200){banner.textContent=tr("Ссылка инцидента содержит некорректный период или список объектов.");return;}
   const requested=new Set(wanted),nodes=[],ambiguous=[],matched=new Set();
   for(const node of graph.nodes){
     const identity=watchIdentity(node);
@@ -122,6 +122,13 @@ function applyWatchIncident(){
   banner.textContent=tr("Инцидент watch · {0} → {1} МСК · узлов: {2}", historyTime(since), historyTime(until), nodes.length)
     +(missing.length?tr(" · нет однозначного узла: ")+missing.join(', '):'')+(ambiguous.length?tr(" · неоднозначные узлы: ")+ambiguous.join(', '):'');
   for(const id of nodes){watchIncidentNodes.add(id);nodeElements.get(id)?.group.classList.add('incident');}
+  const open=html('button','text-button',tr("История инцидента"));
+  const unavailable=!nodes.length?tr("Нет однозначно сопоставленных узлов."):
+    nodes.length>200?tr("Для истории выберите не больше 200 узлов."):'';
+  open.type='button';open.disabled=!!unavailable;
+  open.onclick=()=>openHistory('',null,{nodes:[...watchIncidentNodes],since,until});
+  banner.append(document.createTextNode(' '),open);
+  if(unavailable)banner.append(document.createTextNode(' '+unavailable));
   if(!first){
     historyIncidentNodes=nodes.length<=200?nodes:[];
     if($('history-dialog').open&&$('history-node').value===allIncidentNodes){
@@ -130,7 +137,7 @@ function applyWatchIncident(){
     }
     return;
   }
-  if(!nodes.length||nodes.length>200){if(nodes.length>200)banner.append(document.createTextNode(tr(" · Для истории выберите не больше 200 узлов.")));return;}
+  if(unavailable)return;
   const selectedNodes=graph.nodes.filter(node=>nodes.includes(node.id));
   autoFit=false;
   if(diagramView)view=diagramViewport(selectedNodes,[],{minWidth:400,minHeight:300});
@@ -143,6 +150,11 @@ function applyWatchIncident(){
 }
 let watchRequestPending=false,watchRetryAt=0;
 async function loadWatchNavigation(){
+  if(watchNavigationError&&watchLastLoaded){
+    const age=historyDuration(Math.max(0,Date.now()/1000-watchLastLoaded));
+    notice('watch-index-status',tr("Не удалось обновить индекс Watch. Последняя загрузка — {0} МСК ({1} назад).",
+      historyTime(watchLastLoaded),age));
+  }
   if(watchRequestPending||performance.now()<watchRetryAt)return;
   watchRequestPending=true;
   try{
@@ -155,9 +167,12 @@ async function loadWatchNavigation(){
       watchIncidentRevision=null;
     }
     watchRetryAt=performance.now()+60000;
-    watchNavigationError=false;
+    watchNavigationError=false;watchLastLoaded=Date.now()/1000;
+    notice('watch-index-status');
   }catch{
     watchNavigationError=true;watchRetryAt=performance.now()+5000;
+    if(watchLastLoaded)notice('watch-index-status',tr("Не удалось обновить индекс Watch. Последняя загрузка — {0} МСК ({1} назад).",
+      historyTime(watchLastLoaded),historyDuration(Math.max(0,Date.now()/1000-watchLastLoaded))));
     if(!watchNavigation&&watchQuery.has('canonical')){
       $('incident-context').hidden=false;
       $('incident-context').textContent=tr("Не удалось сопоставить объекты инцидента: индекс watch недоступен.");

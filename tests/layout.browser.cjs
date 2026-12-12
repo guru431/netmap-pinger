@@ -5,6 +5,7 @@ const assert = require('node:assert/strict');
 const {spawn} = require('node:child_process');
 const fs = require('node:fs/promises');
 const path = require('node:path');
+const {runInNewContext} = require('node:vm');
 const playwrightPath = process.argv[2] || 'playwright';
 const {chromium, firefox, webkit} = require(playwrightPath);
 const {checkDiagramQuality} = require('./diagram-quality.cjs');
@@ -14,7 +15,7 @@ const fixture = () => ({revision:1,name:'Layout test',source:'',import_notes:[],
   nodes:[['a',100,100],['b',260,100],['c',550,240],['d',100,400]].map(([id,x,y])=>({
     id,name:id,kind:{a:'Server',b:'Router',c:'Switch',d:'Firewall'}[id],x,y,addresses:{a:['192.0.2.1','router.example'],b:['192.0.2.2'],c:['192.0.2.3','192.0.2.4'],d:['192.0.2.5']}[id],notes:id==='a'?'Template notes':'',
     enabled:id!=='a',allow_offline:id==='a',site:id==='a'?'Site B':'',
-    address_comments:id==='a'?{'192.0.2.1':'LAN','router.example':'DNS'}:{},
+    address_comments:id==='a'?{'192.0.2.1':'LAN','router.example':'DNS\nsecondary'}:{},
     address_channels:id==='a'?{'192.0.2.1':'lan','router.example':'wan'}:{}})),
   edges:[
     {id:'internal',from_id:'a',to_id:'b',points:[[98,119],[180,50],[263,121]],label:'',color:'#7894a5'},
@@ -51,8 +52,10 @@ async function check(browserType, mobile=false) {
     });
     const errors=[];page.on('pageerror',error=>errors.push(error.message));
     let stored=fixture(),writes=0,rejectSave=false,diagnosticCalls=0,statisticsQuery;
+    const awaitingProbe=new Set();
     let availableWatch=null,watchRequests=0,remoteRevisions=0,heldSave=null;
     const historyQueries=[];
+    let comparisonFixture=false,compareRequests=0;
     let account=null;
     const directory={users:[{id:1,username:'fixture-admin',admin:true}],groups:[],members:[]};
     const maps=[{id:1,name:'Initial map',personal:false,access:'edit'},{id:2,name:'Shared map',personal:false,access:'edit'}];
@@ -60,16 +63,25 @@ async function check(browserType, mobile=false) {
     const assets=new Map(await Promise.all((await fs.readdir(staticRoot,{recursive:true}))
       .filter(file=>/\.(?:js|css|html|webmanifest)$/.test(file))
       .map(async file=>[file.replaceAll(path.sep,'/'),await fs.readFile(path.join(staticRoot,file))])));
+    const translated=runInNewContext(assets.get('en.js').toString()+'\nnetmapEnglish');
+    for(const [name, asset] of assets){
+      if(!name.endsWith('.js')||name==='en.js')continue;
+      for(const match of asset.toString().matchAll(/\btr\(\s*("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')/g)){
+        const key=runInNewContext(match[1]);
+        if(/[а-яё]/i.test(key))assert.ok(Object.hasOwn(translated,key),name+' missing translation: '+key);
+      }
+    }
     await page.route('https://netmap.test/**',async route=>{
       const url=new URL(route.request().url()),name=url.pathname;
       if(name==='/api/state'){
         const map=account&&maps.find(map=>map.id===Number(url.searchParams.get('map_id')||1));
         const nodes=Object.fromEntries(stored.nodes.map(node=>{
           const status=!node.enabled?'paused':!node.addresses.length?'unmonitored':
+            node.addresses.every(target=>awaitingProbe.has(node.id+':'+target))?'unknown':
             ({b:'down',c:node.addresses.includes('broken.example')?'error':node.addresses.length>1?'partial':'up',d:'stale'})[node.id]||'up';
           const addresses=node.addresses.map((target,i)=>{
-            const sample=status==='partial'?(i===0?'up':'down'):status;
-            return {target,status:sample,checked_at:sample==='paused'?null:sample==='stale'?40:100,rtt_ms:sample==='up'?1:null};
+            const sample=awaitingProbe.has(node.id+':'+target)&&node.enabled?'unknown':status==='partial'?(i===0?'up':'down'):status;
+            return {target,status:sample,checked_at:['paused','unknown'].includes(sample)?null:sample==='stale'?40:100,rtt_ms:sample==='up'?1:null};
           });
           return [node.id,{status,addresses}];
         }));
@@ -124,6 +136,13 @@ async function check(browserType, mobile=false) {
         }
         const next=route.request().postDataJSON();
         assert.equal(next.revision,stored.revision);
+        const prior=new Map(stored.nodes.map(node=>[node.id,node]));
+        for(const node of next.nodes){
+          const old=prior.get(node.id);
+          for(const target of node.addresses){
+            if(node.enabled&&(!old?.enabled||!old.addresses.includes(target)))awaitingProbe.add(node.id+':'+target);
+          }
+        }
         stored={...next,revision:next.revision+1};writes++;
         return route.fulfill({json:stored});
       }
@@ -165,13 +184,19 @@ async function check(browserType, mobile=false) {
       if(name==='/api/operations')return route.fulfill({json:{maps:[{id:1,name:'Layout test',
         collector:{status:'ready',completed:2,targets:2,last_completed:100}}],mail:null}});
       if(name==='/api/netwatch/test')return route.fulfill({json:{sent:true}});
-      if(name==='/api/statistics'){
-        statisticsQuery=Object.fromEntries(url.searchParams);
+      if(name==='/api/statistics'||name==='/api/statistics/compare'){
         const measurement={sent:3,received:2,errors:1,loss:100/3,rtt_ms:{min:10,median:14,p95:18,max:20,mean:15,stddev:5}};
+        const makeItem=(node_id,name,target,channel)=>({node_id,name,target,channel,site:'Site B',enabled:true,
+          summary:measurement,points:[{...measurement,time:600},{...measurement,time:1200}]});
+        const items=[makeItem('a','Router','router.example','wan')];
+        if(comparisonFixture)items.push(makeItem('a','Router LAN','192.0.2.1','lan'));
+        if(name.endsWith('/compare')){
+          compareRequests++;
+          return route.fulfill({json:{since:0,until:1500+compareRequests*30,step:300,items}});
+        }
+        statisticsQuery=Object.fromEntries(url.searchParams);
         const total=statisticsQuery.channel||statisticsQuery.target?1:9;
-        return route.fulfill({json:{since:0,until:10000,step:300,total,page_size:8,
-          items:[{name:'Router',target:'router.example',site:'Site B',channel:'wan',enabled:true,
-            summary:measurement,points:[{...measurement,time:600},{...measurement,time:1200}]}]}});
+        return route.fulfill({json:{since:0,until:10000,step:300,total,page_size:8,items}});
       }
       const file=name==='/'?'index.html':/^\/static\/(?:[a-z0-9.]+|pwa\/manifest(?:\.en)?\.webmanifest)$/.test(name)?name.slice(8):null;
       if(file&&assets.has(file))return route.fulfill({body:assets.get(file),
@@ -334,6 +359,7 @@ async function check(browserType, mobile=false) {
     availableWatch=null;
     await page.evaluate(async()=>{watchRetryAt=0;await loadWatchNavigation();});
     assert.equal(await watchBox.locator('a').first().getAttribute('href'),fresh.url);
+    assert.match(await page.locator('#watch-index-status').textContent(),/Последняя загрузка/);
     await page.locator('#close-details').click();
     const incidentSources=await page.evaluate(()=>{
       const row={day:'2026-11-15',url:'/watch/2026-11-15.html#object-0000000000000000',observed_from:0,observed_until:86400};
@@ -470,7 +496,7 @@ async function check(browserType, mobile=false) {
     assert.equal(await page.locator('#node-name').inputValue(),'a (копия)');
     assert.equal(await page.locator('#node-kind').inputValue(),original.kind);
     assert.deepEqual(await page.locator('.address-input').evaluateAll(inputs=>inputs.map(input=>input.value)),original.addresses);
-    assert.deepEqual(await page.locator('.comment-input').evaluateAll(inputs=>inputs.map(input=>input.value)),['LAN','DNS']);
+    assert.deepEqual(await page.locator('.comment-input').evaluateAll(inputs=>inputs.map(input=>input.value)),['LAN','DNS\nsecondary']);
     assert.equal(await page.locator('#node-notes').inputValue(),original.notes);
     assert.equal(await page.locator('#node-enabled').isChecked(),false);
     assert.equal(await page.locator('#node-allow-offline').isChecked(),true);
@@ -501,7 +527,7 @@ async function check(browserType, mobile=false) {
     assert.equal(stored.nodes.length,beforeDuplicate.nodes.length+1);
     assert.notEqual(copy.id,original.id);
     assert.deepEqual(copy,{...original,id:copy.id,name:'New router',addresses:['192.0.2.2','router.example'],
-      address_comments:{'192.0.2.2':'New LAN','router.example':'DNS'},address_channels:{'192.0.2.2':'lan','router.example':'wan'},
+      address_comments:{'192.0.2.2':'New LAN','router.example':'DNS\nsecondary'},address_channels:{'192.0.2.2':'lan','router.example':'wan'},
       enabled:true,allow_offline:false,netwatch:false,x:original.x+60,y:original.y+60});
     assert.deepEqual(stored.nodes.slice(0,-1),beforeDuplicate.nodes);
     assert.deepEqual(stored.edges,beforeDuplicate.edges);
@@ -594,6 +620,8 @@ async function check(browserType, mobile=false) {
     await page.locator('#operations-results').getByText('Layout test').waitFor();
     await page.locator('#operations-dialog [data-close]').click();
     await recipient.fill('alerts+map@example.org');
+    assert.equal(await page.locator('#netwatch-test').isDisabled(),true);
+    assert.equal(await page.locator('#netwatch-test-status').isVisible(),false);
     await minutes.fill('3');
     await page.locator('#settings-dialog').getByRole('button',{name:'Сохранить'}).click();
     await waitWrites(9);
@@ -623,6 +651,34 @@ async function check(browserType, mobile=false) {
     await page.getByRole('button',{name:'График router.example'}).click();
     await plot.waitFor();
     assert.deepEqual(statisticsQuery,{period:'1y',page:'1',node_id:'a',target:'router.example'});
+    if(browserType.name()==='chromium'&&!mobile){
+      comparisonFixture=true;
+      await page.evaluate(()=>loadStatistics());
+      const choices=statistics.locator('.statistics-select input');
+      await choices.nth(0).check();await choices.nth(1).check();
+      await statistics.locator('#statistics-compare').click();
+      const comparison=statistics.locator('#statistics-comparison');
+      const comparisonPlot=comparison.locator('canvas');
+      await comparisonPlot.waitFor();
+      await comparisonPlot.press('ArrowLeft');
+      const cursor=await comparison.locator('.statistics-cursor').textContent();
+      await comparison.getByLabel('Адрес для истории').selectOption('1');
+      await comparison.getByRole('button',{name:'История за интервал'}).click();
+      await page.locator('#history-rows').getByText('Удалённый узел').waitFor();
+      assert.equal(historyQueries.at(-1).target,'192.0.2.1');
+      assert.equal(historyQueries.at(-1).since,'1200');
+      assert.equal(historyQueries.at(-1).until,'1500');
+      await page.locator('#history-dialog [data-close]').click();
+      assert.equal(await comparison.locator('.statistics-cursor').textContent(),cursor);
+      const refreshed=page.waitForRequest(request=>new URL(request.url()).pathname==='/api/statistics/compare');
+      await statistics.locator('#statistics-filters button[type="submit"]').click();await refreshed;
+      await comparisonPlot.waitFor();
+      assert.equal(compareRequests,2);
+      await statistics.locator('#statistics-selected button').last().click();
+      assert.equal(await statistics.locator('#statistics-selected button').count(),1);
+      assert.equal(await comparison.isHidden(),true);
+      comparisonFixture=false;
+    }
     await statistics.getByRole('button',{name:'Закрыть'}).click();
     assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth),true);
 

@@ -397,3 +397,60 @@ def test_site_overlap_and_maintenance_filters(tmp_path):
         assert client.put(endpoint + "/mail", headers=headers, json={"suppress_mail": False}).status_code == 200
         assert client.delete(endpoint, headers=headers).status_code == 204
         assert client.get("/api/maintenance", params=dates).json()["items"] == []
+
+
+def test_history_coverage_clips_states_and_unions_maintenance_independent_of_page():
+    with closing(Store(":memory:", clock=lambda: 90)) as store:
+        store.save(Graph(nodes=[node()]))
+        sample(store, "down", 100)
+        sample(store, "up", 110)
+        sample(store, "error", 120)
+        with store.conn:
+            store.conn.executemany("""INSERT INTO maintenance_windows
+                (map_id,node_id,since,until,reason,suppress_mail) VALUES (1,?,?,?,'scheduled',0)""",
+                                  [(node().id, 105, 115), (node().id, 110, 125)])
+        result = store.history.query(node_id=node().id, target=node().addresses[0],
+                                     since=110, until=125, now=125, stale_after=45, limit=1)
+        assert [row["status"] for row in result["items"]] == ["error"]
+        assert result["summary"] == {"duration": 15, "states": {"error": 5, "up": 10},
+                                     "observed": 10, "maintenance": 15,
+                                     "states_during_maintenance": {"error": 5, "up": 10}}
+        earlier = store.history.query(node_id=node().id, target=node().addresses[0],
+                                       since=100, until=110, now=125, stale_after=45)
+        assert [row["status"] for row in earlier["items"]] == ["down"]
+
+
+def test_history_export_does_not_repeat_the_period_query_by_page():
+    import json
+
+    def instructions(count):
+        with closing(Store(":memory:")) as store:
+            with store.conn:
+                store.conn.executemany("""INSERT INTO history
+                    (node_id,node_name,target,status,started_at,last_at,ended_at)
+                    VALUES ('node','Node','192.0.2.1','down',?,?,?)""",
+                                       ((index, index, index + 1) for index in range(count)))
+            steps = 0
+
+            def count_batch():
+                nonlocal steps
+                steps += 1
+                return 0
+
+            store.conn.set_progress_handler(count_batch, 1000)
+            with store.history.download(since=0, until=count, now=count, stale_after=45, limit=500) as output:
+                assert len(json.load(output)["items"]) == count
+            return steps
+
+    assert instructions(4000) < instructions(2000) * 2.5
+
+
+def test_reopening_store_does_not_reuse_deleted_maintenance_identifiers(tmp_path):
+    database = tmp_path / "map.sqlite"
+    insert = """INSERT INTO maintenance_windows (map_id,node_id,since,until,reason,suppress_mail)
+        VALUES (1,'node',100,110,'scheduled',0)"""
+    with closing(Store(database)) as store, store.conn:
+        original = store.conn.execute(insert).lastrowid
+        store.conn.execute("DELETE FROM maintenance_windows WHERE id=?", (original,))
+    with closing(Store(database)) as store, store.conn:
+        assert store.conn.execute(insert).lastrowid > original

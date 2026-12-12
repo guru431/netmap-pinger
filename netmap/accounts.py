@@ -15,7 +15,7 @@ import time
 
 import bcrypt
 
-from .history import History
+from .history import History, MAP_PAUSES
 from .model import Graph
 from .store import Conflict, Store
 
@@ -29,7 +29,9 @@ PERSONAL_TARGETS = 500
 
 
 class QuotaExceeded(ValueError):
-    pass
+    def __init__(self, message, limit):
+        super().__init__(message.format(limit))
+        self.detail = {"message": message, "params": [limit]}
 
 
 def password_bytes(password: object, *, new=False) -> bytes:
@@ -79,8 +81,10 @@ def read_htpasswd_hash(path: Path, username: str) -> str:
 
 
 class Accounts:
-    def __init__(self, conn):
+    def __init__(self, conn, *, initialize=True):
         self.conn = conn
+        if not initialize:
+            return
         conn.executescript("""
             CREATE TABLE IF NOT EXISTS users (
                 id INTEGER PRIMARY KEY, username TEXT NOT NULL COLLATE NOCASE UNIQUE,
@@ -193,12 +197,12 @@ class Accounts:
             return
         maps = [*self.personal_maps(owner_id), *extra]
         if map_id is None and len(maps) + int(graph is not None) > PERSONAL_MAPS:
-            raise QuotaExceeded(f"Одному владельцу доступно до {PERSONAL_MAPS} активных личных карт")
+            raise QuotaExceeded("Одному владельцу доступно до {0} активных личных карт", PERSONAL_MAPS)
         counts = {row["id"]: self.target_count(Graph.model_validate_json(row["body"])) for row in maps}
         before = sum(counts.values())
         count = before - counts.get(map_id, 0) + (self.target_count(graph) if graph is not None else 0)
         if count > PERSONAL_TARGETS and (map_id is None or count > before):
-            raise QuotaExceeded(f"Личные карты владельца могут опрашивать до {PERSONAL_TARGETS} целей")
+            raise QuotaExceeded("Личные карты владельца могут опрашивать до {0} целей", PERSONAL_TARGETS)
 
     def archived(self, map_id):
         return self.conn.execute("SELECT 1 FROM map_archives WHERE map_id=?", (map_id,)).fetchone() is not None
@@ -217,6 +221,7 @@ class Accounts:
                 self.conn.execute("DELETE FROM map_archives WHERE map_id=?", (map_id,))
                 self.check_quota(actor["id"])
             History(self.conn, map_id).archive_changed(archived, time.time() if observed_at is None else observed_at, gap_after)
+            self.conn.execute("DELETE FROM probes WHERE map_id=?", (map_id,))
             self.audit(actor, "archive_private_map" if archived else "restore_private_map", map_id=map_id)
 
     def monitor_maps(self):
@@ -236,7 +241,7 @@ class Accounts:
     def active_map_ids(self):
         return [map_id for map_id, reason in self.monitor_maps().items() if reason is None]
 
-    def set_disabled(self, actor, user_id, disabled, transfer_to=None):
+    def set_disabled(self, actor, user_id, disabled, transfer_to=None, *, observation=None):
         with self.conn:
             self.conn.execute("BEGIN IMMEDIATE")
             user = self.conn.execute("SELECT id,admin FROM users WHERE id=?", (user_id,)).fetchone()
@@ -244,6 +249,7 @@ class Accounts:
                 raise LookupError("Аккаунт не найден")
             if user["admin"]:
                 raise ValueError("Аккаунт администратора нельзя отключить")
+            before = self.monitor_maps()
             if transfer_to is not None:
                 recipient = self.conn.execute("SELECT disabled FROM users WHERE id=?", (transfer_to,)).fetchone()
                 if not disabled or transfer_to == user_id or recipient is None or recipient["disabled"]:
@@ -261,6 +267,20 @@ class Accounts:
             self.conn.execute("UPDATE users SET disabled=? WHERE id=?", (disabled, user_id))
             if disabled:
                 self.conn.execute("DELETE FROM sessions WHERE user_id=?", (user_id,))
+            after = self.monitor_maps()
+            for map_id in before.keys() | after.keys():
+                previous, current = before.get(map_id, "owner"), after.get(map_id, "owner")
+                if (previous is None) == (current is None):
+                    continue
+                stamp = observation(map_id) if observation else None
+                if stamp is None:
+                    graph = self.conn.execute("SELECT body FROM topology WHERE id=?", (map_id,)).fetchone()
+                    settings = Graph.model_validate_json(graph[0]).settings
+                    stamp = time.time(), settings.interval * 3
+                now, gap_after = stamp
+                History(self.conn, map_id).pause_changed(current is not None, now, gap_after,
+                                                         MAP_PAUSES[current or previous])
+                self.conn.execute("DELETE FROM probes WHERE map_id=?", (map_id,))
             self.audit(actor, "disable_user" if disabled else "enable_user", subject_id=user_id)
 
     def audit(self, actor, action, *, map_id=None, subject_id=None, related_id=None, revisions=(None, None)):
@@ -271,19 +291,22 @@ class Accounts:
 
     def audit_entries(self, before=None):
         rows = self.conn.execute("""SELECT a.*, u.username AS subject_user,
-            g.name AS subject_group, r.username AS related_user
+            g.name AS subject_group, r.username AS related_user, rg.name AS related_group
             FROM admin_audit a LEFT JOIN users u ON u.id=a.subject_id
             LEFT JOIN user_groups g ON g.id=a.subject_id LEFT JOIN users r ON r.id=a.related_id
+            LEFT JOIN user_groups rg ON rg.id=a.related_id
             WHERE (? IS NULL OR a.id<?) ORDER BY a.id DESC LIMIT 100""", (before, before))
         results = []
         for raw in rows:
             row = dict(raw)
             action = row["action"]
-            user, group, related = (row.pop(key) for key in ("subject_user", "subject_group", "related_user"))
-            is_group = action.startswith(("grant_group_", "group_member_")) or action == "create_group"
+            user, group, related, related_group = (row.pop(key) for key in
+                                                     ("subject_user", "subject_group", "related_user", "related_group"))
+            is_group = action.startswith("grant_group_") or action == "create_group"
             row["subject_kind"] = ("group" if is_group else "user") if row["subject_id"] is not None else None
             row["subject_name"] = group if is_group else user
-            row["related_name"] = related
+            row["related_kind"] = ("group" if action.startswith("group_member_") else "user") if row["related_id"] is not None else None
+            row["related_name"] = related_group if row["related_kind"] == "group" else related
             results.append(row)
         return results
 

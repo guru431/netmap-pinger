@@ -8,7 +8,7 @@ from contextlib import closing
 from pathlib import Path
 
 from .history import History
-from .model import Graph
+from .model import Graph, address_bindings
 from .netwatch import Netwatch
 from .statistics import ProbeStatistics
 
@@ -57,6 +57,7 @@ class MapStore:
             if self.netwatch:
                 self.netwatch.topology_changed(previous, updated)
             self.statistics.topology_changed(previous, updated, now)
+            self.update_probe_memberships(previous, updated)
             targets = {a for n in graph.nodes if n.enabled for a in n.addresses}
             # No variable-length IN expression: address count is not tied to SQLite's parameter limit.
             obsolete = [(self.map_id, row[0]) for row in self.conn.execute(
@@ -67,8 +68,49 @@ class MapStore:
                 audit()
         return updated
 
+    def replacement_effects(self, previous, current):
+        before, after = address_bindings(previous), address_bindings(current)
+        prior_nodes = {node.id: node for node in previous.nodes}
+        next_nodes = {node.id: node for node in current.nodes}
+        removed = {}
+        for node, target in before - after:
+            removed.setdefault(target, []).append(prior_nodes[node].name)
+        bindings = [{"node": next_nodes[node].name, "target": target,
+                     "former_nodes": sorted(removed.get(target, [])), "rebind": self.statistics.has_statistics(target)}
+                    for node, target in sorted(after - before)]
+        history = []
+        for row in self.conn.execute("""SELECT node_id,node_name,target,status FROM history
+            WHERE map_id=? AND ended_at IS NULL AND status NOT IN ('paused','unmonitored','unknown')""", (self.map_id,)):
+            prior = prior_nodes.get(row["node_id"])
+            status = self.history.topology_state(next_nodes.get(row["node_id"]), row["target"],
+                                                 set(prior.addresses) if prior else set())
+            if status is not None:
+                history.append({"node": row["node_name"], "target": row["target"], "before": row["status"], "after": status})
+        alerts = []
+        if self.netwatch:
+            for node, retain in self.netwatch.topology_actions(previous, current):
+                episode = self.conn.execute("SELECT announced FROM netwatch_outages WHERE node_id=?", (node.id,)).fetchone()
+                if episode is not None:
+                    alerts.append({"node": node.name, "announced": bool(episode[0]),
+                                   "continues": bool(retain and episode[0])})
+        return {"bindings": bindings, "history": history, "netwatch": alerts}
+
+    def update_probe_memberships(self, previous, current):
+        active_before = {(node.id, target) for node in previous.nodes if node.enabled for target in node.addresses}
+        active_after = {(node.id, target) for node in current.nodes if node.enabled for target in node.addresses}
+        self.conn.executemany("DELETE FROM probe_memberships WHERE map_id=? AND node_id=? AND target=?",
+                              ((self.map_id, node, target) for node, target in active_before - active_after))
+        self.conn.executemany("INSERT INTO probe_memberships VALUES (?,?,?,?,NULL)",
+                              ((self.map_id, node, target, current.revision) for node, target in active_after - active_before))
+
+    def probe_memberships(self):
+        return {(row["node_id"], row["target"]): (row["generation"], row["observed_at"])
+                for row in self.conn.execute("SELECT * FROM probe_memberships WHERE map_id=?", (self.map_id,))}
+
     def result(self, target: str, status: str, checked_at: float,
-               rtt_ms: float | None, detail: str = "", *, nodes=(), gap_after=45):
+               rtt_ms: float | None, detail: str = "", *, nodes=None, gap_after=45):
+        if nodes is None:
+            nodes = [node for node in self.graph().nodes if node.enabled and target in node.addresses]
         with self.conn:
             saved = self.conn.execute("""INSERT INTO probes VALUES (?, ?, ?, ?, ?, ?)
                 ON CONFLICT(map_id,target) DO UPDATE SET status=excluded.status,checked_at=excluded.checked_at,
@@ -78,10 +120,12 @@ class MapStore:
             if saved:
                 self.statistics.record(target, status, checked_at, rtt_ms)
                 for node in nodes:
+                    self.conn.execute("""UPDATE probe_memberships SET observed_at=?
+                        WHERE map_id=? AND node_id=? AND target=?""", (checked_at, self.map_id, node.id, target))
                     self.history.record(node.id, node.name, target, status, checked_at, gap_after, detail)
 
     def node_results(self, nodes, statuses, checked_at: float, gap_after: float, *,
-                     netwatch_minutes: int | None = None, watch_nodes=None, observation_times=None):
+                     netwatch_minutes: int | None = None, watch_nodes=None, observation_times=None, clock_error=False):
         with self.conn:
             for node in nodes:
                 status = statuses[node.id]
@@ -91,12 +135,21 @@ class MapStore:
                         and (watch_nodes is None or node.id in watch_nodes)):
                     self.netwatch.observe(node, status, wall, gap_after,
                                           threshold_minutes=netwatch_minutes, tick=tick,
-                                          suppress_mail=self.mail_suppressed(node, wall))
+                                          suppress_mail=self.mail_suppressed(node, wall), clock_error=clock_error)
+
+    def mail_suppressed_until(self, node, wall):
+        windows = self.conn.execute("""SELECT since,until FROM maintenance_windows
+            WHERE map_id=? AND until>? AND suppress_mail=1 AND (node_id=? OR site=?) ORDER BY since""",
+                                    (self.map_id, wall, node.id, node.site))
+        end = wall
+        for since, until in windows:
+            if since > end:
+                break
+            end = max(end, until)
+        return end if end > wall else None
 
     def mail_suppressed(self, node, wall):
-        return self.conn.execute("""SELECT 1 FROM maintenance_windows
-            WHERE map_id=? AND since<=? AND until>? AND suppress_mail=1 AND (node_id=? OR site=?)
-            LIMIT 1""", (self.map_id, wall, wall, node.id, node.site)).fetchone() is not None
+        return self.mail_suppressed_until(node, wall) is not None
 
     def results(self) -> dict:
         return {row["target"]: dict(row) for row in self.conn.execute(
@@ -157,11 +210,23 @@ class Store(MapStore):
             revision INTEGER NOT NULL, created_at REAL NOT NULL, body TEXT NOT NULL
         )""")
         conn.execute("CREATE INDEX IF NOT EXISTS topology_backups_map ON topology_backups(map_id, id)")
+        old_windows = conn.execute("SELECT sql FROM sqlite_master WHERE name='maintenance_windows'").fetchone()
+        migrate_windows = old_windows is not None and "AUTOINCREMENT" not in old_windows[0].upper()
+        if migrate_windows:
+            conn.execute("ALTER TABLE maintenance_windows RENAME TO maintenance_windows_old")
         conn.execute("""CREATE TABLE IF NOT EXISTS maintenance_windows (
-            id INTEGER PRIMARY KEY, map_id INTEGER NOT NULL REFERENCES topology(id),
+            id INTEGER PRIMARY KEY AUTOINCREMENT, map_id INTEGER NOT NULL REFERENCES topology(id),
             node_id TEXT, site TEXT, since REAL NOT NULL, until REAL NOT NULL, reason TEXT NOT NULL,
-            suppress_mail INTEGER NOT NULL, CHECK(since<until), CHECK((node_id IS NULL)<>(site IS NULL))
+            suppress_mail INTEGER NOT NULL, version INTEGER NOT NULL DEFAULT 0,
+            CHECK(since<until), CHECK((node_id IS NULL)<>(site IS NULL))
         )""")
+        if migrate_windows:
+            conn.execute("INSERT INTO maintenance_windows SELECT *, 0 FROM maintenance_windows_old")
+            conn.execute("DROP TABLE maintenance_windows_old")
+            # Move past identifiers from legacy tabs, including previously deleted windows.
+            conn.execute("UPDATE sqlite_sequence SET seq=max(seq, ?) WHERE name='maintenance_windows'", (2 ** 40,))
+            conn.execute("INSERT INTO sqlite_sequence SELECT 'maintenance_windows', ? WHERE NOT EXISTS ("
+                         "SELECT 1 FROM sqlite_sequence WHERE name='maintenance_windows')", (2 ** 40,))
         conn.execute("CREATE INDEX IF NOT EXISTS maintenance_map_time ON maintenance_windows(map_id, until, since)")
         probes = {column[1] for column in conn.execute("PRAGMA table_info(probes)")}
         legacy_probes = probes and "map_id" not in probes
@@ -175,6 +240,12 @@ class Store(MapStore):
         if legacy_probes:
             conn.execute("INSERT INTO probes SELECT 1, * FROM probes_legacy")
             conn.execute("DROP TABLE probes_legacy")
+
+        conn.execute("""CREATE TABLE IF NOT EXISTS probe_memberships (
+            map_id INTEGER NOT NULL REFERENCES topology(id),
+            node_id TEXT NOT NULL, target TEXT NOT NULL, generation INTEGER NOT NULL, observed_at REAL,
+            PRIMARY KEY(map_id, node_id, target)
+        ) WITHOUT ROWID""")
 
     def for_map(self, map_id):
         return self if map_id == 1 else MapStore(self.conn, self.clock, map_id)

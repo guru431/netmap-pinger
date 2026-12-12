@@ -317,7 +317,7 @@ async def create_map(body: MapRequest, request: Request):
     try:
         map_id = request.app.state.accounts.create_map(body.name, user["id"] if body.personal else None, user)
     except QuotaExceeded as exc:
-        raise HTTPException(409, str(exc)) from None
+        raise HTTPException(409, exc.detail) from None
     request.app.state.load_policy(map_id)
     request.app.state.sync_monitors()
     return {"id": map_id}
@@ -334,7 +334,7 @@ async def archive_map(map_id: Identifier, body: ArchiveRequest, request: Request
     except LookupError as exc:
         raise HTTPException(404, str(exc)) from None
     except QuotaExceeded as exc:
-        raise HTTPException(409, str(exc)) from None
+        raise HTTPException(409, exc.detail) from None
     request.app.state.sync_monitors()
     return {"archived": body.archived}
 
@@ -370,9 +370,16 @@ async def create_group(body: NamedRequest, request: Request):
 async def account_state(user_id: Identifier, body: AccountState, request: Request):
     accounts = require_admin(request)
     try:
-        accounts.set_disabled(require_user(request), user_id, body.disabled, body.transfer_to)
+        def observation(map_id):
+            monitor = request.app.state.monitors.get(map_id)
+            return (monitor.now(), monitor.stale_after()) if monitor else (request.app.state.monitor.now(), 45)
+
+        accounts.set_disabled(require_user(request), user_id, body.disabled, body.transfer_to,
+                              observation=observation)
     except LookupError as exc:
         raise HTTPException(404, str(exc)) from None
+    except QuotaExceeded as exc:
+        raise HTTPException(409, exc.detail) from None
     except ValueError as exc:
         raise HTTPException(409, str(exc)) from None
     request.app.state.sync_monitors()

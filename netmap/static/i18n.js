@@ -8,6 +8,12 @@ function tr(source, ...values) {
   return values.length ? message.replace(/\{(\d+)\}/g, (slot, index) => values[index] ?? slot) : message;
 }
 
+function apiMessage(detail) {
+  if(typeof detail==='string')return serverMessage(detail);
+  if(typeof detail?.message==='string'&&Array.isArray(detail.params))return tr(detail.message,...detail.params);
+  return tr("Проверьте адреса и значения полей");
+}
+
 function serverMessage(value) {
   const source = String(value ?? '');
   const dns = /^DNS → ([^;]+)(?:; (.*))?$/.exec(source);

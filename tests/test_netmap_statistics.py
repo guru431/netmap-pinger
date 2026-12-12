@@ -9,7 +9,7 @@ import pytest
 
 from netmap.app import create_app
 from netmap.labels import annotate, smokeping_targets
-from netmap.model import Graph, replacement_preview
+from netmap.model import Graph, Node, replacement_preview
 from netmap.statistics import DAY, HOUR, PERIODS, ProbeStatistics
 from netmap.store import Store
 
@@ -164,3 +164,33 @@ host = 10.0.0.2
     }
     assert report["smokeping_missing"] == {"absent.example": ["wan"]}
     assert not graph.nodes[0].site
+
+
+def test_statistics_uses_the_logical_time_of_its_sqlite_snapshot(tmp_path, monkeypatch):
+    from netmap.monitor import Monitor
+
+    path = tmp_path / "map.sqlite"
+    first = Node(id="one", name="One", x=1, y=2, addresses=["192.0.2.1"])
+    second = Node(id="two", name="Two", x=2, y=3, addresses=["192.0.2.2"])
+    with closing(Store(path, clock=lambda: 90)) as writer:
+        writer.save(Graph(nodes=[first, second]))
+        for target in [first.addresses[0], second.addresses[0]]:
+            writer.result(target, "up", 100, 1)
+    original_read = Store.read_map
+    pending = iter((111, 112))
+
+    def insert_before_snapshot(database, map_id, read):
+        at = next(pending)
+        with closing(Store(path, clock=lambda: at)) as writer:
+            for target in [first.addresses[0], second.addresses[0]]:
+                writer.result(target, "up", at, 5)
+        return original_read(database, map_id, read)
+
+    monkeypatch.setattr(Monitor, "now", lambda self: 110)
+    monkeypatch.setattr(Store, "read_map", staticmethod(insert_before_snapshot))
+    with TestClient(create_app(path, monitoring=False)) as client:
+        normal = client.get("/api/statistics").json()
+        query = [("series", "one:192.0.2.1"), ("series", "two:192.0.2.2")]
+        compare = client.get("/api/statistics/compare", params=query).json()
+    assert [row["summary"]["sent"] for row in normal["items"]] == [2, 2]
+    assert [row["summary"]["sent"] for row in compare["items"]] == [3, 3]

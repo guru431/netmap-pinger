@@ -8,6 +8,8 @@ import json
 import math
 import sqlite3
 
+from .model import address_bindings
+
 MINUTE = 60
 HOUR = 60 * MINUTE
 DAY = 24 * HOUR
@@ -18,6 +20,10 @@ PERIODS = {"3h": (3 * HOUR, 5 * MINUTE), "1d": (DAY, 5 * MINUTE),
 RETENTION = {5 * MINUTE: 2 * DAY, HOUR: 32 * DAY, DAY: 367 * DAY}
 PAGE_SIZE = 8
 HISTOGRAM_SCALE = 16
+
+
+def histogram_code(value):
+    return round(math.log1p(value) * HISTOGRAM_SCALE)
 
 
 def merge_histograms(previous: str, sample: str) -> str:
@@ -118,31 +124,39 @@ class ProbeStatistics:
         ) WITHOUT ROWID""")
 
     def topology_changed(self, previous, current, now):
-        before = {(node.id, target) for node in previous.nodes for target in node.addresses}
-        after = {(node.id, target) for node in current.nodes for target in node.addresses}
+        before, after = address_bindings(previous), address_bindings(current)
         self.conn.executemany("DELETE FROM probe_bindings WHERE map_id=? AND node_id=? AND target=?",
                               ((self.map_id, node, target) for node, target in before - after))
         for node, target in after - before:
             # Empty targets have no earlier buckets to omit. Keep the start of a reassigned address.
-            existing = self.conn.execute("SELECT 1 FROM probe_statistics WHERE map_id=? AND target=? LIMIT 1",
-                                         (self.map_id, target)).fetchone()
-            if existing:
-                self.conn.execute("INSERT INTO probe_bindings VALUES (?,?,?,?)", (self.map_id, node, target, now))
+            existing = self.has_statistics(target)
+            self.conn.execute("INSERT INTO probe_bindings VALUES (?,?,?,?)",
+                              (self.map_id, node, target, now if existing else 0))
+
+    def has_statistics(self, target):
+        return self.conn.execute("SELECT 1 FROM probe_statistics WHERE map_id=? AND target=? LIMIT 1",
+                                 (self.map_id, target)).fetchone() is not None
 
     def binding_boundary(self, node_id, target):
         bound = self.conn.execute("SELECT bound_at FROM probe_bindings WHERE map_id=? AND node_id=? AND target=?",
                                   (self.map_id, node_id, target)).fetchone()
         if bound is not None:
-            return bound[0]
+            return bound[0] or None
         if not target:
             return None
         # Legacy maps infer the binding from the first active interval after another node used this address.
-        return self.conn.execute("""SELECT min(started_at) FROM history
-            WHERE map_id=:map_id AND node_id=:node_id AND target=:target AND status NOT IN ('paused','unmonitored')
-            AND started_at > (
-                SELECT min(started_at) FROM history INDEXED BY history_target_time
+        return self.conn.execute("""SELECT min(started_at) FROM history INDEXED BY history_node_time
+            WHERE map_id=:map_id AND node_id=:node_id AND target=:target
+            AND status NOT IN ('paused','unmonitored','unknown')
+            AND started_at > (SELECT min(started_at) FROM history INDEXED BY history_target_time
                 WHERE map_id=:map_id AND target=:target AND node_id<>:node_id
-            )
+                AND status NOT IN ('paused','unmonitored','unknown'))
+            AND (started_at = (SELECT min(started_at) FROM history INDEXED BY history_node_time
+                WHERE map_id=:map_id AND node_id=:node_id AND target=:target
+                AND status NOT IN ('paused','unmonitored','unknown'))
+                OR started_at >= (SELECT max(coalesce(ended_at, started_at)) FROM history INDEXED BY history_node_time
+                    WHERE map_id=:map_id AND node_id=:node_id AND target=:target
+                    AND status IN ('paused','unmonitored')))
         """, {"map_id": self.map_id, "node_id": node_id, "target": target}).fetchone()[0]
 
     def record(self, target: str, status: str, ts: float, rtt: float | None):
@@ -151,7 +165,7 @@ class ProbeStatistics:
         if not received or rtt is None or not math.isfinite(rtt) or rtt < 0:
             rtt = None
         value = rtt or 0
-        histogram = "{}" if rtt is None else '{"%d":1}' % round(math.log1p(value) * HISTOGRAM_SCALE)
+        histogram = "{}" if rtt is None else '{"%d":1}' % histogram_code(value)
         self.conn.executemany("""
             INSERT INTO probe_statistics VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
             ON CONFLICT(map_id,target,resolution,bucket) DO UPDATE SET
@@ -193,7 +207,9 @@ class ProbeStatistics:
                 points.add(row, histogram)
                 overall.add(row, histogram)
         return {"summary": overall.summary(),
-                "points": [dict(value.summary(), time=bucket) for bucket, value in buckets.items()]}
+                "points": [dict(value.summary(), time=bucket,
+                                 since=max(bucket, bound_at) if bound_at is not None else bucket,
+                                 until=min(bucket + step, until)) for bucket, value in buckets.items()]}
 
     def query(self, graph, *, period: str, now: float, node_id: str | None = None,
               target: str | None = None, site: str | None = None, channel: str | None = None,

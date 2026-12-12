@@ -16,6 +16,8 @@ let state = null, graph = null, selected = null, renderedRevision = -1, editLayo
 let view = {x:-50, y:-50, w:1400, h:1000}, drag = null, saving = false, loading = false, online = false;
 let nodeElements = new Map(), edgeElements = new Map(), listElements = new Map(), toastTimer;
 let addressElements = new Map();
+const initialAddressComments = new WeakMap(), formLocks = new WeakMap();
+let editorInstance = 0, refreshAfterWrite = false;
 let autoFit = true, diagnosticController = null;
 let serverGeneration = null, topologyEpoch = 0, localWrites = 0, selectedSite = null;
 const topologyHeaders=()=>serverGeneration?{'X-Netmap-Generation':serverGeneration}:{};
@@ -51,12 +53,58 @@ async function api(path, options = {}) {
   const response = await fetch(mapEndpoint(path), {signal:AbortSignal.timeout(8000), ...options, headers:{'X-Netmap-Request':'1', ...options.headers}});
   if (!response.ok) {
     let message = tr("Ошибка сервера ({0})", response.status);
-    try { const data = await response.json(); message = typeof data.detail === 'string' ? serverMessage(data.detail) : tr("Проверьте адреса и значения полей"); } catch (_) { /* HTTP errors without JSON */ }
+    try { const data = await response.json(); message = apiMessage(data.detail); } catch (_) { /* HTTP errors without JSON */ }
     throw Object.assign(new Error(message),{status:response.status,code:response.headers.get("X-Netmap-Error")});
   }
   return response.status===204?null:response.json();
 }
-async function change(mutator, revision = graph?.revision, importedBody = null, {errorId, onConflict, isCurrent = () => true, generation = topologyEpoch} = {}) {
+function resetEditor(dialog, form) {
+  dialog.dataset.instance=String(++editorInstance);
+  formLocks.get(form)?.();
+}
+
+function lockEditorForm(form) {
+  const controls=[...form.querySelectorAll('input,select,textarea,button:not([data-close])')]
+    .filter(control=>!control.disabled);
+  for(const control of controls)control.disabled=true;
+  const release=()=>{
+    if(formLocks.get(form)!==release)return;
+    for(const control of controls)control.disabled=false;
+    formLocks.delete(form);
+  };
+  formLocks.set(form,release);
+  return release;
+}
+
+function formSubmission(dialog, form, errorId) {
+  const instance=dialog.dataset.instance;
+  return {form,errorId,generation:Number(dialog.dataset.generation),
+    isCurrent:()=>dialog.open&&dialog.dataset.instance===instance};
+}
+
+function reconcileSavedStatus(previous, saved) {
+  if(!state)return;
+  const before=new Map(previous.nodes.map(node=>[node.id,node]));
+  const updated={};
+  for(const node of saved.nodes){
+    const old=before.get(node.id), sample=state.nodes[node.id];
+    const paused=!node.enabled||!!state.monitoring_paused;
+    if(sample&&old?.enabled===node.enabled&&JSON.stringify(old.addresses)===JSON.stringify(node.addresses)&&
+        old.allow_offline===node.allow_offline&&old.netwatch===node.netwatch){
+      updated[node.id]=sample;continue;
+    }
+    const checks=new Map((old?.enabled&&sample?.addresses||[]).map(row=>[row.target,row]));
+    const addresses=node.addresses.map(target=>paused?{target,status:'paused'}:checks.get(target)||{target,status:'unknown'});
+    const values=addresses.map(row=>row.status);
+    const status=paused?'paused':!values.length?'unmonitored':values.every(value=>value==='up')?'up':
+      values.includes('up')?'partial':values.every(value=>value==='down')?'down':
+      values.includes('stale')?'stale':values.includes('error')?'error':'unknown';
+    updated[node.id]={status,addresses};
+  }
+  state.nodes=updated;
+}
+
+async function change(mutator, revision = graph?.revision, importedBody = null, {errorId, onConflict, isCurrent = () => true, generation = topologyEpoch, form} = {}) {
   const report=message=>{
     if(!isCurrent())return;
     if(errorId)$(errorId).textContent=message;else toast(message);
@@ -70,6 +118,7 @@ async function change(mutator, revision = graph?.revision, importedBody = null, 
     return false;
   }
   saving = true;
+  const release=form?lockEditorForm(form):null;
   try {
     let path='api/map', body=importedBody;
     if(importedBody===null){
@@ -79,14 +128,20 @@ async function change(mutator, revision = graph?.revision, importedBody = null, 
     }
     const saved = await api(path, {method:'PUT', headers:{'Content-Type':'application/json',...topologyHeaders()}, body});
     localWrites++;
+    reconcileSavedStatus(graph,saved);
     graph = saved; if (state) state.graph = saved;
+    refreshAfterWrite=true;
     drawGraph(); updateState(); toast(tr("Карта сохранена")); return true;
   } catch (error) {
     if(error.code==='revision-conflict'&&onConflict){if(isCurrent())onConflict();}
     else report(error.message);
     return false;
   }
-  finally { saving = false; flushKeyboardMoves(); }
+  finally {
+    release?.();
+    saving=false;flushKeyboardMoves();
+    if(refreshAfterWrite&&!loading)void refresh();
+  }
 }
 function rawStatusFor(id) {
   const value = state?.nodes[id]?.status || 'unknown';
@@ -223,22 +278,12 @@ function redrawMapView() {
   if(typeof applyWatchIncident==='function')applyWatchIncident();
 }
 try { renderMapView(localStorage.getItem(mapViewKey) === 'diagram'); } catch { /* Use the classic view. */ }
-document.documentElement.addEventListener('netmap-font-size-change',()=>{
-  if(!diagramView||!graph)return;
-  cancelMapGesture(); redrawMapView();
-});
-diagramOrientation.addEventListener('change',()=>{
+function refitDiagram(){
   if(!diagramView||!graph)return;
   cancelMapGesture();redrawMapView();
-  if(selectedSite!==null&&!diagramOverview){
-    const group=diagramSites.find(site=>site.name===selectedSite);
-    if(group)focusDiagramSite(group);
-    else{
-      const nodes=graph.nodes.filter(node=>(node.site||'')===selectedSite);
-      if(nodes.length){view=diagramViewport(nodes);viewChanged();}
-    }
-  }
-});
+}
+document.documentElement.addEventListener('netmap-font-size-change',refitDiagram);
+diagramOrientation.addEventListener('change',refitDiagram);
 
 function edgePoints(edge, overrides = new Map(), from = graph.nodes.find(n=>n.id===edge.from_id), to = graph.nodes.find(n=>n.id===edge.to_id)) {
   if (edge.points.length >= 2) {
@@ -300,12 +345,14 @@ function drawGraph() {
   const linkPoints=[...(layout.siteLinks||[]).flatMap(link=>link.points),...(layout.siteBars||[]).flatMap(bar=>[...bar.points,...bar.bar])];
   diagramLinkBounds=linkPoints.length?[{bounds:[Math.min(...linkPoints.map(p=>p[0])),Math.min(...linkPoints.map(p=>p[1])),
     Math.max(...linkPoints.map(p=>p[0])),Math.max(...linkPoints.map(p=>p[1]))]}]:[];
-  const sitePicker=$('diagram-site'), previousSite=sitePicker.value;
+  const sitePicker=$('diagram-site');
   sitePicker.disabled=!diagramSites.length;
   const siteNames=diagramSites.map(({name})=>name).sort((a,b)=>a.localeCompare(b,uiLocale,{numeric:true}));
   sitePicker.replaceChildren(new Option(tr("Все площадки"),''),...siteNames.map(name=>new Option(name||tr("Без площадки"),`site:${name}`)));
-  sitePicker.value=previousSite;
-  if(sitePicker.selectedIndex<0)sitePicker.selectedIndex=0;
+  if(selectedSite!==null&&!graph.nodes.some(node=>(node.site||'')===selectedSite)){
+    selectedSite=null;autoFit=true;
+  }
+  sitePicker.value=diagramSites.some(site=>site.name===selectedSite)?'site:'+selectedSite:'';
   for(const bar of layout.siteBars||[])$('site-layer').append(drawDiagramSiteBar(bar));
   for(const link of layout.siteLinks||[])$('site-layer').append(drawDiagramSiteLink(link));
   for(const site of diagramSites){
@@ -349,6 +396,11 @@ function drawGraph() {
   $('map-empty').hidden = graph.nodes.length > 0 || graph.edges.length > 0;
   renderedRevision = graph.revision;
   if (first || autoFit) fit();
+  else if(diagramView&&selectedSite!==null&&!diagramOverview){
+    const group=diagramSites.find(site=>site.name===selectedSite);
+    if(group)focusDiagramSite(group);
+    else{view=diagramViewport(graph.nodes.filter(node=>(node.site||'')===selectedSite));viewChanged();}
+  }
   if (selected && !graph.nodes.some(n=>n.id===selected)) selected = null;
   for(const id of layoutSelection)if(!nodeElements.has(id))layoutSelection.delete(id);
   drawList(true); drawDetails();
@@ -389,8 +441,20 @@ function drawDetails() {
   const status = statusFor(node.id); $('detail-status').textContent = labels[rawStatusFor(node.id)]; $('detail-status').dataset.state = status;
   $('detail-offline-policy').hidden=!node.allow_offline;
   const netwatchActive=node.netwatch!==false&&node.enabled&&!node.allow_offline&&node.addresses.length>0;
-  $('detail-netwatch').textContent=!netwatchActive?tr("Netwatch выключен"):
-    state?.netwatch_ready?tr("Netwatch включён"):tr("Netwatch: почта не настроена");
+  const watch=state?.nodes[node.id]?.netwatch, event=watch?.delivery;
+  const watchParts=[!netwatchActive?tr("Netwatch выключен"):
+    state?.netwatch_ready?tr("Netwatch включён"):tr("Netwatch: почта не настроена")];
+  if(netwatchActive&&watch){
+    if(watch.started_at!==null)watchParts.push(tr("Первый отказ — {0} МСК",historyTime(watch.started_at)));
+    if(watch.remaining!==null)watchParts.push(tr("До подтверждения — {0}",historyDuration(Math.ceil(watch.remaining))));
+    if(watch.suppressed_until!==null)watchParts.push(tr("Рассылка приостановлена до {0} МСК",historyTime(watch.suppressed_until)));
+    if(event){
+      const label=event.event==='outage'?tr('Обрыв'):tr('Восстановление');
+      if(event.delivered_at!==null)watchParts.push(tr("{0}: принято SMTP в {1} МСК",label,historyTime(event.delivered_at)));
+      else if(event.pending)watchParts.push(tr("{0}: в очереди · попыток {1}",label,event.attempts));
+    }
+  }
+  $('detail-netwatch').textContent=watchParts.join(' · ');
   $('address-count').textContent = `(${node.addresses.length})`;
   const samples = new Map((state?.nodes[node.id]?.addresses || []).map(a=>[a.target,a]));
   const addressSignature=`${serverGeneration}:${graph.revision}:${selected}`;
@@ -528,6 +592,7 @@ function updateState() {
     }
   }
   drawList(); drawDetails(); updateEditorAddressStates();
+  if($('settings-dialog').open)syncTestMail();
 }
 function updateDiagramLinks() {
   if(!diagramView)return;
@@ -551,14 +616,18 @@ function selectNode(id, toggle=false, preserve=false) {
   selected=layoutSelection.has(id)?id:Array.from(layoutSelection).at(-1)||null;
   detailsOpen=!editLayout; $('sidebar').classList.remove('open'); updateListToggle();drawList();drawDetails();
   if(editLayout)nodeElements.get(selected)?.group.focus({preventScroll:true});
+  else if(state?.netwatch_ready)void refresh();
 }
 async function refresh() {
   if (loading || saving) return;
   loading=true;
+  refreshAfterWrite=false;
   const writes=localWrites;
   try {
-    const known=graph&&serverGeneration?('?'+new URLSearchParams({revision:graph.revision,generation:serverGeneration})):'';
-    const data=await api('api/state'+known);
+    const query=new URLSearchParams();
+    if(graph&&serverGeneration){query.set('revision',graph.revision);query.set('generation',serverGeneration);}
+    if(selected&&detailsOpen)query.set('selected_node',selected);
+    const data=await api('api/state'+(query.size?'?'+query:''));
     if(saving||writes!==localWrites)return;
     const generationChanged=!!serverGeneration&&!!data.generation&&data.generation!==serverGeneration;
     if(!Object.hasOwn(data,'graph')){
@@ -589,7 +658,7 @@ async function refresh() {
     if(handleSessionError(error))return;
     online=false;$('connection').classList.add('error');$('connection').textContent=tr("Нет связи с сервером. Статусы не обновляются.");updateState();
   }
-  finally {loading=false;}
+  finally {loading=false;if(refreshAfterWrite&&!saving)void refresh();}
 }
 async function refreshLoop() {
   if(passwordChanged)return;
@@ -654,8 +723,8 @@ function addAddress(target='',comment='',channel='') {
     });
     addressLabel.append(policyButton,result);
   }
-  const commentLabel=html('label','',tr("Комментарий")),note=html('input','comment-input');
-  note.value=comment;note.maxLength=1000;note.placeholder=tr("Например: WireGuard · wg0");commentLabel.append(note);
+  const commentLabel=html('label','',tr("Комментарий")),note=html('textarea','comment-input');
+  note.value=comment;note.rows=2;initialAddressComments.set(note,{original:comment,display:note.value});note.maxLength=1000;note.placeholder=tr("Например: WireGuard · wg0");commentLabel.append(note);
   const channelLabel=html('label','',tr("Канал")),channelSelect=html('select','address-channel');
   channelSelect.replaceChildren(...channelOptions(tr("Без метки")));channelSelect.value=channel;channelLabel.append(channelSelect);
   const actions=html('div','address-edit-actions');
@@ -716,10 +785,10 @@ function openNode(id=null, duplicate=false) {
   nodeEditor++;
   draftBase=(!duplicate&&node)?structuredClone(node):null;
   clearDraftReview();$('node-edit-error').textContent='';
-  const dialog=$('node-dialog');dialog.dataset.id=duplicate?'':id||'';dialog.dataset.revision=graph.revision;dialog.dataset.generation=topologyEpoch;
+  const dialog=$('node-dialog');resetEditor(dialog,$('node-form'));dialog.dataset.id=duplicate?'':id||'';dialog.dataset.revision=graph.revision;dialog.dataset.generation=topologyEpoch;
   dialog.dataset.templateId=duplicate?node.id:'';
   $('node-dialog-title').textContent=duplicate?tr("Копия узла"):node?tr("Изменить узел"):tr("Новый узел");$('node-name').value=duplicate?tr("{0} (копия)", node.name.slice(0,492)):node?.name||'';$('node-kind').value=node?.kind||'Server';
-  const focusedSite=diagramView?selectedSite??'':'';
+  const focusedSite=diagramView&&graph.nodes.some(node=>(node.site||'')===selectedSite)?selectedSite:'';
   $('site-options').replaceChildren(...siteNames().map(site=>new Option(site,site)));$('node-site').value=node?.site??focusedSite;
   $('node-addresses').replaceChildren();
   for(const target of node?.addresses||[])addAddress(target,node.address_comments?.[target]||'',node.address_channels?.[target]||'');
@@ -736,7 +805,7 @@ function updateNetwatchControl() {
 }
 function openEdge(id=null) {
   if(!graph||!canEditMap())return;
-  const dialog=$('edge-dialog'),edge=graph.edges.find(e=>e.id===id);dialog.dataset.id=id||'';dialog.dataset.revision=graph.revision;dialog.dataset.generation=topologyEpoch;
+  const dialog=$('edge-dialog'),edge=graph.edges.find(e=>e.id===id);resetEditor(dialog,$('edge-form'));dialog.dataset.id=id||'';dialog.dataset.revision=graph.revision;dialog.dataset.generation=topologyEpoch;
   const nodes=[...graph.nodes].sort((a,b)=>a.name.localeCompare(b.name,uiLocale,{sensitivity:'base',numeric:true}));
   for(const select of [$('edge-from'),$('edge-to')]) {
     const hasGeometry=(edge?.points.length||0)>=2;
@@ -757,7 +826,7 @@ function showSettingsSection(section) {
   $('directory-notices').hidden=section!=='users'&&section!=='groups';
 }
 function openSettings() {
-  const dialog=$('settings-dialog');
+  const dialog=$('settings-dialog');resetEditor(dialog,$('settings-form'));
   $('map-settings-error').textContent='';
   const edit=!!graph&&canEditMap();
   $('settings-map-tab').disabled=!edit;
@@ -767,6 +836,7 @@ function openSettings() {
   $('topology-versions').open=false;
   $('settings-name').value=graph.name;$('settings-interval').value=graph.settings.interval;$('settings-timeout').value=graph.settings.timeout;
   $('settings-netwatch-recipient').value=graph.settings.netwatch_recipient;
+  resetTestMail();
   $('settings-netwatch-minutes').value=graph.settings.netwatch_minutes;
   $('password-button').hidden=!!state?.account||!state?.password_change;
   $('settings-source').textContent=graph.source?tr("Источник: {0}", graph.source):'';$('import-notes').textContent=graph.import_notes.join('\n');dialog.showModal();
@@ -823,7 +893,9 @@ $('node-form').addEventListener('submit',async event=>{
   $('node-edit-error').textContent='';
   const addresses=[],comments=Object.create(null),channels=Object.create(null);
   for(const row of $('node-addresses').children){
-    const target=row.querySelector('.address-input').value.trim(),comment=row.querySelector('.comment-input').value.trim();
+    const target=row.querySelector('.address-input').value.trim(), field=row.querySelector('.comment-input');
+    const original=initialAddressComments.get(field);
+    const comment=field.value===original?.display?original.original:field.value.trim();
     if(!target)continue;
     const key=target.toLowerCase().replace(/\.$/,'');
     const duplicate=addresses.find(a=>a.toLowerCase().replace(/\.$/,'')===key);
@@ -870,7 +942,7 @@ $('node-form').addEventListener('submit',async event=>{
     const index=g.nodes.findIndex(n=>n.id===next.id);
     if(index<0)g.nodes.push(next);else g.nodes[index]=next;
   },draftReview?.revision??revision,null,{errorId:'node-edit-error',onConflict:()=>conflict=true,
-    isCurrent,generation:draftReview?.generation??generation});
+    form:event.currentTarget,isCurrent,generation:draftReview?.generation??generation});
   if(!isCurrent())return;
   if(saved){dialog.close();selectNode(next.id);}
   else if(conflict){
@@ -890,7 +962,7 @@ $('delete-node').addEventListener('click',async()=>{
   const editor=nodeEditor,isCurrent=()=>dialog.open&&editor===nodeEditor;
   if(confirm(tr("Удалить узел и все привязанные к нему связи?"))&&await change(g=>{
     g.nodes=g.nodes.filter(n=>n.id!==id);g.edges=g.edges.filter(e=>e.from_id!==id&&e.to_id!==id);
-  },Number(dialog.dataset.revision),null,{errorId:'node-edit-error',isCurrent,generation:Number(dialog.dataset.generation)})&&isCurrent()){
+  },Number(dialog.dataset.revision),null,{form:$('node-form'),errorId:'node-edit-error',isCurrent,generation:Number(dialog.dataset.generation)})&&isCurrent()){
     dialog.close();selected=null;drawDetails();
   }
 });
@@ -907,20 +979,25 @@ $('edge-form').addEventListener('submit',async event=>{
     }
   }
   const edge={id,from_id:from,to_id:to,label:$('edge-label').value,color:$('edge-color').value,points};
-  if(await change(g=>{const i=g.edges.findIndex(e=>e.id===id);if(i<0)g.edges.push(edge);else g.edges[i]=edge;},Number(dialog.dataset.revision),null,{errorId:'edge-edit-error',generation:Number(dialog.dataset.generation)}))dialog.close();
+  const submission=formSubmission(dialog,event.currentTarget,'edge-edit-error');
+  if(await change(g=>{const i=g.edges.findIndex(e=>e.id===id);if(i<0)g.edges.push(edge);else g.edges[i]=edge;},Number(dialog.dataset.revision),null,submission)&&submission.isCurrent())dialog.close();
 });
 $('delete-edge').addEventListener('click',async()=>{
-  const dialog=$('edge-dialog');if(confirm(tr("Удалить эту связь?"))&&await change(g=>g.edges=g.edges.filter(e=>e.id!==dialog.dataset.id),Number(dialog.dataset.revision),null,{errorId:'edge-edit-error',generation:Number(dialog.dataset.generation)}))dialog.close();
+  const dialog=$('edge-dialog'),id=dialog.dataset.id;
+  const submission=formSubmission(dialog,$('edge-form'),'edge-edit-error');
+  if(confirm(tr("Удалить эту связь?"))&&await change(g=>g.edges=g.edges.filter(e=>e.id!==id),
+      Number(dialog.dataset.revision),null,submission)&&submission.isCurrent())dialog.close();
 });
 $('settings-form').addEventListener('submit',async event=>{
   event.preventDefault();const dialog=$('settings-dialog');
+  const submission=formSubmission(dialog,event.currentTarget,'map-settings-error');
   if(await change(g=>{
     g.name=$('settings-name').value.trim();
     g.settings.interval=Number($('settings-interval').value);
     g.settings.timeout=Number($('settings-timeout').value);
     g.settings.netwatch_recipient=$('settings-netwatch-recipient').value.trim();
     g.settings.netwatch_minutes=$('settings-netwatch-minutes').valueAsNumber;
-  },Number(dialog.dataset.revision),null,{errorId:'map-settings-error',generation:Number(dialog.dataset.generation)}))dialog.close();
+  },Number(dialog.dataset.revision),null,submission)&&submission.isCurrent())dialog.close();
 });
 for(const button of settingsTabs){
   button.addEventListener('click',()=>showSettingsSection(button.dataset.settingsSection));
@@ -973,7 +1050,12 @@ function focusMapNodes(nodes){
   if(!nodes.length)return;
   if(diagramOverview)showDiagramOverview(false);
   autoFit=false;
-  if(diagramView)view=diagramViewport(nodes,[],{minWidth:260,minHeight:180});
+  if(diagramView){
+    const site=nodes[0].site||'';
+    selectedSite=nodes.every(node=>(node.site||'')===site)?site:null;
+    $('diagram-site').value=diagramSites.some(item=>item.name===selectedSite)?'site:'+site:'';
+    view=diagramViewport(nodes,[],{minWidth:260,minHeight:180});
+  }
   else{
     const xs=nodes.map(node=>node.x),ys=nodes.map(node=>node.y);
     view={x:Math.min(...xs)-250,y:Math.min(...ys)-200,w:Math.max(...xs)-Math.min(...xs)+500,h:Math.max(...ys)-Math.min(...ys)+400};
@@ -1299,6 +1381,17 @@ function drawImportPreview(preview){
   list(tr("Сведения о карте"),Object.entries(preview.metadata||{}).map(([key,{before,after}])=>
     `${metadata[key]}: ${Array.isArray(before)?before.join(' · '):before||tr("нет")} → ${Array.isArray(after)?after.join(' · '):after||tr("нет")}`));
   list(tr("Адреса, которые перестанут проверяться"),preview.stopped_targets);
+  const effects=preview.effects;
+  if(effects){
+    list(tr("Привязки адресов"),effects.bindings.filter(row=>row.rebind||row.former_nodes.length).map(row=>
+      [row.target,row.former_nodes.length?row.former_nodes.join(', ')+' → '+row.node:row.node,
+        row.rebind?tr("Статистика начнётся с новой привязки"):''].filter(Boolean).join(' · ')));
+    list(tr("Открытые интервалы истории"),effects.history.map(row=>
+      [row.node,row.target,labels[row.before]+' → '+labels[row.after]].filter(Boolean).join(' · ')));
+    list(tr("Активные события Netwatch"),effects.netwatch.map(row=>
+      row.node+' · '+(row.continues?tr("Объявленный обрыв продолжится"):
+        row.announced?tr("Отслеживание восстановления завершится"):tr("Подтверждение обрыва начнётся заново"))));
+  }
   if(!body.children.length)body.append(html('p','muted',tr("Узлы, связи и настройки карты совпадают.")));
 }
 $('import-button').addEventListener('click',()=>$('import-file').click());

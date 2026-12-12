@@ -110,6 +110,41 @@ def restore_database(backup, database, permissions):
         restored.replace(database)
 
 
+def database_contents(database):
+    with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as conn:
+        conn.execute("BEGIN")
+        tables = {name for (name,) in conn.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
+        if "map_data" in tables or not {"topology", "probes"} <= tables:
+            raise RuntimeError("Expected a complete Netmap database, including topology and probes")
+        maps = {}
+        for ident, revision, body in conn.execute("SELECT id, revision, body FROM topology ORDER BY id"):
+            graph = json.loads(body)
+            if not isinstance(graph.get("nodes"), list) or not isinstance(graph.get("edges"), list):
+                raise RuntimeError("Invalid topology in Netmap database")
+            maps[ident] = {"revision": revision, "nodes": len(graph["nodes"]), "edges": len(graph["edges"])}
+        if 1 not in maps:
+            raise RuntimeError("Complete Netmap database is missing its original map")
+        summary = {"maps": len(maps), "nodes": sum(item["nodes"] for item in maps.values()),
+                   "topologies": maps}
+        for key, table, first, last in (
+            ("history", "history", "started_at", "last_at"),
+            ("statistics", "probe_statistics", "first_at", "last_at"),
+        ):
+            parts = {}
+            if table in tables:
+                columns = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+                map_column = "map_id" if "map_id" in columns else "CAST(1 AS INTEGER)"
+                for ident, count, start, end in conn.execute(
+                        f"SELECT {map_column}, count(*), min({first}), max({last}) FROM {table} "
+                        f"GROUP BY {map_column}"):
+                    parts[ident] = {"count": count, "first_at": start, "last_at": end}
+            summary[key] = {"count": sum(item["count"] for item in parts.values()),
+                            "first_at": min((item["first_at"] for item in parts.values()), default=None),
+                            "last_at": max((item["last_at"] for item in parts.values()), default=None),
+                            "by_map": parts}
+        return summary
+
+
 def database_schema(database):
     with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as conn:
         rows = conn.execute("""SELECT type,name,tbl_name,sql FROM sqlite_schema
@@ -120,6 +155,7 @@ def database_schema(database):
 
 PREFLIGHT = """
 import importlib.metadata
+import sqlite3
 from contextlib import closing
 from pathlib import Path
 import sys
@@ -135,6 +171,11 @@ for line in (root / "netmap/requirements.txt").read_text().splitlines():
         raise SystemExit(f"Candidate dependency is not installed at the required version: {required}")
 from netmap import app
 from netmap.store import Store
+with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as source:
+    names = {row[0] for row in source.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
+    if "map_data" in names or not {"topology", "probes"} <= names or not source.execute(
+            "SELECT 1 FROM topology WHERE id=1").fetchone():
+        raise SystemExit("Expected a complete Netmap database")
 app.create_app(database)
 with closing(Store(database)) as store:
     if hasattr(app, "Accounts"):
@@ -171,8 +212,9 @@ def preflight(args, release, python, database):
     with tempfile.TemporaryDirectory() as scratch:
         directory = Path(scratch)
         copy = directory / "verify.sqlite"
-        before = database_schema(database)
         copy_database(database, copy)
+        before = database_schema(copy)
+        contents_before = database_contents(copy)
         os.chown(copy, account.pw_uid, gid)
         os.chown(directory, account.pw_uid, gid)
         suffix = command("runuser", "-u", account.pw_name, "-g", grp.getgrgid(gid).gr_name,
@@ -180,7 +222,10 @@ def preflight(args, release, python, database):
         with closing(sqlite3.connect(copy.as_uri() + "?mode=ro", uri=True)) as checked:
             check_foreign_keys(checked)
         after = database_schema(copy)
-    return {"before": before, "after": after, "guarded": suffix == b".deploying"}
+        contents_after = database_contents(copy)
+    differences = [key for key, value in contents_before.items() if contents_after[key] != value]
+    return {"before": before, "after": after, "guarded": suffix == b".deploying",
+            "contents": {"before": contents_before, "after": contents_after, "differences": differences}}
 
 
 def activate(current, release):
@@ -197,6 +242,7 @@ def verify(args, release):
     startup_deadline = started + args.startup_timeout
     cycle_deadline = started + args.first_cycle_timeout
     progress_seen = False
+    last_token = None
     last_progress = started
     last = "no health response"
     while time.monotonic() < cycle_deadline:
@@ -208,8 +254,11 @@ def verify(args, release):
             if health.get("ready") and health.get("last_completed") is not None:
                 break
             if health.get("ready"):
-                progress_seen = True
-                last_progress = time.monotonic()
+                token = health.get("progress", health.get("last_progress"))
+                if not progress_seen or (token is not None and token != last_token):
+                    progress_seen = True
+                    last_token = token
+                    last_progress = time.monotonic()
             elif last in {"ping_error", "clock_error", "stalled"} and (progress_seen or last != "stalled"):
                 raise RuntimeError(f"Collector failed first cycle: {last}")
         except (subprocess.CalledProcessError, ValueError):
@@ -271,6 +320,9 @@ def deploy(args):
         save_report(args, release, {"result": "preflight_failed", "error": str(exc)})
         raise
     report = {"schema": schema, "result": "preflight_passed"}
+    if schema.get("contents", {}).get("differences"):
+        save_report(args, release, report | {"result": "database_contents_changed"})
+        raise RuntimeError("Candidate migration changed map or measurement counts")
     incompatible = schema["before"] != schema["after"]
     if incompatible and previous is not None and not schema["guarded"]:
         save_report(args, release, report | {"result": "incompatible_without_guard"})
@@ -280,22 +332,27 @@ def deploy(args):
     guard.touch(mode=0o644, exist_ok=False)
     backup = None
     changed = False
+    stage = "stop_current"
     try:
         command("systemctl", "stop", args.service, socket_unit)
+        stage = "backup_database"
         permissions = args.database.stat()
         backup = backup_database(args.database, args.backup_dir)
         report["backup"] = backup.name
         if database_schema(backup) != schema["before"]:
             raise RuntimeError("Database schema changed during release preparation")
+        stage = "activate_candidate"
         if previous_venv is not None:
             activate(venv_link, args.venv)
         activate(current, release)
         changed = True
+        stage = "start_candidate"
         command("systemctl", "start", socket_unit, args.service)
+        stage = "verify_candidate"
         verify(args, release)
         report["result"] = "active"
-    except BaseException:
-        report["result"] = "rollback_failed"
+    except BaseException as exc:
+        report.update(result="rollback_failed", failed_stage=stage, error=str(exc) or type(exc).__name__)
         try:
             command("systemctl", "stop", args.service, socket_unit)
             if changed:
@@ -381,6 +438,8 @@ def main():
             report = {"backup": args.rehearse.name, "result": "rehearsal_failed"}
             try:
                 report["schema"] = preflight(args, release, python, args.rehearse.resolve(strict=True))
+                if report["schema"].get("contents", {}).get("differences"):
+                    raise RuntimeError("Restored maps or measurements differ after migration")
                 report["result"] = "rehearsed"
             except Exception as exc:
                 report["error"] = str(exc)

@@ -18,22 +18,27 @@ from .store import Store
 
 
 def sections(text: str) -> dict[str, dict]:
-    data, current, nested = {}, None, None
-    duplicates = set()
-    for line in text.splitlines():
+    data, section, nested = {}, None, None
+    for number, line in enumerate(text.splitlines(), 1):
         if match := re.fullmatch(r"\[([^]]+)\]", line):
-            key = match[1]
-            if key in data and re.fullmatch(r"(?:Device|Line)\d+", key):
-                duplicates.add(key)
-            current = data.setdefault(key, {})
+            section = match[1]
+            if section in data:
+                raise ValueError(f"Повторяющиеся секции Friendly Pinger: {section}, строка {number}")
+            data[section] = {}
             nested = None
-        elif current is not None and (match := re.fullmatch(r"\s+\[([^]]+)\]", line)):
-            nested = current.setdefault(match[1], {})
-        elif current is not None and "=" in line:
+        elif section is not None and (match := re.fullmatch(r"\s+\[([^]]+)\]", line)):
+            nested = match[1]
+            if nested in data[section]:
+                raise ValueError(f"{section}: повтор или конфликт поля {nested}, строка {number}")
+            data[section][nested] = {}
+        elif section is not None and "=" in line:
             key, value = line.strip().split("=", 1)
-            (nested if nested is not None and line.startswith("  ") else current)[key] = value
-    if duplicates:
-        raise ValueError("Повторяющиеся секции Friendly Pinger: " + ", ".join(sorted(duplicates)))
+            use_nested = nested is not None and line.startswith(("  ", "\t\t"))
+            fields = data[section][nested] if use_nested else data[section]
+            if key in fields:
+                location = f"{section}/{nested}" if use_nested else section
+                raise ValueError(f"{location}: повтор или конфликт поля {key}, строка {number}")
+            fields[key] = value
     return data
 
 
@@ -68,18 +73,21 @@ def convert(bundle: dict) -> Graph:
         if isinstance(label, dict):
             try:
                 count = int(label.get("Count", 0))
-                if count < 0 or count > len(label):
+                if count < 0 or count > len(label) or any(f"Item{i}" not in label for i in range(count)):
                     raise ValueError("Count exceeds the available label fields")
-                lines = [label.get(f"Item{i}", "") for i in range(count)]
+                lines = [label[f"Item{i}"] for i in range(count)]
             except ValueError:
-                notes.append(f"{key}: некорректный Count в Name; имя заменено адресом устройства.")
+                notes.append(f"{key}: некорректный Count или отсутствует Item в Name; имя заменено адресом устройства.")
                 lines = []
         else:
             lines = [label]
         primary = value.get("Address", "").strip()
         extra = re.split(r"[;\s,]+", value.get("Addresses", "").strip())
         targets = [v for v in [primary, *extra] if v]
-        name = (lines[0] if lines else primary or key).replace("%Address", primary)
+        name = lines[0].replace("%Address", primary) if lines else ""
+        if lines and not name:
+            notes.append(f"{key}: пустая подпись Name; имя заменено адресом или идентификатором устройства.")
+        name = name or primary or key
         ident = "fp-" + value["ID"]
         kind = device_type.get("Name", "computer")
         nodes.append(Node(id=ident, name=name or key, addresses=targets,

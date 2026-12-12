@@ -30,7 +30,7 @@
 .address-editor{display:flex;align-items:flex-start;gap:7px;padding:7px 0;border-bottom:1px solid var(--border)}
 .address-fields{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.3fr);gap:8px;flex:1;min-width:0}
 .address-fields label{margin:0;font-weight:400;font-size:calc(11px * var(--font-scale, 1));color:var(--muted)}
-.address-fields input{margin-top:4px;font-size:calc(12px * var(--font-scale, 1))}
+.address-fields input,.address-fields textarea{margin-top:4px;font-size:calc(12px * var(--font-scale, 1))}
 .address-input-line{display:flex;align-items:center;gap:6px;margin-top:4px}
 .address-input-line .address-input{margin-top:0;flex:1;min-width:0;width:0}
 .editor-address-state{display:inline-flex;align-items:center;gap:4px;width:76px;flex-shrink:0;font-size:calc(10px * var(--font-scale, 1));line-height:1.3;color:var(--muted)}
@@ -57,6 +57,10 @@
   .address-actions button,.detail-actions button,.address-edit-actions button,#add-address{min-height:44px}
   .address-edit-actions{flex-direction:column}.address-edit-actions button{min-width:38px}
   .address-fields{grid-template-columns:minmax(0,1fr);gap:6px}
+}
+@media(max-height:500px){
+  .sidebar{overflow-y:auto}
+  .sidebar .node-list{flex:1 0 auto;overflow:visible}
 }
 @media(max-width:380px){.brand-mark{display:none}.top-actions button{padding:4px 6px;font-size:calc(10px * var(--font-scale, 1))}.summary-item{font-size:calc(9px * var(--font-scale, 1));gap:3px}}
 .detail-actions{flex-wrap:wrap}

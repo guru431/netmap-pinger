@@ -136,6 +136,7 @@
         <button id="first-map" class="primary" data-i18n>Создать личную карту</button>
       </div>
       <p id="incident-context" class="incident-context" role="status" hidden></p>
+      <p id="watch-index-status" class="incident-context" role="status" hidden></p>
       <div class="map-footer"><span class="connection-bar" id="connection" role="status" data-i18n>Подключение к мониторингу…</span><span class="status-legend"><i class="dot up"></i> <span data-i18n>Доступен</span> <i class="dot partial"></i> <span data-i18n>Частично</span> <i class="dot down"></i> <span data-i18n>Недоступен</span> <i class="dot stale" title="Нет свежих данных, мониторинг приостановлен или недоступность узла допускается" data-i18n-attrs="title"></i> <span data-i18n>Нет данных / допустимо</span></span><div><button id="statistics-button" class="text-button" data-i18n>Статистика</button><button id="history-button" class="text-button" data-i18n>История обрывов</button><button id="poll-now" class="text-button" data-i18n>Опросить сейчас</button></div></div>
     </section>
     <aside class="detail-panel" id="details" aria-label="Сведения об узле" hidden data-i18n-attrs="aria-label">
@@ -170,6 +171,7 @@
       <button id="statistics-compare" type="button" disabled data-i18n>Сравнить адреса</button>
       <button id="statistics-clear-comparison" type="button" hidden data-i18n>Сбросить выбор</button>
     </div>
+    <ul id="statistics-selected" class="access-list" hidden></ul>
     <div id="statistics-comparison" hidden></div>
     <div id="statistics-results"></div>
     <div class="statistics-pagination" id="statistics-pagination" hidden><button id="statistics-previous" data-i18n>Назад</button><span id="statistics-page"></span><button id="statistics-next" data-i18n>Далее</button></div>
@@ -251,6 +253,7 @@
       <p id="maintenance-status" class="muted" role="status" hidden></p>
     </details>
     <p id="history-summary" class="muted" role="status" tabindex="-1"></p>
+    <div id="history-coverage"></div>
     <p class="muted history-help" data-i18n>Начало и смена состояния датируются первой соответствующей проверкой. Перед пропуском измерений указано время последнего замера. Серые промежутки показывают пробелы в наблюдении.</p>
     <svg id="history-timeline" viewBox="0 0 1000 42" role="img" aria-label="Шкала доступности за выбранный период" hidden data-i18n-attrs="aria-label"></svg>
     <div class="history-table-wrap"><table class="history-table"><thead><tr><th data-i18n>Узел</th><th data-i18n>IP / имя</th><th data-i18n>Состояние</th><th data-i18n>Начало, МСК</th><th data-i18n>Конец, МСК</th><th data-i18n>Полная длительность</th></tr></thead><tbody id="history-rows"></tbody></table></div>

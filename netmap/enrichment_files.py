@@ -9,6 +9,16 @@ import stat
 import tempfile
 
 
+from .model import Graph
+
+
+def read_graph(parser, path: Path) -> Graph:
+    try:
+        return Graph.model_validate_json(path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError) as exc:
+        parser.error(f"{path}: {exc}")
+
+
 def distinct_paths(parser, *paths: Path):
     resolved = [path.resolve() for path in paths]
     for left, right in itertools.combinations(resolved, 2):

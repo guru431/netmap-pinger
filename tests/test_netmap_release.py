@@ -120,12 +120,17 @@ def test_verify_waits_for_progress_and_checks_first_completed_cycle(tmp_path, mo
     def command(*args):
         if args[-1].endswith("/api/health"):
             return json.dumps({"ready": tick[0] > 0, "last_completed": 1 if tick[0] >= 90 else None,
-                               "status": "ready" if tick[0] > 0 else "starting"}).encode()
+                               "status": "ready" if tick[0] > 0 else "starting", "progress": tick[0]}).encode()
         return b"fixture" if args[0] == "curl" else b"123"
 
     monkeypatch.setattr(release, "command", command)
     release.verify(args, tmp_path)
     assert tick[0] == 90
+    tick[0] = 0
+    monkeypatch.setattr(release, "command", lambda *args: b'{"ready":true,"status":"ready","progress":1}')
+    with pytest.raises(RuntimeError, match="stopped reporting progress"):
+        release.verify(args, tmp_path)
+    assert tick[0] == 60
     monkeypatch.setattr(release, "command", lambda *args: b'{"ready":false,"status":"ping_error"}')
     with pytest.raises(RuntimeError, match="ping_error"):
         release.verify(args, tmp_path)
@@ -244,3 +249,27 @@ def test_same_schema_rollback_checks_legacy_topology_reader(deployment, monkeypa
     saved, = args.backup_dir.glob("netmap-failed-candidate-*.sqlite")
     with closing(sqlite3.connect(saved)) as conn:
         assert conn.execute("SELECT revision FROM state").fetchone()[0] == 43
+
+
+def test_complete_database_summary_rejects_empty_and_single_map_archives(tmp_path):
+    import sqlite3
+    from contextlib import closing
+    from netmap.model import Graph, Node
+    from netmap.store import Store
+
+    database = tmp_path / "fixture.sqlite"
+    with closing(sqlite3.connect(database)) as conn:
+        with pytest.raises(RuntimeError, match="complete Netmap database"):
+            release.database_contents(database)
+        conn.execute("CREATE TABLE map_data (version, map_id, graph)")
+        with pytest.raises(RuntimeError, match="complete Netmap database"):
+            release.database_contents(database)
+        conn.execute("DROP TABLE map_data")
+    with closing(Store(database, clock=lambda: 100)) as store:
+        node = Node(id="one", name="One", x=1, y=1, addresses=["192.0.2.1"])
+        store.save(Graph(nodes=[node]))
+        store.result(node.addresses[0], "up", 101, 2)
+    result = release.database_contents(database)
+    assert (result["maps"], result["nodes"], result["history"]["count"]) == (1, 1, 1)
+    assert result["statistics"]["count"] == 3 and result["statistics"]["last_at"] == 101
+    assert "192.0.2.1" not in repr(result)

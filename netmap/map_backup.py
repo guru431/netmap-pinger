@@ -5,17 +5,18 @@ import argparse
 from contextlib import closing
 import json
 import math
+import time
 from pathlib import Path
 import sqlite3
 import tempfile
 
 from .accounts import Accounts
-from .history import STATES
+from .history import History, MAP_PAUSES, STATES
 from .model import Graph, address
-from .statistics import RETENTION
+from .statistics import HISTOGRAM_SCALE, RETENTION, histogram_code
 from .store import Store
 
-VERSION = 1
+VERSION = 2
 HISTORY = ("id", "map_id", "node_id", "node_name", "target", "status", "started_at",
            "last_at", "ended_at", "initial", "detail")
 DETAIL = ("history_id", "observed_at", "detail")
@@ -34,7 +35,7 @@ def select(conn, table, columns):
     return conn.execute(f"SELECT {','.join(columns)} FROM {table}")
 
 
-def export_backup(database, map_id, output):
+def export_backup(database, map_id, output, *, clock=time.time):
     if output.exists():
         raise FileExistsError(output)
     with closing(read_only(database)) as source, tempfile.TemporaryDirectory(dir=output.parent) as scratch:
@@ -46,8 +47,8 @@ def export_backup(database, map_id, output):
         graph.settings.netwatch_recipient = ""
         staged = Path(scratch) / "map.sqlite"
         with closing(sqlite3.connect(staged)) as archive, archive:
-            archive.execute("CREATE TABLE map_data (version, map_id, graph)")
-            archive.execute("INSERT INTO map_data VALUES (?,?,?)", (VERSION, map_id, graph.model_dump_json()))
+            archive.execute("CREATE TABLE map_data (version, map_id, graph, captured_at)")
+            archive.execute("INSERT INTO map_data VALUES (?,?,?,?)", (VERSION, map_id, graph.model_dump_json(), clock()))
             has_bindings = source.execute("SELECT 1 FROM sqlite_schema WHERE name='probe_bindings'").fetchone()
             bindings = source.execute("""SELECT node_id,target,bound_at FROM probe_bindings
                 WHERE map_id=?""", (map_id,)).fetchall() if has_bindings else []
@@ -119,7 +120,7 @@ def restore_statistics(archive, conn, source_id, map_id):
             raise ValueError("Invalid ICMP statistics bucket")
         histogram = json.loads(packed)
         if (not isinstance(histogram, dict)
-                or any(not code.isascii() or not code.isdigit() or len(code) > 5 or int(code) > 11356
+                or any(not code.isascii() or not code.isdigit() or len(code) > 5 or int(code) > 11356 or str(int(code)) != code
                        or type(count) is not int or count <= 0 for code, count in histogram.items())
                 or sum(histogram.values()) > received
                 or (histogram and (not number(lo) or not number(hi) or not 0 <= lo <= hi))
@@ -127,6 +128,21 @@ def restore_statistics(archive, conn, source_id, map_id):
             raise ValueError("Invalid ICMP latency histogram")
         count = sum(histogram.values())
         if count:
+            codes = sorted((int(code), amount) for code, amount in histogram.items())
+            if codes[0][0] != histogram_code(lo) or codes[-1][0] != histogram_code(hi):
+                raise ValueError("ICMP latency histogram disagrees with the observed range")
+            # Bound moments using the quantized bucket ranges, intersected with extrema.
+            boundaries = [(max(lo, math.expm1((code - .5) / HISTOGRAM_SCALE)) if code else lo,
+                           min(hi, math.expm1((code + .5) / HISTOGRAM_SCALE)), amount)
+                          for code, amount in codes]
+            low_total = sum(left * amount for left, _, amount in boundaries)
+            high_total = sum(right * amount for _, right, amount in boundaries)
+            low_squares = sum(left * left * amount for left, _, amount in boundaries)
+            high_squares = sum(right * right * amount for _, right, amount in boundaries)
+            if any(not low <= value <= high and not math.isclose(value, low, rel_tol=1e-8)
+                   and not math.isclose(value, high, rel_tol=1e-8)
+                   for value, low, high in ((total, low_total, high_total), (squares, low_squares, high_squares))):
+                raise ValueError("ICMP latency sums disagree with the histogram")
             mean = total / count
             mean_square = squares / count
             # Normalize the comparisons to the observed range to allow for floating-point sums.
@@ -144,35 +160,62 @@ def restore_statistics(archive, conn, source_id, map_id):
         conn.execute("INSERT INTO probe_statistics VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)", (map_id, *tuple(row)[1:]))
 
 
+def destination_owner(conn, username):
+    tables = {row["name"] for row in conn.execute("PRAGMA main.table_list") if row["type"] == "table"}
+    if ("map_data" in tables or conn.execute("PRAGMA user_version").fetchone()[0] != 0
+            or not {"topology", "probes", "history", "history_detail", "probe_statistics", "probe_bindings",
+                    "users", "map_owners", "map_archives", "map_probe_policy", "personal_probe_defaults"} <= tables):
+        raise ValueError("Destination must be an initialized Netmap database with the current schema")
+    owner = Accounts(conn, initialize=False).user(username)
+    if owner is None or owner["disabled"]:
+        raise ValueError("Choose an existing active owner")
+    return owner
+
+
 def restore_archive(database, archive, username):
     tables = {row["name"] for row in archive.execute("PRAGMA main.table_list") if row["type"] == "table"}
     if not {"map_data", "history", "history_detail", "probe_statistics"} <= tables:
         raise ValueError("Not a map backup")
     header, = select(archive, "map_data", ("version", "map_id", "graph")).fetchmany(2)
     version, source_id, raw_graph = tuple(header)
-    if version != VERSION or type(source_id) is not int or source_id <= 0:
+    if version not in (1, VERSION) or type(source_id) is not int or source_id <= 0:
         raise ValueError("Unsupported map backup version")
+    captured_at = archive.execute("SELECT captured_at FROM map_data").fetchone()[0] if version == VERSION else None
+    if version == VERSION and not number(captured_at):
+        raise ValueError("Invalid map backup snapshot time")
     graph = Graph.model_validate_json(raw_graph)
     revision = graph.revision
     graph.revision = 0
     graph.settings.netwatch_recipient = ""
-    with closing(Store(database)) as store:
-        accounts = Accounts(store.conn)
-        with store.conn:
-            store.conn.execute("BEGIN IMMEDIATE")
-            owner = accounts.user(username)
-            if owner is None or owner["disabled"]:
-                raise ValueError("Choose an existing active owner")
-            map_id = accounts.insert_map(graph, owner["id"])
-            store.conn.execute("INSERT INTO map_archives VALUES (?)", (map_id,))
-            restore_history(archive, store.conn, source_id, map_id)
-            restore_statistics(archive, store.conn, source_id, map_id)
+    with closing(read_only(Path(database))) as conn:
+        destination_owner(conn, username)
+    destination = Path(database).resolve(strict=True).as_uri() + "?mode=rw"
+    with closing(sqlite3.connect(destination, uri=True)) as conn:
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys=ON")
+        with conn:
+            conn.execute("BEGIN IMMEDIATE")
+            owner = destination_owner(conn, username)
+            map_id = Accounts(conn, initialize=False).insert_map(graph, owner["id"])
+            conn.execute("INSERT INTO map_archives VALUES (?)", (map_id,))
+            restore_history(archive, conn, source_id, map_id)
+            restore_statistics(archive, conn, source_id, map_id)
             if "probe_bindings" in tables:
                 addresses = {(node.id, target) for node in graph.nodes for target in node.addresses}
                 for node_id, target, bound_at in select(archive, "probe_bindings", ("node_id", "target", "bound_at")):
                     if (node_id, target) not in addresses or not number(bound_at):
                         raise ValueError("Invalid address binding")
-                    store.conn.execute("INSERT INTO probe_bindings VALUES (?,?,?,?)", (map_id, node_id, target, bound_at))
+                    conn.execute("INSERT INTO probe_bindings VALUES (?,?,?,?)", (map_id, node_id, target, bound_at))
+            last = conn.execute("SELECT max(last_at) FROM history WHERE map_id=?", (map_id,)).fetchone()[0]
+            if last is not None:
+                pause_at = max(last, captured_at) if captured_at is not None else last
+                history = History(conn, map_id)
+                for row in conn.execute("SELECT * FROM history WHERE map_id=? AND ended_at IS NULL", (map_id,)).fetchall():
+                    if row["status"] in {"paused", "unmonitored"}:
+                        continue
+                    conn.execute("UPDATE history SET ended_at=last_at WHERE id=?", (row["id"],))
+                    history._insert(row["node_id"], row["node_name"], row["target"], "paused",
+                                    pause_at, pause_at, None, False, MAP_PAUSES["archived"])
     return map_id, source_id, revision
 
 
@@ -194,7 +237,8 @@ def verify_backup(input_file):
             graph = Graph.model_validate_json(verified.execute(
                 "SELECT body FROM topology WHERE id=?", (map_id,)).fetchone()[0])
             history = verified.execute("""SELECT count(*), min(started_at), max(last_at)
-                FROM history WHERE map_id=?""", (map_id,)).fetchone()
+                FROM history WHERE map_id=? AND (status<>'paused' OR detail<>?)""",
+                                       (map_id, MAP_PAUSES["archived"])).fetchone()
             statistics = verified.execute("""SELECT count(*), min(first_at), max(last_at)
                 FROM probe_statistics WHERE map_id=?""", (map_id,)).fetchone()
             return {"verified": True, "name": graph.name, "source_map_id": source_id,

@@ -191,6 +191,10 @@ class Graph(StrictModel):
         return self
 
 
+def address_bindings(graph: Graph):
+    return {(node.id, target) for node in graph.nodes for target in node.addresses}
+
+
 def replacement_preview(current: Graph, proposed: Graph) -> dict:
     def changes(before, after, describe, geometry=False):
         added = [describe(after[id_], proposed) for id_ in after.keys() - before.keys()]
