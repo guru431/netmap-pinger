@@ -2,6 +2,7 @@ import json
 from pathlib import Path
 import sqlite3
 import subprocess
+import sys
 from contextlib import closing
 from types import SimpleNamespace
 
@@ -91,6 +92,39 @@ def test_dependency_failure_does_not_stop_service(deployment, monkeypatch):
     with pytest.raises(RuntimeError, match="dependency"):
         release.deploy(args)
     assert current.resolve() == previous
+
+
+def test_preflight_passes_wal_sidecars_to_service_user(deployment, monkeypatch):
+    args, _, _, candidate = deployment
+    account = SimpleNamespace(pw_name="netmap", pw_uid=1001, pw_gid=1002)
+    group = SimpleNamespace(gr_name="netmap", gr_gid=1002)
+    monkeypatch.setitem(sys.modules, "pwd", SimpleNamespace(getpwnam=lambda _: account))
+    monkeypatch.setitem(sys.modules, "grp", SimpleNamespace(getgrnam=lambda _: group, getgrgid=lambda _: group))
+    owners = {}
+    monkeypatch.setattr(release.os, "chown", lambda path, uid, gid: owners.update({path: (uid, gid)}), raising=False)
+    sidecars = []
+
+    def contents(copy):
+        if not sidecars:
+            sidecars.extend(release.database_files(copy)[1:3])
+            for path in sidecars:
+                path.touch()
+        return {"maps": 1}
+
+    def command(*argv):
+        if argv[0] == "systemctl":
+            return b"netmap"
+        assert argv[0] == "runuser"
+        copy = Path(argv[-1])
+        assert owners == dict.fromkeys([copy.parent, copy, *sidecars], (1001, 1002))
+        for path in sidecars:
+            path.unlink()
+        return b".deploying"
+
+    monkeypatch.setattr(release, "database_contents", contents)
+    monkeypatch.setattr(release, "command", command)
+    result = release.preflight(args, candidate, Path("python"), args.database)
+    assert result["guarded"] and result["contents"]["differences"] == []
 
 
 def test_release_guard_must_match_the_service_database(tmp_path, monkeypatch):

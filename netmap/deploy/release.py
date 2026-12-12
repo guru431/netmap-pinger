@@ -215,7 +215,10 @@ def preflight(args, release, python, database):
         copy_database(database, copy)
         before = database_schema(copy)
         contents_before = database_contents(copy)
-        os.chown(copy, account.pw_uid, gid)
+        # A read-only connection can create WAL sidecars under the release user.
+        for file in database_files(copy):
+            if file.exists():
+                os.chown(file, account.pw_uid, gid)
         os.chown(directory, account.pw_uid, gid)
         suffix = command("runuser", "-u", account.pw_name, "-g", grp.getgrgid(gid).gr_name,
                          "--", str(python), "-I", "-B", "-c", PREFLIGHT, str(release), str(copy))
