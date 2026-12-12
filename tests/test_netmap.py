@@ -55,8 +55,11 @@ def test_password_change_requires_https_origin_and_current_password(tmp_path, mo
         assert client.post('http://testserver/api/password', headers={**headers, 'Origin': 'http://testserver'},
                            json=body).status_code == 403
         assert client.post('/api/password', headers={'Origin': 'https://testserver'}, json=body).status_code == 403
-        for invalid in ('short', 'x' * 73, 'x' * 12 + '\n', 'я' * 37, body['current']):
-            response = client.post('/api/password', headers=headers, json={**body, 'replacement': invalid})
+        invalid_bodies = [{'current': body['current']}]
+        invalid_bodies.extend(body | {'replacement': invalid}
+                              for invalid in (None, 42, [], 'short', 'x' * 73, 'x' * 12 + '\n', 'я' * 37, body['current']))
+        for invalid in invalid_bodies:
+            response = client.post('/api/password', headers=headers, json=invalid)
             assert response.status_code == 400
             assert 'old-test-password' not in response.text
         assert not calls
@@ -468,6 +471,7 @@ def test_streamed_json_limit_and_proxy_prefix(tmp_path):
             response = client.request(method, "/netmap" + path, content=iter([b" " * 700, b" " * 700]),
                                       headers={"X-Netmap-Request": "1", "Content-Type": "application/json"})
             assert response.status_code == 413
+            assert response.json()["detail"] == "Размер запроса превышает допустимый объём"
         assert client.get("/netmap/api/state").json()["graph"]["revision"] == 0
 
 

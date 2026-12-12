@@ -8,6 +8,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from netmap.app import create_app
+from netmap.history import History
 from netmap.inventory import enrich
 from netmap.model import Graph, Node
 from netmap.monitor import Monitor
@@ -189,6 +190,21 @@ def test_old_database_migrates_without_changing_topology_or_fabricating_history(
         assert store.history.since() == 300
     finally:
         store.close()
+
+
+def test_history_rejects_invalid_periods_before_querying(tmp_path, monkeypatch):
+    def unexpected_query(*args, **kwargs):
+        raise AssertionError("Invalid period reached the history reader")
+
+    monkeypatch.setattr(History, "read_database", unexpected_query)
+    with TestClient(create_app(tmp_path / "map.sqlite", monitoring=False)) as client:
+        for path, options in (("/api/history", {}), ("/api/history", {"download": "true"}),
+                              ("/api/history/sites", {}), ("/api/maintenance", {})):
+            for since, until in (("NaN", "100"), ("0", "NaN"), ("-Infinity", "100"),
+                                 ("0", "Infinity"), ("101", "100"), ("100", "100")):
+                response = client.get(path, params=options | {"since": since, "until": until})
+                assert response.status_code == (422 if path == "/api/maintenance" else 400)
+                assert response.json()["detail"] == "Начало периода должно быть раньше конца"
 
 
 def test_history_api_filters_time_node_target_and_pages_without_duplicates(tmp_path):

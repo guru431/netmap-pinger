@@ -512,6 +512,41 @@ def test_policy_preview_and_conditional_state_keep_map_permissions(managed_db):
         assert client.get("/api/state", params=params, headers=viewer).status_code == 404
 
 
+def test_shared_policy_preview_reads_topology_without_monitor(managed_db):
+    app = create_app(managed_db, monitoring=False)
+    with TestClient(app, base_url="https://testserver") as client:
+        admin = sign_in(client, "admin")
+        map_id = client.post("/api/maps", headers=admin, json={"name": "Shared", "personal": False}).json()["id"]
+        graph = client.get("/api/export?map_id=1", headers=admin).json()
+        graph["revision"] = 0
+        assert client.put(f"/api/map?map_id={map_id}", headers=admin, json=graph).status_code == 200
+        endpoint = f"/api/admin/maps/{map_id}/probe-policy"
+        revision = client.get(endpoint, headers=admin).json()["revision"]
+        app.state.monitors.pop(map_id)
+        response = client.post(endpoint + "/preview", headers=admin, json={"networks": [], "revision": revision})
+        assert response.status_code == 200
+        assert response.json() == {"enabled": 0, "disabled": 1, "dns": 0, "revision": revision}
+
+
+def test_body_limit_responds_to_streamed_password_request(tmp_path, monkeypatch):
+    monkeypatch.setenv("NETMAP_PASSWORD_FILE", str(tmp_path / "netmap.htpasswd"))
+    app = create_app(tmp_path / "map.sqlite", monitoring=False, body_limit=1024)
+
+    async def chunks():
+        yield b" " * 700
+        yield b" " * 700
+
+    async def scenario():
+        async with app.router.lifespan_context(app):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="https://testserver") as client:
+                response = await client.post("/api/password", content=chunks(),
+                                             headers=REQUEST | {"Content-Type": "application/json"})
+                assert response.status_code == 413
+                assert response.json()["detail"] == "Размер запроса превышает допустимый объём"
+
+    asyncio.run(scenario())
+
+
 def test_previous_topology_is_retained_and_previewed_without_old_settings(managed_db):
     with TestClient(create_app(managed_db, monitoring=False), base_url="https://testserver") as client:
         admin = sign_in(client, "admin")

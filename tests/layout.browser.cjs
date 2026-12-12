@@ -52,6 +52,7 @@ async function check(browserType, mobile=false) {
     });
     const errors=[];page.on('pageerror',error=>errors.push(error.message));
     let stored=fixture(),writes=0,rejectSave=false,diagnosticCalls=0,statisticsQuery;
+    let partialAddress=false,stateUnavailable=false;
     const awaitingProbe=new Set();
     let availableWatch=null,watchRequests=0,remoteRevisions=0,heldSave=null;
     const historyQueries=[];
@@ -60,6 +61,7 @@ async function check(browserType, mobile=false) {
     const directory={users:[{id:1,username:'fixture-admin',admin:true}],groups:[],members:[]};
     const maps=[{id:1,name:'Initial map',personal:false,access:'edit'},{id:2,name:'Shared map',personal:false,access:'edit'}];
     const grants=new Map();
+    const policyPreviews=[];
     const assets=new Map(await Promise.all((await fs.readdir(staticRoot,{recursive:true}))
       .filter(file=>/\.(?:js|css|html|webmanifest)$/.test(file))
       .map(async file=>[file.replaceAll(path.sep,'/'),await fs.readFile(path.join(staticRoot,file))])));
@@ -74,13 +76,15 @@ async function check(browserType, mobile=false) {
     await page.route('https://netmap.test/**',async route=>{
       const url=new URL(route.request().url()),name=url.pathname;
       if(name==='/api/state'){
+        if(stateUnavailable)return route.fulfill({status:503,body:'Fixture outage'});
         const map=account&&maps.find(map=>map.id===Number(url.searchParams.get('map_id')||1));
         const nodes=Object.fromEntries(stored.nodes.map(node=>{
           const status=!node.enabled?'paused':!node.addresses.length?'unmonitored':
             node.addresses.every(target=>awaitingProbe.has(node.id+':'+target))?'unknown':
             ({b:'down',c:node.addresses.includes('broken.example')?'error':node.addresses.length>1?'partial':'up',d:'stale'})[node.id]||'up';
           const addresses=node.addresses.map((target,i)=>{
-            const sample=awaitingProbe.has(node.id+':'+target)&&node.enabled?'unknown':status==='partial'?(i===0?'up':'down'):status;
+            const sample=partialAddress&&node.id==='c'&&i===0?'partial':
+              awaitingProbe.has(node.id+':'+target)&&node.enabled?'unknown':status==='partial'?(i===0?'up':'down'):status;
             return {target,status:sample,checked_at:['paused','unknown'].includes(sample)?null:sample==='stale'?40:100,rtt_ms:sample==='up'?1:null};
           });
           return [node.id,{status,addresses}];
@@ -101,6 +105,14 @@ async function check(browserType, mobile=false) {
         return route.fulfill({json:map});
       }
       if(name==='/api/admin/directory')return route.fulfill({json:directory});
+      if(name==='/api/admin/probe-maps')return route.fulfill({json:{maps:maps.map(map=>({...map,owner:null}))}});
+      if(['/api/admin/maps/2/probe-policy','/api/admin/personal-probe-policy'].includes(name)){
+        return route.fulfill({json:{networks:null,revision:0}});
+      }
+      if(name.endsWith('probe-policy/preview')){
+        policyPreviews.push(name);
+        return route.fulfill({json:{enabled:0,disabled:1,dns:0,revision:0}});
+      }
       if(name==='/api/admin/users'){
         const user={id:2,username:route.request().postDataJSON().username,admin:false};
         directory.users.push(user);
@@ -483,6 +495,18 @@ async function check(browserType, mobile=false) {
       stored.edges[0].points.map(([x,y],i)=>`${i?'L':'M'}${x} ${y}`).join(' '));
     assert.equal(await page.locator('#layout-help').isVisible(),false);
     assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth),true);
+    partialAddress=true;
+    await page.evaluate(()=>refresh());
+    await clickNode('c',null,mobile);
+    await page.locator('#edit-node').click();
+    assert.equal(await page.locator('.editor-address-state').first().evaluate(badge=>badge.classList.contains('partial')),true);
+    stateUnavailable=true;
+    await page.evaluate(()=>refresh());
+    assert.equal(await page.locator('.editor-state-label').first().textContent(),'Устарело');
+    await page.locator('#node-dialog [data-close]').first().click();
+    stateUnavailable=partialAddress=false;
+    await page.evaluate(()=>refresh());
+    await page.locator('#close-details').click();
     const beforeDuplicate=structuredClone(stored),original=beforeDuplicate.nodes[0];
     await clickNode('a',null,mobile);
     const duplicateButton=page.getByRole('button',{name:'Дублировать',exact:true});
@@ -842,6 +866,22 @@ async function check(browserType, mobile=false) {
     await settings.getByLabel('Начальный пароль').fill('synthetic-passphrase');
     await settings.getByRole('button',{name:'Создать аккаунт'}).click();
     await settings.locator('#account-list').getByText('fixture-viewer').waitFor();
+    await settings.locator('#probe-policy-button').click();
+    const policyDialog=page.locator('#probe-policy-dialog'),policyPreview=policyDialog.locator('#probe-policy-preview');
+    await policyPreview.click();
+    await policyDialog.getByText('запретятся: 1',{exact:false}).waitFor();
+    await policyDialog.locator('#probe-policy-map').selectOption('default');
+    await policyDialog.locator('[type=submit]:enabled').waitFor();
+    assert.equal(await policyPreview.isHidden(),true);
+    const attemptedPreview=await policyPreview.evaluate(button=>{
+      const request=window.fetch;
+      let called=false;
+      window.fetch=(...args)=>{called=true;return request(...args);};
+      try{button.click();return called;}finally{window.fetch=request;}
+    });
+    assert.equal(attemptedPreview,false);
+    assert.deepEqual(policyPreviews,['/api/admin/maps/2/probe-policy/preview']);
+    await policyDialog.locator('[data-close]').first().click();
     await settings.getByRole('button',{name:'Группы',exact:true}).click();
     await settings.getByLabel('Название новой группы').fill('Operators');
     await settings.getByRole('button',{name:'Создать группу'}).click();

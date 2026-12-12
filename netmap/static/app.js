@@ -673,7 +673,7 @@ function updateEditorAddressStates() {
   for(const row of $('node-addresses').children){
     const target=row.querySelector('.address-input').value.trim().toLowerCase().replace(/\.$/,'');
     const sample=samples.get(target)||{status:'unknown'};
-    const status=!online&&['up','down'].includes(sample.status)?'stale':sample.status;
+    const status=!online&&['up','partial','down'].includes(sample.status)?'stale':sample.status;
     const visual=displayStatus({allow_offline:$('node-allow-offline').checked},status);
     const badge=row.querySelector('.editor-address-state');badge.className=`editor-address-state ${visual}`;
     badge.querySelector('.dot').className=`dot ${visual}`;

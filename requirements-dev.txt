@@ -2,5 +2,6 @@
 anyio
 starlette>=1.2
 httpx2
+httpx
 pytest
 pytest-timeout

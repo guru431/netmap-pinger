@@ -472,16 +472,18 @@ async def preview_policy(map_id: Identifier, body: ProbePolicy, request: Request
     if body.revision != accounts.probe_policy_revision(map_id):
         raise HTTPException(409, "Политика опроса изменилась. Проверьте актуальные сети.")
     networks = parse_policy(body.networks)
-    monitor = request.app.state.monitors[map_id]
+    state = request.app.state
+    current = state.policies.get(map_id)
     result = {"enabled": 0, "disabled": 0, "dns": 0, "revision": body.revision}
-    targets = {target for node in monitor.store.graph().nodes if node.enabled for target in node.addresses}
+    graph = state.store.for_map(map_id).graph()
+    targets = {target for node in graph.nodes if node.enabled for target in node.addresses}
     for target in targets:
         try:
             allowed = permits_address(target, networks)
         except ValueError:
             result["dns"] += 1
             continue
-        if allowed != monitor.permits(target):
+        if allowed != permits_address(target, current):
             result["enabled" if allowed else "disabled"] += 1
     return result
 

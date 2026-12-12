@@ -46,6 +46,11 @@ LOG = logging.getLogger(__name__)
 MapId = Annotated[int | None, Query(ge=1, le=MAX_ID)]
 
 
+def validate_period(since: float, until: float, *, status_code: int):
+    if not math.isfinite(since) or not math.isfinite(until) or since >= until:
+        raise HTTPException(status_code, "Начало периода должно быть раньше конца")
+
+
 class DiagnosticRequest(BaseModel):
     node_id: str = Field(min_length=1, max_length=100)
     target: str = Field(min_length=1, max_length=253)
@@ -467,6 +472,7 @@ def create_app(db_path=DEFAULT_DB, *, monitoring=True, probe=None, body_limit=MA
         now = monitor.now()
         end = until if until is not None else now
         start = since if since is not None else end - 86400
+        validate_period(start, end, status_code=400)
         query = dict(since=start, until=end, now=now, stale_after=monitor.stale_after(),
                      node_id=node_id, node_ids=node_ids, target=target, level=level, problems=problems,
                      cursor=None if download else cursor, limit=500 if download else limit, status=status)
@@ -487,6 +493,7 @@ def create_app(db_path=DEFAULT_DB, *, monitoring=True, probe=None, body_limit=MA
 
     @app.get("/api/history/sites")
     async def history_sites(request: Request, since: float, until: float, scope=Depends(map_scope)):
+        validate_period(since, until, status_code=400)
         monitor, _, _ = scope
         database = request.app.state.store.path
         query = dict(sites={node.id: node.site for node in monitor.store.graph().nodes},
@@ -501,8 +508,7 @@ def create_app(db_path=DEFAULT_DB, *, monitoring=True, probe=None, body_limit=MA
 
     @app.get("/api/maintenance")
     async def maintenance(since: float, until: float, scope=Depends(map_scope)):
-        if not math.isfinite(since) or not math.isfinite(until) or since >= until:
-            raise HTTPException(422, "Начало периода должно быть раньше конца")
+        validate_period(since, until, status_code=422)
         monitor, _, entry = scope
         nodes = {node.id: node.name for node in monitor.store.graph().nodes}
         rows = monitor.store.conn.execute("""SELECT id,node_id,site,since,until,reason,suppress_mail,version

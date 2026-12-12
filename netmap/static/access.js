@@ -370,6 +370,7 @@ let policyLoad=0, policyRevision=0, policyMaps=[];
 const policyPreview=$('probe-policy-preview');
 const policyMap=$('probe-policy-map'), policyOn=$('probe-policy-on'), policyNetworks=$('probe-policy-networks');
 const probePolicyPath=value=>value==='default'?'api/admin/personal-probe-policy':`api/admin/maps/${value}/probe-policy`;
+const sharedPolicyMap=()=>policyMaps.find(map=>String(map.id)===policyMap.value&&!map.owner);
 async function loadProbePolicy(){
   const generation=++policyLoad, save=$('probe-policy-form').querySelector('[type=submit]');
   save.disabled=true;policyOn.disabled=policyNetworks.disabled=true;policyPreview.hidden=true;notice('probe-policy-status');
@@ -378,7 +379,7 @@ async function loadProbePolicy(){
     const {networks,revision}=await api(probePolicyPath(policyMap.value));
     if(generation!==policyLoad)return;
     policyRevision=revision;
-    policyPreview.hidden=!policyMaps.some(map=>String(map.id)===policyMap.value&&!map.owner);
+    policyPreview.hidden=!sharedPolicyMap();
     policyOn.checked=networks!==null;
     policyNetworks.value=(networks||[]).join('\n');
     save.disabled=policyOn.disabled=false;policyNetworks.disabled=!policyOn.checked;
@@ -400,10 +401,12 @@ const probePolicyDraft=()=>({
 policyOn.addEventListener('change',()=>{policyNetworks.disabled=!policyOn.checked;notice('probe-policy-status');});
 policyNetworks.addEventListener('input',()=>notice('probe-policy-status'));
 policyPreview.addEventListener('click',async()=>{
+  const map=sharedPolicyMap();
+  if(!map||policyPreview.hidden)return;
   const generation=policyLoad,body=probePolicyDraft();
   policyPreview.disabled=true;
   try{
-    const result=await api(probePolicyPath(policyMap.value)+'/preview',jsonOptions('POST',body));
+    const result=await api(probePolicyPath(map.id)+'/preview',jsonOptions('POST',body));
     if(generation===policyLoad&&JSON.stringify(body)===JSON.stringify(probePolicyDraft())){
       notice('probe-policy-status',tr('Разрешатся: {0} · запретятся: {1} · DNS без предварительной проверки: {2}',
         result.enabled,result.disabled,result.dns));

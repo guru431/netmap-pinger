@@ -10,7 +10,7 @@ from pathlib import Path
 from .history import History
 from .model import Graph, address_bindings
 from .netwatch import Netwatch
-from .statistics import ProbeStatistics
+from .statistics import DAY, ProbeStatistics
 
 
 class Conflict(Exception):
@@ -112,11 +112,18 @@ class MapStore:
         if nodes is None:
             nodes = [node for node in self.graph().nodes if node.enabled and target in node.addresses]
         with self.conn:
-            saved = self.conn.execute("""INSERT INTO probes VALUES (?, ?, ?, ?, ?, ?)
+            # Topology edits and pauses clear live probes but preserve the daily aggregates.
+            saved = self.conn.execute("""INSERT INTO probes
+                SELECT :map_id, :target, :status, :checked_at, :rtt_ms, :detail
+                WHERE NOT EXISTS (SELECT 1 FROM probe_statistics
+                    WHERE map_id=:map_id AND target=:target AND resolution=:resolution
+                      AND bucket>=:bucket AND last_at>=:checked_at)
                 ON CONFLICT(map_id,target) DO UPDATE SET status=excluded.status,checked_at=excluded.checked_at,
                     rtt_ms=excluded.rtt_ms,detail=excluded.detail
                 WHERE excluded.checked_at>probes.checked_at""",
-                                      (self.map_id, target, status, checked_at, rtt_ms, detail)).rowcount
+                                      {"map_id": self.map_id, "target": target, "status": status,
+                                       "checked_at": checked_at, "rtt_ms": rtt_ms, "detail": detail,
+                                       "resolution": DAY, "bucket": int(checked_at // DAY) * DAY}).rowcount
             if saved:
                 self.statistics.record(target, status, checked_at, rtt_ms)
                 for node in nodes:

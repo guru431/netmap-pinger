@@ -36,6 +36,24 @@ def test_statistics_survive_restart_and_exclude_gaps_errors_and_retries(tmp_path
         assert series["points"][2]["rtt_ms"] is None
 
 
+def test_removing_and_restoring_target_keeps_probe_order(tmp_path):
+    target = "a.example"
+    graph = Graph(nodes=[Node(id="a", name="A", x=0, y=0, addresses=[target])])
+    with closing(Store(tmp_path / "map.sqlite", clock=lambda: 1)) as store:
+        graph = store.save(graph)
+        store.result(target, "up", 610, 10)
+        empty = store.save(graph.model_copy(update={"nodes": []}), observed_at=611)
+        store.save(graph.model_copy(update={"revision": empty.revision}), observed_at=612)
+        for ts in (310, 609, 610):
+            store.result(target, "down", ts, None)
+        assert store.results() == {}
+        store.result(target, "up", 613, 20)
+        assert store.results()[target]["checked_at"] == 613
+        for step in (300, HOUR, DAY):
+            summary = store.statistics.series(target, 0, 620, step)["summary"]
+            assert (summary["sent"], summary["received"], summary["last_at"]) == (2, 2, 613)
+
+
 def test_resolution_changes_keep_counts_and_only_expire_the_required_buckets():
     now = 400 * DAY + HOUR + 12
     with closing(Store(":memory:")) as store:
