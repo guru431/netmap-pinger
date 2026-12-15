@@ -7,7 +7,7 @@ import math
 import sqlite3
 import tempfile
 from contextlib import closing
-from collections import deque
+from collections import Counter, deque
 from pathlib import Path
 
 STATES = {"up", "down", "partial", "error", "unknown", "stale", "gap", "paused", "unmonitored"}
@@ -75,10 +75,35 @@ class History:
                                                            "display_start", "display_end")})
             if len({member["node_id"] for member in members}) > 1:
                 combined.append({"site": site, "status": status, "since": start, "until": end, "members": members})
+        for group in combined:
+            active = Counter()
+            last, overlap, peak = group["since"], 0, 0
+            for ts, delta, node in sorted((member[key], delta, member["node_id"])
+                                          for member in group["members"]
+                                          for key, delta in (("display_start", 1), ("display_end", -1))):
+                if len(active) >= 2:
+                    overlap += ts - last
+                active[node] += delta
+                if not active[node]:
+                    del active[node]
+                peak = max(peak, len(active))
+                last = ts
+            group.update(overlap_seconds=overlap, peak_nodes=peak)
         return {"items": sorted(combined, key=lambda group: (-group["since"], group["site"], group["status"]))}
 
     @staticmethod
-    def initialize(conn):
+    def initialize(conn, clock):
+        if not conn.execute("SELECT 1 FROM sqlite_schema WHERE name='node_context'").fetchone():
+            conn.execute("""CREATE TABLE node_context (
+                map_id INTEGER NOT NULL, node_id TEXT NOT NULL, changed_at REAL NOT NULL,
+                name TEXT, site TEXT, added INTEGER NOT NULL)""")
+            conn.execute("CREATE INDEX node_context_time ON node_context(map_id,node_id,changed_at)")
+            # Start tracking existing nodes at migration. Their earlier site membership is unknown.
+            if conn.execute("SELECT 1 FROM topology WHERE json_array_length(body,'$.nodes')>0").fetchone():
+                conn.execute("""INSERT INTO node_context
+                    SELECT t.id,json_extract(n.value,'$.id'),?,json_extract(n.value,'$.name'),
+                           coalesce(json_extract(n.value,'$.site'),''),0
+                    FROM topology t, json_each(t.body,'$.nodes') n""", (clock(),))
         conn.execute("""
             CREATE TABLE IF NOT EXISTS history (
                 id INTEGER PRIMARY KEY,
@@ -133,7 +158,8 @@ class History:
             self._insert(node_id, name, target, "gap", previous["last_at"], ts, ts, False,
                          "В этот период измерений не было")
             previous, initial = None, True
-        if previous is not None and previous["status"] == status and previous["node_name"] == name:
+        if (previous is not None and previous["status"] == status and previous["node_name"] == name
+                and (status != "paused" or previous["detail"] == detail)):
             ident = previous["id"]
             if detail != previous["detail"]:
                 # The history row retains the latest detail. Seed the first change
@@ -162,11 +188,20 @@ class History:
     def topology_changed(self, previous, graph, ts: float, gap_after: float):
         """Pause/removal closes monitored intervals without erasing earlier observations."""
         nodes = {node.id: node for node in graph.nodes}
+        prior = {node.id: node for node in previous.nodes}
+        for ident in prior.keys() | nodes.keys():
+            old, new = prior.get(ident), nodes.get(ident)
+            if old and new and (old.name, old.site) == (new.name, new.site):
+                continue
+            self.conn.execute("INSERT INTO node_context VALUES (?,?,?,?,?,?)",
+                              (self.map_id, ident, ts, new.name if new else None, new.site if new else None, int(old is None)))
         prior_targets = {node.id: set(node.addresses) for node in previous.nodes}
         period_changed = previous.settings.interval != graph.settings.interval
         for row in self.conn.execute("SELECT * FROM history WHERE map_id=? AND ended_at IS NULL",
                                      (self.map_id,)).fetchall():
             node = nodes.get(row["node_id"])
+            if row["status"] == "paused" and row["detail"] in MAP_PAUSES.values():
+                continue
             status = self.topology_state(node, row["target"], prior_targets.get(row["node_id"], set()))
             if status is None:
                 if row["status"] in {"paused", "unmonitored"} and row["detail"] not in MAP_PAUSES.values():
@@ -185,14 +220,19 @@ class History:
         self.pause_changed(archived, ts, gap_after, "Карта в архиве")
 
     def pause_changed(self, paused, ts, gap_after, reason):
+        from .model import Graph
+        graph = self.conn.execute("SELECT body FROM topology WHERE id=?", (self.map_id,)).fetchone()
+        nodes = {node.id: node for node in Graph.model_validate_json(graph[0]).nodes}
         for row in self.conn.execute("SELECT * FROM history WHERE map_id=? AND ended_at IS NULL",
                                      (self.map_id,)).fetchall():
-            if row["status"] == "unmonitored" or (row["status"] == "paused" and paused):
+            if row["status"] == "unmonitored" or (paused and row["detail"] == reason):
                 continue
             if not paused and row["detail"] not in MAP_PAUSES.values():
                 continue
+            node = nodes.get(row["node_id"])
+            resumed = self.topology_state(node, row["target"], set()) or "unknown"
             self.record(row["node_id"], row["node_name"], row["target"],
-                        "paused" if paused else "unknown", max(ts, row["last_at"]), gap_after,
+                        "paused" if paused else resumed, max(ts, row["last_at"]), gap_after,
                         reason if paused else "")
 
     def since(self) -> float | None:
@@ -203,13 +243,16 @@ class History:
         before, ident = self._cursor(cursor) if cursor else (None, None)
         rows = self.conn.execute("""WITH matched AS (
             SELECT id, node_id, node_name, target, started_at, ended_at, last_at,
-                   row_number() OVER (PARTITION BY node_id, target ORDER BY started_at DESC, id DESC) AS position
+                   row_number() OVER (PARTITION BY node_id, target ORDER BY
+                       (instr(casefold(node_name), ?) > 0 AND target='') DESC, started_at DESC, id DESC) AS position
             FROM history WHERE map_id=? AND (instr(casefold(target), ?) > 0
-                OR (target='' AND (instr(casefold(node_name), ?) > 0 OR instr(casefold(node_id), ?) > 0)))
+                OR (target='' AND (instr(casefold(node_name), ?) > 0 OR instr(casefold(node_id), ?) > 0
+                    OR node_id IN (SELECT node_id FROM node_context WHERE map_id=? AND name IS NOT NULL
+                                   AND instr(casefold(name), ?) > 0))))
         ) SELECT id, node_id, node_name, target, started_at, ended_at, last_at
           FROM matched WHERE position=1 AND (? IS NULL OR (started_at, id) < (?, ?))
           ORDER BY started_at DESC, id DESC LIMIT 51
-        """, (self.map_id, text, text, text, before, before, ident)).fetchall()
+        """, (text, self.map_id, text, text, text, self.map_id, text, before, before, ident)).fetchall()
         return {"items": [dict(row) for row in rows[:50]],
                 "next_cursor": self.cursor_for(rows[49]) if len(rows) > 50 else None}
 
@@ -320,8 +363,8 @@ class History:
                 if baseline is not None:
                     item["detail"] = baseline["detail"]
             changes = self.conn.execute(f"""SELECT history_id, observed_at, detail FROM history_detail
-                WHERE history_id IN ({ids}) AND observed_at>? AND observed_at<=?
-                ORDER BY history_id, observed_at""", [*by_id, since, min(until, now)])
+                WHERE history_id IN ({ids}) AND observed_at>? AND observed_at<? AND observed_at<=?
+                ORDER BY history_id, observed_at""", [*by_id, since, until, now])
             for change in changes:
                 item = by_id[change["history_id"]]
                 ts, detail = change["observed_at"], change["detail"]
@@ -340,28 +383,54 @@ class History:
         since, until, now = (query[key] for key in ("since", "until", "now"))
         items = self._render(rows[:limit], since, until, now)
         summary = None
+        display = {}
         if not cursor and node_id and (level == "node" or target):
-            summary = self.coverage(**(filters | {"problems": False, "status": None}))
+            summary = self.coverage(display=display, **(filters | {"problems": False, "status": None}))
         next_cursor = None
         if len(rows) > limit:
             next_cursor = self.cursor_for(rows[limit - 1])
         return {"items": items, "next_cursor": next_cursor, "summary": summary,
-                **self._metadata(since, until, now)}
+                **display, **self._metadata(since, until, now)}
 
-    def coverage(self, *, since, until, now, node_id, **query):
-        end = min(until, now)
+    def work_spans(self, node_id, since, end):
         site_row = self.conn.execute("""SELECT json_extract(node.value, '$.site') FROM topology,
             json_each(topology.body, '$.nodes') node WHERE topology.id=? AND json_extract(node.value, '$.id')=?""",
                                      (self.map_id, node_id)).fetchone()
-        windows = []
-        for left, right in self.conn.execute("""SELECT since, until FROM maintenance_windows
-            WHERE map_id=? AND (node_id=? OR site=?) AND since<? AND until>? ORDER BY since""",
-                                            (self.map_id, node_id, site_row[0] if site_row else None, end, since)):
+        changes = list(self.conn.execute("""SELECT changed_at,site,added FROM node_context
+            WHERE map_id=? AND node_id=? ORDER BY changed_at,rowid""", (self.map_id, node_id)))
+        # A map migrated from a schema without membership history has only its current site.
+        spans = []
+        legacy = False
+        for left, right, site in self.conn.execute("""SELECT since, until, site FROM maintenance_windows
+            WHERE map_id=? AND (node_id=? OR site IS NOT NULL) AND since<? AND until>?""",
+                                                   (self.map_id, node_id, end, since)):
             left, right = max(left, since), min(right, end)
+            if not site:
+                spans.append((left, right))
+                continue
+            first = changes[0][0] if changes else end
+            if left < first and (not changes or not changes[0]["added"]) and site_row and site_row[0] == site:
+                legacy = True
+                spans.append((left, min(first, right)))
+            for i, (start, name, _) in enumerate(changes):
+                if start >= right:
+                    break
+                stop = changes[i+1][0] if i+1 < len(changes) else end
+                if name == site and stop > max(start, left):
+                    spans.append((max(start, left), min(stop, right)))
+        windows = []
+        for left, right in sorted(spans):
             if windows and left <= windows[-1][1]:
                 windows[-1][1] = max(right, windows[-1][1])
             else:
                 windows.append([left, right])
+        return windows, legacy
+
+    def coverage(self, *, since, until, now, node_id, display, **query):
+        end = max(since, min(until, now))
+        windows, legacy = self.work_spans(node_id, since, end) if end > since else ([], False)
+        timeline = []
+        display.update(timeline=timeline, work_spans=windows, legacy_site=legacy)
         remaining = deque(reversed(windows))
         durations = {}
         maintenance = sum(right - left for left, right in windows)
@@ -371,6 +440,7 @@ class History:
             if left >= right:
                 continue
             status = row["status"]
+            timeline.append([left, right, status, row["id"]])
             durations[status] = durations.get(status, 0) + right - left
             while remaining and remaining[0][0] >= right:
                 remaining.popleft()
@@ -379,6 +449,6 @@ class History:
                     break
                 overlap = max(0, min(right, work_right) - max(left, work_left))
                 during_work[status] = during_work.get(status, 0) + overlap
-        return {"duration": until - since, "states": durations,
+        return {"duration": end - since, "states": durations,
                 "observed": sum(durations.get(state, 0) for state in ("up", "down", "partial")),
                 "maintenance": maintenance, "states_during_maintenance": during_work}

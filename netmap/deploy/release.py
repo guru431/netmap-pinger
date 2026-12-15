@@ -118,9 +118,12 @@ def database_contents(database):
             raise RuntimeError("Expected a complete Netmap database, including topology and probes")
         maps = {}
         for ident, revision, body in conn.execute("SELECT id, revision, body FROM topology ORDER BY id"):
-            graph = json.loads(body)
-            if not isinstance(graph.get("nodes"), list) or not isinstance(graph.get("edges"), list):
-                raise RuntimeError("Invalid topology in Netmap database")
+            try:
+                graph = json.loads(body)
+            except (TypeError, ValueError, RecursionError) as exc:
+                raise RuntimeError(f"Invalid topology JSON for map {ident}") from exc
+            if not isinstance(graph, dict) or not all(isinstance(graph.get(key), list) for key in ("nodes", "edges")):
+                raise RuntimeError(f"Invalid topology in Netmap database for map {ident}")
             maps[ident] = {"revision": revision, "nodes": len(graph["nodes"]), "edges": len(graph["edges"])}
         if 1 not in maps:
             raise RuntimeError("Complete Netmap database is missing its original map")

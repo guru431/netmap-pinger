@@ -285,6 +285,45 @@ def test_same_schema_rollback_checks_legacy_topology_reader(deployment, monkeypa
         assert conn.execute("SELECT revision FROM state").fetchone()[0] == 43
 
 
+@pytest.mark.parametrize("body", ["{", "[]", "{}"])
+def test_rollback_preserves_incompatible_topology(deployment, monkeypatch, body):
+    from netmap.store import Store
+
+    args, current, previous, candidate = deployment
+    with closing(Store(args.database, clock=lambda: 100)):
+        pass
+    original = release.database_contents(args.database)
+    schema = release.database_schema(args.database)
+    started = []
+
+    def preflight(args, path, python, database):
+        release.database_contents(database)
+        return {"before": schema, "after": schema, "guarded": True}
+
+    def service(*command):
+        if command[1] == "start":
+            started.append(current.resolve())
+            if started[-1] == candidate:
+                with closing(sqlite3.connect(args.database)) as conn, conn:
+                    conn.execute("UPDATE topology SET body=?", (body,))
+
+    def verify(args, path):
+        if path == candidate:
+            raise RuntimeError("candidate failed")
+        assert release.database_contents(args.database) == original
+
+    monkeypatch.setattr(release, "preflight", preflight)
+    monkeypatch.setattr(release, "command", service)
+    monkeypatch.setattr(release, "verify", verify)
+    with pytest.raises(RuntimeError, match="candidate failed"):
+        release.deploy(args)
+    assert started == [candidate, previous]
+    saved, = args.backup_dir.glob("netmap-failed-candidate-*.sqlite")
+    with closing(sqlite3.connect(saved)) as conn:
+        assert conn.execute("SELECT body FROM topology").fetchone()[0] == body
+    assert not Path(str(args.database) + ".deploying").exists()
+
+
 def test_complete_database_summary_rejects_empty_and_single_map_archives(tmp_path):
     import sqlite3
     from contextlib import closing

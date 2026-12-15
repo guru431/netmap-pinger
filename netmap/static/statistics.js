@@ -6,6 +6,10 @@ const statNumber=new Intl.NumberFormat(uiLocale,{maximumFractionDigits:2});
 const statDateOptions={timeZone:'Europe/Moscow',day:'numeric',month:'short',hour:'2-digit',minute:'2-digit'};
 const statDate=new Intl.DateTimeFormat(uiLocale,statDateOptions);
 const statYearDate=new Intl.DateTimeFormat(uiLocale,{...statDateOptions,year:'2-digit'});
+function chartPointer(plot,select){
+  plot.addEventListener('pointermove',event=>{if(event.pointerType!=='touch')select(event);});
+  plot.addEventListener('click',select);
+}
 
 function statisticsNodes(nodeId='',target=''){
   const site=$('statistics-site').value,channel=$('statistics-channel').value;
@@ -50,13 +54,15 @@ function statisticsChart(item,data){
     const field=html('label','check statistics-select'),choice=html('input');
     choice.type='checkbox';choice.dataset.binding=binding;choice.checked=comparisonSelection.has(binding);
     choice.onchange=()=>{
-      if(choice.checked&&comparisonSelection.size===4){choice.checked=false;toast(tr("Выберите не больше четырёх адресов"));return;}
-      if(choice.checked)comparisonSelection.set(binding,{label:heading.textContent,channel:item.channel});
+      if(choice.checked)comparisonSelection.set(binding,{label:heading.textContent,channel:item.channel,
+        target:item.target,since:item.binding_since});
       else comparisonSelection.delete(binding);
       compareRequest?.abort();$('statistics-comparison').hidden=true;
       updateCompareControls();
     };
     field.append(choice,document.createTextNode(tr("Сравнить")));card.append(field);
+    if(graph.nodes.filter(node=>node.addresses.includes(item.target)).length>1)
+      card.append(html('p','muted',tr("Общий адрес, один замер")));
     card.append(html('p','muted',tr("Измерения по адресу · заполнено интервалов: {0}",item.points.length)));
     if(item.binding_since!=null)card.append(html('p','muted',tr("Привязка с {0} МСК. Учтены корзины, в которых первый замер сделан после привязки.",historyTime(item.binding_since))));
   }
@@ -150,7 +156,9 @@ function statisticsChart(item,data){
     }
     const left=Math.max(point?.since??time,item.binding_since??time),right=point?.until??Math.min(time+data.step,data.until);
     history.disabled=left>=right;
-    const interval=`${date.format((left<right?left:time)*1000)} — ${date.format(right*1000)}`;
+    const begin=left<right?left:time;
+    const interval=date.format(begin*1000)===date.format(right*1000)
+      ?historyTime(begin)+' — '+historyTime(right):date.format(begin*1000)+' — '+date.format(right*1000);
     const detail=point?[
       point.rtt_ms?tr("RTT {0} мс", statNumber.format(point.rtt_ms.median)):'',
       point.sent?tr("потери {0} · ответы {1}/{2}", statisticsLoss(point.loss), point.received, point.sent):'',
@@ -158,7 +166,7 @@ function statisticsChart(item,data){
     ].filter(Boolean).join(' · '):tr("Нет измерений");
     cursor.textContent=`${interval} · ${detail}`;
   }
-  plot.addEventListener('pointermove',event=>{
+  chartPointer(plot,event=>{
     const bounds=plot.getBoundingClientRect();
     const time=data.since+(event.clientX-bounds.left)/bounds.width*(data.until-data.since);
     const next=Math.min(lastIndex,Math.max(0,Math.floor((time-data.since)/data.step)));
@@ -190,6 +198,7 @@ async function loadStatistics(page=1){
     const pages=Math.ceil(data.total/data.page_size);
     if(data.total&&page>pages){loadStatistics(pages);return;}
     $('statistics-results').replaceChildren(...data.items.map(item=>statisticsChart(item,data)));
+    updateCompareControls();
     const offset=(page-1)*data.page_size;
     const step=data.step<3600?tr("{0} мин", data.step/60):data.step<86400?tr("{0} ч", data.step/3600):tr("сутки");
     $('statistics-status').textContent=data.total?tr("Показано {0}–{1} из {2} · интервал графика {3}", offset+1, offset+data.items.length, data.total, step):tr("Узлы с выбранными метками не найдены.");
@@ -222,12 +231,20 @@ $('statistics-dialog').addEventListener('close',()=>{statisticsRequest?.abort();
 
 function updateCompareControls(){
   const count=comparisonSelection.size;
+  $('comparison-limit').textContent=tr("Выбрано {0} из 4",count)+(count===4?' · '+tr("Выберите не больше четырёх адресов"):'');
+  for(const input of $('statistics-results').querySelectorAll('input[data-binding]')){
+    input.checked=comparisonSelection.has(input.dataset.binding);
+    input.disabled=!input.checked&&count>=4;
+    input.parentElement.title=input.disabled?tr("Выберите не больше четырёх адресов"):'';
+    input.setAttribute('aria-describedby','comparison-limit');
+  }
   $('statistics-compare').disabled=count<2;
   $('statistics-compare').textContent=count?tr("Сравнить адреса ({0})",count):tr("Сравнить адреса");
   $('statistics-clear-comparison').hidden=!count;
   const list=$('statistics-selected');
   list.hidden=!count;
-  list.replaceChildren(...Array.from(comparisonSelection,([binding,{label,channel}])=>{
+  const seen=new Map();
+  list.replaceChildren(...Array.from(comparisonSelection,([binding,{label,channel,target,since}])=>{
     const row=html('li','history-actions');
     const remove=html('button','text-button',tr("Удалить из сравнения"));
     remove.type='button';
@@ -243,6 +260,15 @@ function updateCompareControls(){
       (buttons[Math.min(index,buttons.length-1)]||$('statistics-period')).focus();
     };
     row.append(html('span','',[label,channelLabels[channel]].filter(Boolean).join(' · ')),remove);
+    if(seen.has(target)){
+      const same=seen.get(target).has(since);
+      row.append(html('span','muted',same?tr("Общий адрес, один замер"):tr("Один адрес, разные даты привязки")));
+      if(same){
+        const merge=html('button','text-button',tr("Объединить одинаковые ряды"));
+        merge.onclick=()=>remove.click();row.append(merge);
+      }
+    }else seen.set(target,new Set());
+    seen.get(target).add(since);
     return row;
   }));
 }
@@ -276,7 +302,10 @@ function renderStatisticsComparison(output,data,focus=true){
   const maxRTT=Math.max(1,...items.map(item=>item.summary.rtt_ms?.max??0));
   const size=Math.max(1,Math.ceil((until-since)/step));
   const x=time=>Math.max(0,Math.min(width-1,(time-since)*width/(until-since)));
-  const y=value=>height-5-(height-10)*value/maxRTT;
+  const hasRTT=items.some(item=>item.points.some(point=>point.rtt_ms));
+  const band=hasRTT?16:height/series.length;
+  const bottom=height-band*series.length;
+  const y=value=>bottom-5-(bottom-10)*value/maxRTT;
   let index=size-1;
   const legend=html('ol','comparison-series'),details=html('ul','comparison-series'),current=html('p','statistics-cursor');
   current.setAttribute('aria-live','polite');
@@ -299,13 +328,15 @@ function renderStatisticsComparison(output,data,focus=true){
     if(row&&left<right)historyFromChart(row.item,left,right);
   };
   chooser.onchange=()=>{const [row,left,right]=chosenBounds();inspect.disabled=!row||left>=right;};
-  output.replaceChildren(html('h3','',tr("Сравнение RTT")),legend,html('p','muted','0 – '+statNumber.format(maxRTT)+tr(" мс")),plot,current,details,historyActions);
+  const scale=hasRTT?'0 – '+statNumber.format(maxRTT)+tr(" мс"):items.some(item=>item.points.length)?
+    tr("RTT нет. В интервалах есть потери или ошибки опроса."):tr("Нет измерений");
+  output.replaceChildren(html('h3','',tr("Сравнение RTT")),legend,html('p','muted',scale),
+    html('p','muted',tr("Полосы потерь и ошибок идут в порядке адресов. Пусто — нет замеров.")),plot,current,details,historyActions);
   function draw(){
     const time=since+index*step;
     current.textContent=historyTime(time)+' → '+historyTime(Math.min(time+step,until));
     if(ctx){
       ctx.fillStyle=chartBackground;ctx.fillRect(0,0,width,height);
-      ctx.fillStyle=cursorColor;ctx.fillRect(x((time+Math.min(time+step,until))/2),0,1.5,height);
     }
     chooser.onchange();
     details.replaceChildren();
@@ -320,6 +351,14 @@ function renderStatisticsComparison(output,data,focus=true){
       ctx.beginPath();
       let previous=null;
       for(const sample of row.item.points){
+        const left=x(sample.since??sample.time),right=x(sample.until??sample.time+step);
+        const base=bottom+band*(series.indexOf(row)+1)-1;
+        if(sample.loss!=null){
+          const bar=Math.max(2,(band-6)*sample.loss/100);
+          ctx.fillStyle=sample.loss?palette[1]:palette[2];ctx.fillRect(left,base-bar,Math.max(1,right-left),bar);
+        }
+        if(sample.errors){ctx.fillStyle=palette[3];ctx.fillRect(left,base-band+2,Math.max(1,right-left),4);}
+        ctx.fillStyle=row.color;
         if(!sample.rtt_ms){previous=null;continue;}
         const i=(sample.time-since)/step;
         const middle=((sample.since??sample.time)+(sample.until??Math.min(sample.time+step,until)))/2;
@@ -329,11 +368,12 @@ function renderStatisticsComparison(output,data,focus=true){
       }
       ctx.stroke();
     }
+    if(ctx){ctx.fillStyle=cursorColor;ctx.fillRect(x((time+Math.min(time+step,until))/2),0,1.5,height);}
   }
   function select(indexCandidate){
     index=Math.max(0,Math.min(size-1,indexCandidate));draw();
   }
-  plot.addEventListener('pointermove',event=>{
+  chartPointer(plot,event=>{
     const rect=plot.getBoundingClientRect();
     const next=Math.floor((event.clientX-rect.left)/rect.width*(until-since)/step);
     if(next!==index)select(next);

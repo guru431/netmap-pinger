@@ -94,7 +94,22 @@
   .topbar .edit-tools{flex-basis:100%;padding:5px;border-inline-start:0;background:#ffffff16;border-radius:4px}
 }
 @media(pointer:coarse){
-  .topbar .map-toolbar :is(#zoom-in,#zoom-out,#fit,#edit-tools-toggle){
+  .topbar .map-toolbar :is(#zoom-in,#zoom-out,#fit,#edit-tools-toggle,#view-classic,#view-diagram,#diagram-overview,.edit-tools button){
     min-width:calc(44px / var(--ui-scale, 1));min-height:calc(44px / var(--ui-scale, 1))
   }
+}
+.layout-help button{pointer-events:auto}
+.sidebar-footer{flex-wrap:wrap}
+.sidebar-footer small{width:100%;overflow-wrap:anywhere}
+.sidebar-head,.access-row,.incident-context,#site-links-list,.map-footer{overflow-wrap:anywhere}
+.access-row button,#site-links-list button,#maintenance-form button,#poll-now{white-space:normal}
+#collapse-list{float:right;padding:0;min-height:0}
+.address-input[aria-invalid=true]{outline:2px solid var(--error)}
+#paste-preview{overflow-wrap:anywhere;max-height:30vh;overflow:auto}
+.diagram-site-link{cursor:pointer}
+.incident-context{max-height:40%;overflow:auto}
+#site-links-dialog .dialog-title button{width:auto;font-size:inherit}
+@media(max-height:500px) and (pointer:coarse){
+  .topbar .edit-tools{flex-basis:auto;flex-wrap:wrap}
+  .topbar .map-toolbar{overflow:auto;max-height:105px}
 }

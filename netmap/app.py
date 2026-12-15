@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 from contextlib import asynccontextmanager, suppress
+from datetime import datetime, timedelta, timezone
 from functools import partial
 from ipaddress import ip_address
 import json
@@ -40,7 +41,7 @@ from .store import Conflict, Store
 ROOT = Path(__file__).resolve().parent
 DEFAULT_DB = ROOT.parent / "var" / "netmap.sqlite"
 MAX_BODY_BYTES = 16 * 1024 * 1024
-LARGE_BODY_PATHS = {"/api/map", "/api/map/preview"}
+LARGE_BODY_PATHS = {"/api/map", "/api/map/preview", "/api/map/addresses"}
 RELEASE_GUARD_SUFFIX = ".deploying"
 LOG = logging.getLogger(__name__)
 MapId = Annotated[int | None, Query(ge=1, le=MAX_ID)]
@@ -185,7 +186,7 @@ def revision_conflict(message):
     return HTTPException(409, message, headers={"X-Netmap-Error": "revision-conflict"})
 
 
-def validate_replacement(graph, monitor, user, entry, accounts, body_limit, import_revision):
+def validate_replacement(graph, monitor, user, entry, accounts, body_limit, import_revision, *, preview=False):
     if import_revision is not None:
         graph.revision = import_revision
     current = monitor.store.graph()
@@ -202,7 +203,7 @@ def validate_replacement(graph, monitor, user, entry, accounts, body_limit, impo
             for target in node.addresses:
                 if target not in previous and numeric_target(target) and not monitor.permits(target):
                     raise HTTPException(422, f"Адрес {target} запрещён политикой опроса")
-    if entry["personal"]:
+    if entry["personal"] and not preview:
         try:
             accounts.check_quota(user["id"], graph=graph, map_id=entry["id"])
         except QuotaExceeded as exc:
@@ -399,6 +400,14 @@ def create_app(db_path=DEFAULT_DB, *, monitoring=True, probe=None, body_limit=MA
                                      paused=entry is not None and entry["id"] in request.app.state.paused_maps)
                     if monitor else {"graph": None})
         snapshot["generation"] = current_generation
+        if snapshot.get("graph"):
+            display = {}
+            for node in snapshot["graph"]["nodes"]:
+                for target in node["addresses"]:
+                    if "xn--" in target:
+                        with suppress(UnicodeError):
+                            display[target] = target.encode("ascii").decode("idna")
+            snapshot["idna"] = display
         snapshot["netwatch_ready"] = bool(monitor and monitor.netwatch_mail and monitor.settings.netwatch_recipient)
         if user is None:
             snapshot["password_change"] = password_file is not None and request.url.scheme == "https"
@@ -507,13 +516,13 @@ def create_app(db_path=DEFAULT_DB, *, monitoring=True, probe=None, body_limit=MA
             raise HTTPException(400, str(exc)) from exc
 
     @app.get("/api/maintenance")
-    async def maintenance(since: float, until: float, scope=Depends(map_scope)):
+    async def maintenance(since: float, until: float, upcoming: bool = False, scope=Depends(map_scope)):
         validate_period(since, until, status_code=422)
         monitor, _, entry = scope
         nodes = {node.id: node.name for node in monitor.store.graph().nodes}
         rows = monitor.store.conn.execute("""SELECT id,node_id,site,since,until,reason,suppress_mail,version
-            FROM maintenance_windows WHERE map_id=? AND since<? AND until>? ORDER BY since,id""",
-                                          (entry["id"], until, since))
+            FROM maintenance_windows WHERE map_id=? AND ((since<? AND until>?) OR (? AND since>=?))
+            ORDER BY since,id""", (entry["id"], until, since, upcoming, monitor.now()))
         return {"items": [dict(row) | {"node_name": nodes.get(row["node_id"])} for row in rows]}
 
     @app.post("/api/maintenance", status_code=201)
@@ -656,8 +665,12 @@ def create_app(db_path=DEFAULT_DB, *, monitoring=True, probe=None, body_limit=MA
         monitor, user, entry = scope
         verify_generation(request)
         current = validate_replacement(graph, monitor, user, entry, request.app.state.accounts,
-                                       body_limit, import_revision)
-        return replacement_preview(current, graph) | {"effects": monitor.store.replacement_effects(current, graph)}
+                                       body_limit, import_revision, preview=True)
+        usage = (request.app.state.accounts.quota(user["id"], graph=graph, map_id=entry["id"])
+                 if entry["personal"] else None)
+        return replacement_preview(current, graph) | {"unchanged": current == graph,
+                                                       "quota": usage,
+                                                       "effects": monitor.store.replacement_effects(current, graph)}
 
     @app.put("/api/map")
     async def save(graph: Graph, request: Request,
@@ -665,7 +678,9 @@ def create_app(db_path=DEFAULT_DB, *, monitoring=True, probe=None, body_limit=MA
         monitor, user, entry = scope
         accounts = request.app.state.accounts
         verify_generation(request)
-        validate_replacement(graph, monitor, user, entry, accounts, body_limit, import_revision)
+        current = validate_replacement(graph, monitor, user, entry, accounts, body_limit, import_revision)
+        if import_revision is not None and graph == current:
+            return map_payload(current, user, entry)
         audit = None
         if user is not None:
             def audit():
@@ -704,15 +719,28 @@ def create_app(db_path=DEFAULT_DB, *, monitoring=True, probe=None, body_limit=MA
         prior.settings = current.settings
         current_flags = {node.id: node.netwatch for node in current.nodes}
         for node in prior.nodes:
-            node.netwatch = current_flags.get(node.id, Node.model_fields["netwatch"].default)
+            node.netwatch = current_flags.get(node.id, node.netwatch)
+        preserve_netwatch(prior, current, user, entry)
         return map_payload(prior, user, entry)
 
     @app.post("/api/poll")
     async def poll(request: Request, scope=Depends(editable_map)):
         monitor, _, entry = scope
         ensure_polling(request, entry)
+        number = monitor.info["round_number"] + 1
+        monitor.requested_rounds.add(number)
         monitor.wake.set()
-        return {"scheduled": True}
+        return {"scheduled": True, "round_number": number}
+
+    @app.post("/api/map/addresses")
+    async def validate_addresses(values: list[str], scope=Depends(editable_map)):
+        rows = []
+        for value in values:
+            try:
+                rows.append({"target": address(value)})
+            except ValueError as exc:
+                rows.append({"error": str(exc)})
+        return {"rows": rows}
 
     @app.post("/api/map/target-check")
     async def target_check(body: TargetRequest, request: Request, scope=Depends(editable_map)):
@@ -759,9 +787,11 @@ def create_app(db_path=DEFAULT_DB, *, monitoring=True, probe=None, body_limit=MA
         graph = monitor.store.graph()
         if not can_configure_netwatch(user, entry):
             graph.settings.netwatch_recipient = ""
+        date = datetime.fromtimestamp(monitor.now(), timezone(timedelta(hours=3))).date()
+        filename = f"netmap-{entry['id']}-r{graph.revision}-{date}.json"
         return Response(export_map(graph),
                         media_type="application/json",
-                        headers={"Content-Disposition": 'attachment; filename="network-map.json"'})
+                        headers={"Content-Disposition": f'attachment; filename="{filename}"'})
 
     @app.get("/api/operations")
     async def operations(request: Request):
@@ -769,7 +799,8 @@ def create_app(db_path=DEFAULT_DB, *, monitoring=True, probe=None, body_limit=MA
         if state.accounts_mode:
             user = require_user(request)
             entries = list(state.accounts.map_access(user, names=True))
-            maps = [{"id": row["id"], "name": row["name"], "collector": state.monitors[row["id"]].health() | {"paused_reason": state.paused_maps.get(row["id"])}}
+            maps = [{"id": row["id"], "name": row["name"], "personal": bool(row["personal"]),
+                     "collector": state.monitors[row["id"]].health() | {"paused_reason": state.paused_maps.get(row["id"])}}
                     for row in entries]
             mail = state.store.netwatch.health(state.monitor.now()) if user["admin"] else None
         else:
@@ -792,7 +823,7 @@ def create_app(db_path=DEFAULT_DB, *, monitoring=True, probe=None, body_limit=MA
                 raise revision_conflict("Карта изменилась. Проверьте текущего получателя.")
         recipient = state.monitor.settings.netwatch_recipient
         if state.mailer is None or not recipient:
-            raise HTTPException(409, "Настройте SMTP и сохраните адрес получателя")
+            raise HTTPException(409, "Настройте SMTP" if state.mailer is None else "Сохраните адрес получателя")
         if state.test_mail_busy:
             raise HTTPException(429, "Пробное письмо уже отправляется")
         state.test_mail_busy = True

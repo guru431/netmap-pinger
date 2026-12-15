@@ -25,7 +25,8 @@ def test_map_backup_is_scoped_and_restores_history_details_and_aggregates(tmp_pa
         export_backup(source, personal.map_id, archive, clock=lambda: 1203)
     with closing(sqlite3.connect(archive)) as copy:
         assert {row[0] for row in copy.execute("SELECT name FROM sqlite_schema WHERE type='table'")} == {
-            "map_data", "history", "history_detail", "probe_statistics", "probe_bindings"}
+            "map_data", "history", "history_detail", "probe_statistics", "probe_bindings",
+            "node_context", "maintenance_windows"}
         assert copy.execute("SELECT detail FROM history").fetchall() == [("second",)]
         assert "test@example.test" not in copy.execute("SELECT graph FROM map_data").fetchone()[0]
     with closing(Store(destination)) as store:
@@ -52,6 +53,57 @@ def test_map_backup_is_scoped_and_restores_history_details_and_aggregates(tmp_pa
         restore_backup(destination, archive, "new")
     with closing(Store(destination)) as store:
         assert store.conn.execute("SELECT COUNT(*) FROM topology").fetchone()[0] == 2
+
+
+@pytest.mark.parametrize("version", [1, 2])
+def test_legacy_backups_restore_without_context_or_windows(tmp_path, version):
+    from netmap.map_backup import verify_backup
+
+    source, archive = tmp_path / "source.db", tmp_path / "archive.db"
+    with closing(Store(source, clock=lambda: 100)) as store:
+        target = "192.0.2.1"
+        store.save(Graph(nodes=[Node(id="n", name="N", x=1, y=2, addresses=[target])]))
+        store.result(target, "up", 101, 2)
+    export_backup(source, 1, archive, clock=lambda: 120)
+    with closing(sqlite3.connect(archive)) as copy, copy:
+        copy.execute("DROP TABLE node_context")
+        copy.execute("DROP TABLE maintenance_windows")
+        copy.execute("UPDATE map_data SET version=?", (version,))
+        if version == 1:
+            copy.execute("ALTER TABLE map_data DROP COLUMN captured_at")
+    report = verify_backup(archive)
+    assert report["history"] == {"intervals": 1, "first_at": 101, "last_at": 101}
+    assert report["added_pauses"] == 1 and report["completed_maintenance"] == 0
+
+
+def test_backup_keeps_original_pauses_and_only_completed_work(tmp_path):
+    from netmap.map_backup import verify_backup
+
+    source, archive = tmp_path / "source.db", tmp_path / "archive.db"
+    with closing(Store(source, clock=lambda: 100)) as store:
+        accounts = Accounts(store.conn)
+        owner = accounts.create_user("test", "fixture")
+        actor = accounts.user("test")
+        personal = store.for_map(accounts.create_map("Sample", owner))
+        target = "192.0.2.1"
+        graph = personal.save(Graph(nodes=[Node(id="n", name="N", x=1, y=2, addresses=[target])]))
+        personal.result(target, "up", 101, 2)
+        accounts.set_archived(actor, personal.map_id, True, observed_at=105)
+        for enabled, ts in [(False, 110), (True, 115)]:
+            graph.nodes[0].enabled = enabled
+            graph = personal.save(graph, observed_at=ts)
+        store.conn.executemany("""INSERT INTO maintenance_windows
+            (map_id,node_id,since,until,reason,suppress_mail) VALUES (?,'n',100,?,'work',1)""",
+                               [(personal.map_id, 104), (personal.map_id, 160)])
+        store.conn.commit()
+        export_backup(source, personal.map_id, archive, clock=lambda: 120)
+    report = verify_backup(archive)
+    assert report["history"] == {"intervals": 2, "first_at": 101, "last_at": 105}
+    assert report["added_pauses"] == 0 and report["completed_maintenance"] == 1
+    restored = restore_backup(source, archive, "test")
+    with closing(Store(source)) as store:
+        assert [tuple(row) for row in store.conn.execute(
+            "SELECT until,suppress_mail FROM maintenance_windows WHERE map_id=?", (restored,))] == [(104, 0)]
 
 
 @pytest.mark.parametrize("damage,error", [

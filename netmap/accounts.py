@@ -192,16 +192,22 @@ class Accounts:
     def target_count(graph):
         return len({a for node in graph.nodes if node.enabled for a in node.addresses})
 
-    def check_quota(self, owner_id, *, graph=None, map_id=None, extra=()):
-        if map_id is not None and self.archived(map_id):
-            return
+    def quota(self, owner_id, *, graph=None, map_id=None, extra=()):
         maps = [*self.personal_maps(owner_id), *extra]
-        if map_id is None and len(maps) + int(graph is not None) > PERSONAL_MAPS:
-            raise QuotaExceeded("Одному владельцу доступно до {0} активных личных карт", PERSONAL_MAPS)
         counts = {row["id"]: self.target_count(Graph.model_validate_json(row["body"])) for row in maps}
         before = sum(counts.values())
-        count = before - counts.get(map_id, 0) + (self.target_count(graph) if graph is not None else 0)
-        if count > PERSONAL_TARGETS and (map_id is None or count > before):
+        archived = map_id is not None and self.archived(map_id)
+        planned = self.target_count(graph) if graph is not None else 0
+        after = before if archived else before - counts.get(map_id, 0) + planned
+        return {"maps": len(maps), "map_limit": PERSONAL_MAPS, "targets": before, "target_limit": PERSONAL_TARGETS,
+                "after": after, "archived": archived, "map_targets": planned,
+                "blocked": not archived and after > PERSONAL_TARGETS and (map_id is None or after > before)}
+
+    def check_quota(self, owner_id, *, graph=None, map_id=None, extra=()):
+        usage = self.quota(owner_id, graph=graph, map_id=map_id, extra=extra)
+        if map_id is None and usage["maps"] + int(graph is not None) > PERSONAL_MAPS:
+            raise QuotaExceeded("Одному владельцу доступно до {0} активных личных карт", PERSONAL_MAPS)
+        if usage["blocked"]:
             raise QuotaExceeded("Личные карты владельца могут опрашивать до {0} целей", PERSONAL_TARGETS)
 
     def archived(self, map_id):

@@ -400,6 +400,8 @@ def test_site_overlap_and_maintenance_filters(tmp_path):
         assert response.status_code == 200
         groups = {item["status"]: item for item in response.json()["items"]}
         assert set(groups) == {"down", "gap"}
+        assert groups["down"]["overlap_seconds"] == 14
+        assert groups["down"]["peak_nodes"] == 2
         assert groups["down"]["site"] == groups["gap"]["site"] == "Branch"
         assert {item["node_id"] for item in groups["down"]["members"]} == {"unit-0", "unit-1"}
         assert len(groups["gap"]["members"]) == 3
@@ -413,6 +415,11 @@ def test_site_overlap_and_maintenance_filters(tmp_path):
         assert client.put(endpoint + "/mail", headers=headers, json={"suppress_mail": False}).status_code == 200
         assert client.delete(endpoint, headers=headers).status_code == 204
         assert client.get("/api/maintenance", params=dates).json()["items"] == []
+        upcoming = body | {"since": 1000, "until": 1200}
+        saved = client.post("/api/maintenance", json=upcoming, headers=headers)
+        assert client.get("/api/maintenance", params=dates).json()["items"] == []
+        future, = client.get("/api/maintenance", params=dates | {"upcoming": True}).json()["items"]
+        assert future["id"] == saved.json()["id"] and future["since"] == 1000
 
 
 def test_history_coverage_clips_states_and_unions_maintenance_independent_of_page():
@@ -434,6 +441,69 @@ def test_history_coverage_clips_states_and_unions_maintenance_independent_of_pag
         earlier = store.history.query(node_id=node().id, target=node().addresses[0],
                                        since=100, until=110, now=125, stale_after=45)
         assert [row["status"] for row in earlier["items"]] == ["down"]
+
+
+def test_history_context_follows_site_changes_and_preserves_final_name():
+    with closing(Store(":memory:", clock=lambda: 90)) as store:
+        device = node()
+        device.site = "North"
+        graph = store.save(Graph(nodes=[device]))
+        store.node_results([device], {device.id: "down"}, 100, 45)
+        store.conn.execute("""INSERT INTO maintenance_windows (map_id,site,since,until,reason,suppress_mail)
+                              VALUES (1,'North',105,125,'work',0)""")
+        graph.nodes[0].site = "South"
+        graph.nodes[0].name = "Final"
+        graph = store.save(graph, observed_at=115)
+        graph.nodes.clear()
+        store.save(graph, observed_at=130)
+        result = query(store, node_id=device.id, level="node", since=100, now=135, problems=True)
+        assert result["summary"]["duration"] == 35
+        assert result["summary"]["states_during_maintenance"] == {"down": 10}
+        assert result["work_spans"] == [[105, 115]]
+        assert store.history.search("final")["items"][0]["node_name"] == "Server"
+        assert query(store, node_id=device.id, level="node", since=180)["summary"]["duration"] == 0
+
+
+def test_legacy_site_membership_is_marked_and_new_nodes_do_not_inherit_earlier_work(tmp_path):
+    path = tmp_path / "legacy.sqlite"
+    with closing(Store(path, clock=lambda: 90)) as store:
+        device = node()
+        device.site = "North"
+        store.save(Graph(nodes=[device]))
+        store.conn.execute("DROP TABLE node_context")
+        store.conn.execute("""INSERT INTO maintenance_windows (map_id,site,since,until,reason,suppress_mail)
+                              VALUES (1,'North',95,125,'work',0)""")
+        store.conn.commit()
+    with closing(Store(path, clock=lambda: 105)) as store:
+        graph = store.graph()
+        graph.nodes.append(device.model_copy(update={"id": "second"}))
+        store.save(graph, observed_at=110)
+        assert store.history.work_spans(device.id, 90, 130) == ([[95, 125]], True)
+        assert store.history.work_spans("second", 90, 130) == ([[110, 125]], False)
+
+
+def test_dns_detail_excludes_right_endpoint_and_includes_latest_observation():
+    with closing(Store(":memory:", clock=lambda: 90)) as store:
+        for ts, detail in [(100, "first"), (120, "next")]:
+            store.result("srv.example", "up", ts, 1, detail, nodes=[node()])
+        assert query(store, until=120, now=120)["items"][0]["detail_changes"] == []
+        assert query(store, since=120, now=130)["items"][0]["detail"] == "next"
+        assert query(store, now=120)["items"][0]["detail_changes"][0]["detail"] == "next"
+
+
+def test_longer_period_does_not_revive_stale_down_episode():
+    with closing(Store(":memory:", clock=lambda: 0)) as store:
+        device = node()
+        graph = store.save(Graph(nodes=[device]))
+        for ts in range(0, 61, 15):
+            sample(store, "down", ts)
+            store.node_results([device], {device.id: "down"}, ts, 45, netwatch_minutes=2)
+        graph.settings.interval = 60
+        store.save(graph, observed_at=130, gap_after=45)
+        assert not store.results()
+        store.node_results([device], {device.id: "down"}, 131, 180, netwatch_minutes=2)
+        assert not store.conn.execute("SELECT 1 FROM netwatch_outbox").fetchone()
+        assert store.conn.execute("SELECT started_at FROM netwatch_outages").fetchone()[0] == 131
 
 
 def test_history_export_does_not_repeat_the_period_query_by_page():

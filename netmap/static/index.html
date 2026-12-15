@@ -115,22 +115,26 @@
       <div class="map-views" role="group" aria-label="Вид карты" data-i18n-attrs="aria-label"><button id="view-classic" aria-pressed="true" data-i18n>Карта</button><button id="view-diagram" aria-pressed="false" data-i18n>Схема</button><button id="diagram-overview" type="button" aria-pressed="false" hidden data-i18n>Обзор площадок</button><select id="diagram-site" aria-label="Площадка на схеме" data-i18n-attrs="aria-label" hidden></select></div>
       <div><button id="fit" title="Показать всю карту" data-i18n-attrs="title" data-i18n>Вся карта</button><button id="zoom-in" aria-label="Приблизить" data-i18n-attrs="aria-label">+</button><button id="zoom-out" aria-label="Отдалить" data-i18n-attrs="aria-label">−</button></div>
       <button id="edit-tools-toggle" type="button" aria-controls="edit-tools" aria-expanded="false" data-map-edit data-i18n>Правка</button>
-      <div id="edit-tools" class="edit-tools" role="group" aria-label="Правка" data-i18n-attrs="aria-label" data-map-edit hidden><button id="edit-layout" aria-pressed="false" title="Ctrl/⌘ или Shift + клик — выбрать несколько узлов; Shift + рамка — выделить группу. Стрелки — шаг 1, Shift + стрелки — шаг 10. Положение сохраняется автоматически." data-i18n-attrs="title" data-i18n>Двигать узлы</button><button id="group-select" aria-pressed="false" title="Выбирайте узлы нажатием или обведите рамкой; потяните выделенный узел для переноса группы. Работает и на сенсорном экране." hidden data-i18n-attrs="title" data-i18n>Выделить группу</button><button id="add-node" class="primary" data-i18n>+ Узел</button><button id="add-edge" data-i18n>+ Связь</button></div>
+      <div id="edit-tools" class="edit-tools" role="group" aria-label="Правка" data-i18n-attrs="aria-label" data-map-edit hidden><button id="edit-layout" aria-pressed="false" title="Ctrl/⌘ или Shift + клик — выбрать несколько узлов; Shift + рамка — выделить группу. Стрелки — шаг 1, Shift + стрелки — шаг 10. Положение сохраняется автоматически." data-i18n-attrs="title" data-i18n>Двигать узлы</button><button id="group-select" aria-pressed="false" title="Выбирайте узлы нажатием или обведите рамкой; потяните выделенный узел для переноса группы. Работает и на сенсорном экране." hidden data-i18n-attrs="title" data-i18n>Выделить группу</button><button id="add-node" class="primary" data-i18n>+ Узел</button><button id="add-edge" data-i18n>+ Связь</button><button id="undo-map" hidden data-i18n>Отменить правку</button></div>
     </nav>
     <div class="summary" id="summary" aria-label="Состояние сети" data-i18n-attrs="aria-label"></div>
     <div class="top-actions"><button id="maps-button" hidden data-i18n>Карты</button><button id="toggle-list" aria-expanded="true" aria-controls="sidebar" data-i18n>Поиск узла</button><button id="settings-button" data-i18n>Настройки</button></div>
   </header>
   <main class="workspace">
     <aside class="sidebar" id="sidebar" aria-label="Список узлов" data-i18n-attrs="aria-label">
-      <div class="sidebar-head"><label for="search" data-i18n>Найти узел</label><input id="search" type="search" placeholder="Имя или любой IP…" autocomplete="off" data-i18n-attrs="placeholder"><select id="filter" aria-label="Фильтр статуса" data-i18n-attrs="aria-label"><option value="all" data-i18n>Все состояния</option><option value="problem" data-i18n>Требуют внимания</option><option value="optional" data-i18n>Непостоянные узлы</option><option value="up" data-i18n>Доступны</option><option value="partial" data-i18n>Частично доступны</option><option value="down" data-i18n>Недоступны</option><option value="error" data-i18n>Ошибки опроса</option><option value="stale" data-i18n>Данные устарели</option><option value="paused" data-i18n>Приостановлены</option></select><p id="list-count" class="muted"></p></div>
+      <div class="sidebar-head"><button id="collapse-list" type="button" class="text-button" data-i18n>Свернуть список</button><label for="search" data-i18n>Найти узел</label><input id="search" type="search" placeholder="Имя или любой IP…" autocomplete="off" data-i18n-attrs="placeholder"><select id="filter" aria-label="Фильтр статуса" data-i18n-attrs="aria-label"><option value="all" data-i18n>Все состояния</option><option value="problem" data-i18n>Требуют внимания</option><option value="optional" data-i18n>Непостоянные узлы</option><option value="up" data-i18n>Доступны</option><option value="partial" data-i18n>Частично доступны</option><option value="down" data-i18n>Недоступны</option><option value="error" data-i18n>Ошибки опроса</option><option value="stale" data-i18n>Данные устарели</option><option value="paused" data-i18n>Приостановлены</option><option value="unknown" data-i18n>Ещё не проверены</option><option value="unmonitored" data-i18n>Без адресов</option></select><p id="list-count" class="muted"></p><button id="clear-filters" class="text-button" hidden data-i18n>Сбросить все фильтры</button></div>
       <div class="node-list" id="node-list"></div>
-      <footer class="sidebar-footer"><a id="map-export" href="api/export" download data-i18n>Скачать карту</a><button id="import-button" class="text-button" data-i18n>Загрузить копию</button><input id="import-file" type="file" accept="application/json,.json" hidden></footer>
+      <footer class="sidebar-footer"><small data-i18n>JSON содержит топологию и настройки. Для копии с историей и статистикой используйте netmap.map_backup.</small><a id="map-export" href="api/export" download data-i18n>Скачать карту</a><button id="import-button" class="text-button" data-i18n>Загрузить JSON Netmap</button><input id="import-file" type="file" accept="application/json,.json" hidden></footer>
     </aside>
     <section class="map-panel" aria-label="Карта сети" data-i18n-attrs="aria-label">
       <svg id="map" xmlns="http://www.w3.org/2000/svg" aria-label="Узлы и связи сети" role="group" data-i18n-attrs="aria-label"><g id="site-layer"></g><g id="edge-layer"></g><g id="node-layer"></g></svg>
       <div id="site-overview" aria-label="Обзор площадок" data-i18n-attrs="aria-label" hidden></div>
-      <p id="layout-help" class="layout-help" role="status" hidden></p>
-      <div class="map-empty" id="map-empty" hidden><p data-i18n>В карте пока нет узлов.</p><div data-map-edit><button id="empty-add" type="button" data-i18n>Добавить узел</button> <button id="empty-import" type="button" data-i18n>Загрузить копию</button></div></div>
+      <div id="layout-help" class="layout-help" hidden>
+        <span id="layout-hint" role="status"></span>
+        <button id="toggle-hint" class="text-button" data-i18n>Свернуть</button>
+        <button id="visible-selection" class="text-button" hidden data-i18n>Оставить только видимые</button>
+      </div>
+      <div class="map-empty" id="map-empty" hidden><p data-i18n>В карте пока нет узлов.</p><div data-map-edit><button id="empty-add" type="button" data-i18n>Добавить узел</button> <button id="empty-import" type="button" data-i18n>Загрузить JSON Netmap</button></div></div>
       <div class="map-empty" id="no-maps" hidden>
         <p data-i18n>У вас пока нет доступных карт.</p>
         <button id="first-map" class="primary" data-i18n>Создать личную карту</button>
@@ -155,6 +159,15 @@
     <pre id="diagnostic-output" tabindex="0" aria-label="Вывод команды" data-i18n-attrs="aria-label"></pre>
     <p id="diagnostic-status" role="status"></p><div class="dialog-actions"><button type="button" id="diagnostic-stop" data-i18n>Остановить</button><button type="button" data-close data-i18n>Закрыть</button></div>
   </dialog>
+  <dialog id="unavailable-map">
+    <h2 data-i18n>Карта не найдена или недоступна</h2>
+    <button id="choose-map" data-i18n>Выбрать доступную карту</button>
+  </dialog>
+  <dialog id="site-links-dialog" aria-labelledby="site-links-title">
+    <div class="dialog-title"><h2 id="site-links-title" data-i18n>Связи площадок</h2><button data-close data-i18n>Закрыть</button></div>
+    <p class="muted" data-i18n>Линии показывают топологию. Отдельных измерений по линиям нет.</p>
+    <div id="site-links-list"></div>
+  </dialog>
   <dialog id="statistics-dialog" aria-labelledby="statistics-title">
     <div class="dialog-title"><h2 id="statistics-title" data-i18n>Статистика ICMP</h2><button type="button" data-close aria-label="Закрыть" data-i18n-attrs="aria-label">×</button></div>
     <form id="statistics-filters" class="statistics-filters">
@@ -169,6 +182,7 @@
     <p class="statistics-legend muted"><span data-i18n>Медиана RTT</span><span data-i18n>Диапазон мин.–макс.</span><span data-i18n>Потери ICMP</span><span data-i18n>Ошибка опроса</span><span data-i18n>Нет измерений</span> <span data-i18n>Время — МСК</span></p>
     <div class="history-actions">
       <button id="statistics-compare" type="button" disabled data-i18n>Сравнить адреса</button>
+      <span id="comparison-limit" role="status"></span>
       <button id="statistics-clear-comparison" type="button" hidden data-i18n>Сбросить выбор</button>
     </div>
     <ul id="statistics-selected" class="access-list" hidden></ul>
@@ -210,6 +224,7 @@
   <dialog id="history-dialog" aria-labelledby="history-title">
     <div class="dialog-title"><h2 id="history-title" data-i18n>История доступности</h2><button type="button" data-close aria-label="Закрыть" data-i18n-attrs="aria-label">×</button></div>
     <form id="history-filters" class="history-filters">
+      <button id="history-clear-status" type="button" hidden></button>
       <div><label for="history-node" data-i18n>Узел</label><select id="history-node"></select></div>
       <div><label for="history-level" data-i18n>Показывать</label><select id="history-level"><option value="address" data-i18n>IP и DNS-имена</option><option value="node" data-i18n>Узел целиком</option></select></div>
       <div id="history-target-field"><label for="history-target" data-i18n>Адрес или имя</label><select id="history-target"></select></div>
@@ -242,6 +257,7 @@
     <details id="maintenance-panel">
       <summary data-i18n>Плановые работы</summary>
       <div id="maintenance-items" class="access-list"></div>
+      <div id="maintenance-upcoming" class="access-list"></div>
       <form id="maintenance-form">
         <label for="maintenance-target" data-i18n>Узел или площадка</label><select id="maintenance-target" required></select>
         <label for="maintenance-from" data-i18n>Начало, МСК</label><input id="maintenance-from" type="datetime-local" step="1" required>
@@ -255,7 +271,7 @@
     <p id="history-summary" class="muted" role="status" tabindex="-1"></p>
     <div id="history-coverage"></div>
     <p class="muted history-help" data-i18n>Начало и смена состояния датируются первой соответствующей проверкой. Перед пропуском измерений указано время последнего замера. Серые промежутки показывают пробелы в наблюдении.</p>
-    <svg id="history-timeline" viewBox="0 0 1000 42" role="img" aria-label="Шкала доступности за выбранный период" hidden data-i18n-attrs="aria-label"></svg>
+    <svg id="history-timeline" viewBox="0 0 1000 42" preserveAspectRatio="none" role="img" aria-label="Шкала доступности за выбранный период" hidden data-i18n-attrs="aria-label"></svg>
     <div class="history-table-wrap"><table class="history-table"><thead><tr><th data-i18n>Узел</th><th data-i18n>IP / имя</th><th data-i18n>Состояние</th><th data-i18n>Начало, МСК</th><th data-i18n>Конец, МСК</th><th data-i18n>Полная длительность</th></tr></thead><tbody id="history-rows"></tbody></table></div>
     <p id="history-empty" class="muted" hidden></p><button id="history-more" hidden data-i18n>Ещё события</button>
   </dialog>
@@ -266,6 +282,7 @@
     <datalist id="device-types"><option value="Server"><option value="WorkStation"><option value="Router"><option value="Switch"><option value="Firewall"><option value="Access point"><option value="NAS"><option value="Network printer"><option value="Phone"><option value="Camera"><option value="Internet server"><option value="Cloud"></datalist>
     <h3 data-i18n>Адреса и комментарии</h3><p class="muted" data-i18n>Меняйте порядок стрелками ↑ и ↓. Первый адрес — основной. Каждый IP или DNS-имя проверяется отдельно.</p>
     <label for="node-site" data-i18n>Площадка</label><input id="node-site" maxlength="100" list="site-options"><datalist id="site-options"></datalist>
+    <div id="paste-preview" hidden></div>
     <div id="node-addresses"></div><button type="button" id="add-address" data-i18n>+ Адрес</button>
     <label for="node-notes" data-i18n>Заметки</label><textarea id="node-notes" rows="3" maxlength="10000"></textarea>
     <label class="check"><input id="node-enabled" type="checkbox" checked> <span data-i18n>Мониторить этот узел</span></label>
@@ -330,6 +347,8 @@
       <div data-netwatch-settings><h3>Netwatch</h3>
       <label for="settings-netwatch-recipient" data-i18n>Почта для уведомлений</label><input id="settings-netwatch-recipient" type="email" maxlength="254">
       <label for="settings-netwatch-minutes" data-i18n>Задержка уведомления об обрыве, минут</label><input id="settings-netwatch-minutes" type="number" min="1" step="1" required>
+      <p id="mail-setup" class="muted" hidden></p><p id="mail-warning" role="status" hidden></p>
+      <button id="mail-log" type="button" class="text-button" data-i18n>Журнал доставки</button>
       <button id="netwatch-test" type="button" data-i18n>Отправить пробное письмо</button><p id="netwatch-test-status" role="status" hidden></p></div>
       <p><button id="operations-button" type="button" data-i18n>Состояние мониторинга</button></p>
       <p><button type="button" id="password-button" hidden data-i18n>Сменить пароль</button></p>
@@ -403,6 +422,7 @@
     <div class="dialog-title"><h2 id="maps-title" data-i18n>Карты</h2><button type="button" data-close aria-label="Закрыть" data-i18n-attrs="aria-label">×</button></div>
     <div id="available-maps" class="access-list"></div>
     <button type="button" id="access-button" hidden data-i18n>Доступ к текущей карте</button>
+    <p id="quota-usage" class="muted"></p>
     <p id="maps-error" class="access-error" role="alert" hidden></p>
     <form id="create-map-form" class="access-form">
       <label for="new-map-name" data-i18n>Название новой карты</label><input id="new-map-name" maxlength="200" required>
@@ -419,6 +439,7 @@
     <div id="grant-list" class="access-list"></div>
     <form id="grant-form" class="access-form" hidden>
       <label for="grant-principal" data-i18n>Пользователь или группа</label><select id="grant-principal" required></select>
+      <p id="grant-preview" class="muted" role="status" hidden></p>
       <label for="grant-level" data-i18n>Уровень доступа</label><select id="grant-level"><option value="view" data-i18n>Просмотр</option><option value="edit" data-i18n>Редактирование</option></select>
       <div class="dialog-actions"><button type="submit" class="primary" data-i18n>Сохранить доступ</button></div>
     </form>
@@ -427,6 +448,8 @@
     <form id="import-form">
       <div class="dialog-title"><h2 id="import-title" data-i18n>Замена карты из JSON</h2><button type="button" data-close aria-label="Закрыть" data-i18n-attrs="aria-label">×</button></div>
       <p id="import-revision" class="muted"></p>
+      <p class="muted" data-i18n>JSON содержит топологию и настройки. Для копии с историей и статистикой используйте netmap.map_backup.</p>
+      <p id="import-quota" class="muted" hidden></p>
       <div id="import-changes"></div>
       <p id="import-error" class="access-error" role="alert"></p>
       <div class="dialog-actions"><a id="import-export" href="api/export" download data-i18n>Скачать текущую карту</a><button type="button" data-close data-i18n>Отмена</button><button id="apply-import" type="submit" class="primary" data-i18n>Заменить карту</button></div>

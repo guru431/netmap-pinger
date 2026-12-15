@@ -2,7 +2,7 @@
 
 const requestedMap = new URLSearchParams(location.search).get('map');
 let activeMapId = Number.isSafeInteger(Number(requestedMap)) && Number(requestedMap)>0 ? Number(requestedMap) : null;
-const mapAPIs = /^api\/(state|history(?:\/(?:objects|sites))?|statistics(?:\/compare)?|map(?:\/(?:preview|target-check|versions(?:\/\d+)?))?|maintenance(?:\/\d+(?:\/mail)?)?|poll|diagnostics|export|watch)(?:\?|$)/;
+const mapAPIs = /^api\/(state|history(?:\/(?:objects|sites))?|statistics(?:\/compare)?|map(?:\/(?:addresses|preview|target-check|versions(?:\/\d+)?))?|maintenance(?:\/\d+(?:\/mail)?)?|poll|diagnostics|export|watch)(?:\?|$)/;
 
 function mapEndpoint(path){
   if(!activeMapId||!mapAPIs.test(path))return path;
@@ -10,6 +10,18 @@ function mapEndpoint(path){
 }
 
 function canEditMap(){return !state?.account||state.access==='edit';}
+function mapLabel(map){
+  return [map.name,map.personal?tr("личная"):tr("общая"),'№ '+map.id].join(' · ');
+}
+function mapLink(map){
+  const button=html('button','text-button',mapLabel(map));
+  button.onclick=()=>openMap(map.id);
+  return button;
+}
+function quotaText(q){
+  return tr("Личные карты — {0} из {1}, свободно {2}. Цели — {3} из {4}, свободно {5}.",
+    q.maps,q.map_limit,Math.max(0,q.map_limit-q.maps),q.targets,q.target_limit,Math.max(0,q.target_limit-q.targets));
+}
 
 function openMap(id,replace=false){
   const url=new URL(location.pathname,location.href);
@@ -23,7 +35,7 @@ function applyAccountState(data){
   if(!account)return;
   activeMapId=data.map_id;
   $('maps-button').hidden=false;
-  const mapName=data.graph?.name||tr('Карты');
+  const mapName=data.graph?mapLabel({name:data.graph.name,personal:data.personal,id:data.map_id}):tr('Карты');
   $('maps-button').textContent=$('maps-button').title=mapName;
   $('maps-button').setAttribute('aria-label',tr('Карты · {0}',mapName));
   $('account-username').textContent=account.username;
@@ -33,8 +45,11 @@ function applyAccountState(data){
   $('no-maps').hidden=!!data.graph;
   $('settings-map-tab').disabled=!data.graph||!canEditMap();
   $('watch-section').hidden=!data.watch_navigation;
+  if(!data.watch_navigation&&watchQuery.has('canonical'))
+    notice('incident-context',tr("Не удалось сопоставить объекты инцидента: индекс watch недоступен."));
   $('detail-netwatch').hidden=data.map_id!==1;
-  $('poll-now').disabled=!!data.monitoring_paused;
+  if(data.monitoring_paused||requestedRound!==null)$('poll-now').disabled=true;
+  else if($('poll-now').textContent===tr("Опросить сейчас"))$('poll-now').disabled=false;
   document.body.classList.toggle('map-unavailable',!data.graph);
   document.body.classList.toggle('map-readonly',!canEditMap());
   $('map-export').href=$('import-export').href=mapEndpoint('api/export');
@@ -49,8 +64,26 @@ function applyAccountState(data){
   }
 }
 
+$('unavailable-map').oncancel=event=>event.preventDefault();
+$('choose-map').onclick=async()=>{
+  try{
+    const {maps}=await api('api/maps');
+    const options=maps.map(mapLink);
+    if(!options.length){
+      const home=html('button','',tr("Карты"));home.onclick=()=>openMap(null);options.push(home);
+    }
+    $('choose-map').replaceWith(...options);
+  }catch(error){
+    if(error.status===401)openMap(null);
+    else $('choose-map').textContent=error.message;
+  }
+};
 function handleSessionError(error){
-  if(error.status===404&&activeMapId){openMap(null,true);return true;}
+  if(error.status===404&&activeMapId){
+    state=graph=null;online=false;
+    for(const dialog of document.querySelectorAll('dialog[open]'))dialog.close();
+    $('unavailable-map').showModal();return true;
+  }
   if(error.status!==401)return false;
   state=graph=null;
   online=false;
@@ -95,11 +128,12 @@ bindAccessForm('login-form','login-error',async()=>{
 const accessLabel=level=>level==='edit'?tr('Редактирование'):tr('Просмотр');
 
 async function loadMaps(){
-  const {maps}=await api('api/maps');
+  const {maps,quota}=await api('api/maps');
+  $('quota-usage').textContent=quota?quotaText(quota):'';
   $('available-maps').replaceChildren(...maps.map(map=>{
     const row=html('div','access-row');
     const status=map.archived?tr('В архиве'):map.personal?tr('Личная карта'):accessLabel(map.access);
-    const button=html('button','',`${map.name} · ${status}`);
+    const button=html('button','',mapLabel(map)+' · '+status);
     if(map.id===activeMapId)button.setAttribute('aria-current','page');
     button.addEventListener('click',()=>{
       if(map.id===activeMapId)$('maps-dialog').close();
@@ -121,6 +155,13 @@ async function loadMaps(){
         finally{archive.disabled=false;}
       });
       archive.dataset.mapArchive=map.id;
+      if(map.archived&&quota){
+        const add=quota.archived_targets[map.id];
+        const exceeded=quota.maps>=quota.map_limit||quota.targets+add>quota.target_limit;
+        row.append(html('p','muted',tr("При возврате — ещё одна карта и {0} целей",add)+
+          (exceeded?' · '+tr("Превышена квота опроса"):'')));
+        archive.disabled=exceeded;
+      }
       row.append(archive);
     }
     return row;
@@ -240,7 +281,8 @@ async function loadOperations(){
   refresh.disabled=true;notice('operations-status');
   try{
     const {maps,mail}=await api('api/operations');
-    const rows=maps.map(({name,collector})=>{
+    const rows=maps.map(map=>{
+      const {collector}=map;
       const {status,completed,targets,last_completed}=collector;
       const paused={archived:tr('Карта в архиве. Опрос приостановлен.'),
         quota:tr('Опрос приостановлен. Уменьшите число активных карт или целей.')};
@@ -264,7 +306,7 @@ async function loadOperations(){
       }
       if(collector.exceeds_interval)parts.push(tr('Три последних раунда превысили период опроса'));
       if(last_completed!==null)parts.push(tr("Последний цикл — {0} МСК",historyTime(last_completed)));
-      const row=html('div','access-row');row.append(html('strong','',name),html('p','',parts.join(' · ')));
+      const row=html('div','access-row');row.append(state.account?mapLink(map):html('strong','',mapLabel(map)),html('p','',parts.join(' · ')));
       if(timing)row.append(timing);
       return row;
     });
@@ -293,15 +335,31 @@ async function loadOperations(){
   }catch(error){notice('operations-status',error.message);}
   finally{refresh.disabled=false;}
 }
-for(const id of ['operations-button','account-operations'])$(id).addEventListener('click',()=>{
+for(const id of ['operations-button','account-operations','mail-log'])$(id).addEventListener('click',()=>{
   $('operations-results').replaceChildren();$('operations-dialog').showModal();loadOperations();
 });
 $('operations-refresh').addEventListener('click',loadOperations);
 let testMailVersion=0,testMailPending=false;
 const mailRecipient=$('settings-netwatch-recipient');
+let mailQueue=null;
+async function loadMailWarning(){
+  if(state?.account&&!state.netwatch_settings)return;
+  const instance=$('settings-dialog').dataset.instance;
+  let mail;
+  try{({mail}=await api('api/operations'));}catch{mail=null;}
+  if(instance!==$('settings-dialog').dataset.instance)return;
+  mailQueue=mail;syncTestMail();
+}
 function syncTestMail(){
   const dialog=$('settings-dialog');
-  $('netwatch-test').disabled=testMailPending||!graph?.settings.netwatch_recipient||
+  const changed=mailRecipient.value.trim()&&mailRecipient.value.trim()!==graph?.settings.netwatch_recipient;
+  notice('mail-setup',[!state?.netwatch_mail?tr("SMTP не настроен. Пробная отправка недоступна."):'',
+    !mailRecipient.value.trim()||changed?tr("Сохраните адрес получателя"):''].filter(Boolean).join(' '));
+  const warning=!mailQueue||mailQueue.queued===null?tr("Не удалось проверить очередь писем. Накопленные письма получит новый адресат."):
+    mailQueue.queued?tr("Новый получатель получит накопленные письма. В очереди — {0}, старейшее ждёт {1}.",
+      mailQueue.queued,historyDuration(mailQueue.oldest_age)):'';
+  notice('mail-warning',changed?warning:'');
+  $('netwatch-test').disabled=dialog.hasAttribute('aria-busy')||!state?.netwatch_mail||testMailPending||!graph?.settings.netwatch_recipient||
     mailRecipient.value.trim()!==graph.settings.netwatch_recipient||
     Number(dialog.dataset.revision)!==graph.revision||Number(dialog.dataset.generation)!==topologyEpoch;
 }
@@ -338,10 +396,12 @@ const auditActions={
 async function loadAudit(){
   const more=$('audit-more');more.disabled=true;
   try{
-    const {entries}=await api('api/admin/audit'+(auditBefore===null?'':`?before=${auditBefore}`));
+    const [{entries},{maps}]=await Promise.all([
+      api('api/admin/audit'+(auditBefore===null?'':`?before=${auditBefore}`)),api('api/maps')]);
     $('audit-items').append(...entries.map(row=>{
       const parts=[historyTime(row.occurred_at),row.actor,auditActions[row.action]||row.action,tr('Применено')];
-      if(row.map_id!==null)parts.push(tr('Карта {0}',row.map_id));
+      const map=maps.find(item=>item.id===row.map_id);
+      if(!map&&row.map_id!==null)parts.push(tr('Карта {0}',row.map_id));
       if(row.subject_id!==null){
         const role=row.action==='transfer_private_map'?tr('Новый владелец'):
           row.subject_kind==='group'?tr('Группа'):tr('Пользователь');
@@ -353,7 +413,9 @@ async function loadAudit(){
         parts.push([role,row.related_name,'#'+row.related_id].filter(Boolean).join(' '));
       }
       if(row.from_revision!==null)parts.push(`${row.from_revision} → ${row.to_revision}`);
-      return html('li','',parts.join(' · '));
+      const line=html('li','',parts.join(' · '));
+      if(map)line.append(mapLink(map));
+      return line;
     }));
     auditBefore=entries.at(-1)?.id??auditBefore;more.hidden=entries.length<100;
     notice('audit-status',auditBefore===null?tr('Записей не найдено'):'');
@@ -409,7 +471,8 @@ policyPreview.addEventListener('click',async()=>{
     const result=await api(probePolicyPath(map.id)+'/preview',jsonOptions('POST',body));
     if(generation===policyLoad&&JSON.stringify(body)===JSON.stringify(probePolicyDraft())){
       notice('probe-policy-status',tr('Разрешатся: {0} · запретятся: {1} · DNS без предварительной проверки: {2}',
-        result.enabled,result.disabled,result.dns));
+        result.enabled,result.disabled,result.dns)+' · '+
+        tr("После применения разрешено IP — {0} из {1}, запрещено — {2}",result.allowed,result.allowed+result.denied,result.denied));
     }
   }catch(error){
     if(generation===policyLoad){
@@ -472,6 +535,18 @@ async function loadGrants(mapId){
     grantDirectory||api('api/admin/directory')
   ]);
   if(generation!==grantLoad)return;
+  const preview=()=>{
+    const [kind,ident]=$('grant-principal').value.split(':'),id=Number(ident);
+    if(kind!=='user'){notice('grant-preview');return;}
+    const direct=grants.find(g=>g.kind==='user'&&g.principal_id===id);
+    const groups=grants.filter(g=>g.kind==='group'&&directory.members.some(m=>m.group_id===g.principal_id&&m.user_id===id));
+    const inherited=groups.map(g=>directory.groups.find(row=>row.id===g.principal_id)?.name+' · '+accessLabel(g.access));
+    const effective=groups.some(g=>g.access==='edit')?'edit':$('grant-level').value;
+    const disabled=directory.users.find(user=>user.id===id)?.disabled;
+    notice('grant-preview',tr("Прямое право — {0}. Через группы — {1}. После сохранения — {2}.",
+      direct?accessLabel(direct.access):tr("нет"),inherited.join(', ')||tr("нет"),disabled?tr("нет"):accessLabel(effective)));
+  };
+  $('grant-principal').onchange=$('grant-level').onchange=preview;
   if(loadPrincipals){
     grantDirectory=directory;
     const users=directory.users.filter(user=>!user.admin).map(user=>new Option(`${tr('Пользователь')} · ${user.username}`,`user:${user.id}`));
@@ -480,6 +555,7 @@ async function loadGrants(mapId){
     $('grant-empty').hidden=users.length+groups.length>0;
     $('grant-form').hidden=$('grant-principal').disabled;
   }
+  preview();
   $('grant-list').replaceChildren(...grants.map(grant=>{
     const user=grant.kind==='user';
     const label=(user?directory.users:directory.groups).find(row=>row.id===grant.principal_id);

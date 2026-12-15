@@ -163,9 +163,12 @@ class Monitor:
         self.round_durations = deque(maxlen=5)
         self.round_timings = deque(maxlen=5)
         self.progress = 0
+        self.requested_rounds = set()
+        self.manual_completions = deque(maxlen=10)
         self.next_delivery_prune = 0
         self.clock_error = False
-        self.info = {"running": False, "round_started": None, "last_completed": None,
+        self.info = {"running": False, "round_number": 0, "completed_round": 0,
+                     "round_started": None, "last_completed": None,
                      "last_progress": None, "polling": False,
                      "duration": 0, "last_error": "", "completed": 0, "targets": 0,
                      "ping_error": False}
@@ -207,7 +210,7 @@ class Monitor:
         members = membership(graph)
         targets = list(members)
         now = self.now()
-        self.info.update(round_started=now, last_progress=now, polling=True,
+        self.info.update(round_number=self.info["round_number"] + 1, round_started=now, last_progress=now, polling=True,
                          completed=0, targets=len(targets), last_error="")
         started = self._progress_mono = self._started_mono = self.monotonic()
         self.progress += 1
@@ -347,7 +350,11 @@ class Monitor:
         })
         self.progress += 1
         self._completed_mono = self.monotonic()
-        self.info.update(last_completed=now, duration=duration, polling=False)
+        number = self.info["round_number"]
+        if number in self.requested_rounds:
+            self.manual_completions.append((number, now))
+            self.requested_rounds.discard(number)
+        self.info.update(last_completed=now, completed_round=number, duration=duration, polling=False)
 
     async def run(self):
         self.info["running"] = True
@@ -359,6 +366,7 @@ class Monitor:
                 try:
                     await self.round()
                 except Exception:
+                    self.requested_rounds.discard(self.info["round_number"])
                     self.info.update(last_error="Ошибка сборщика. Проверьте журнал сервиса.", polling=False)
                     log.exception("ICMP round failed")
                     delay = min(self.settings.interval, 5)
@@ -438,7 +446,8 @@ class Monitor:
                     self.store.mail_suppressed_until(node, now),
                     self.netwatch_mail and bool(graph.settings.netwatch_recipient))
         snapshot = {"revision": graph.revision, "nodes": nodes, "counts": counts,
-                "monitor": self.info | {"clock_error": self.clock_error}, "server_time": now, "stale_after": stale_after,
+                "monitor": self.info | {"clock_error": self.clock_error, "manual_completions": dict(self.manual_completions)},
+                "server_time": now, "stale_after": stale_after,
                 "history_since": self.store.history.since(), "netwatch_mail": self.netwatch_mail}
         if known_revision != graph.revision:
             snapshot["graph"] = graph.model_dump()

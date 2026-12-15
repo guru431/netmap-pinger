@@ -18,7 +18,7 @@ let nodeElements = new Map(), edgeElements = new Map(), listElements = new Map()
 let addressElements = new Map();
 const initialAddressComments = new WeakMap(), formLocks = new WeakMap();
 let editorInstance = 0, refreshAfterWrite = false;
-let autoFit = true, diagnosticController = null;
+let autoFit = true, followSite=false, diagnosticController = null, undoEdit=null, requestedRound=null;
 let serverGeneration = null, topologyEpoch = 0, localWrites = 0, selectedSite = null;
 const topologyHeaders=()=>serverGeneration?{'X-Netmap-Generation':serverGeneration}:{};
 const diagramOrientation = matchMedia('(orientation: portrait)');
@@ -53,23 +53,73 @@ async function api(path, options = {}) {
   const response = await fetch(mapEndpoint(path), {signal:AbortSignal.timeout(8000), ...options, headers:{'X-Netmap-Request':'1', ...options.headers}});
   if (!response.ok) {
     let message = tr("Ошибка сервера ({0})", response.status);
-    try { const data = await response.json(); message = apiMessage(data.detail); } catch (_) { /* HTTP errors without JSON */ }
-    throw Object.assign(new Error(message),{status:response.status,code:response.headers.get("X-Netmap-Error")});
+    let field;
+    try {
+      const {detail}=await response.json();
+      if(Array.isArray(detail)&&detail[0]?.loc){
+        field=detail[0].loc.slice(1);
+        const path=field.map(key=>typeof key==='number'?key+1:key).join(' · ');
+        message=path+' — '+serverMessage(detail[0].msg.replace(/^Value error, /,''));
+      }else message=apiMessage(detail);
+    }catch (_) { /* HTTP errors without JSON */ }
+    throw Object.assign(new Error(message),{field,status:response.status,code:response.headers.get("X-Netmap-Error")});
   }
   return response.status===204?null:response.json();
 }
 function resetEditor(dialog, form) {
   dialog.dataset.instance=String(++editorInstance);
   formLocks.get(form)?.();
+  delete dialog.dataset.original;
+}
+
+function formValues(form){
+  return [...form.querySelectorAll('input,select,textarea')].map(field=>field.type==='checkbox'?field.checked:field.value);
+}
+function rememberForm(form){
+  form.closest('dialog').dataset.original=JSON.stringify(formValues(form));
+}
+function mayDiscard(dialog){
+  if(dialog.hasAttribute('aria-busy'))return false;
+  const form=dialog.querySelector('form');
+  const original=dialog.dataset.original;
+  return !original||JSON.stringify(formValues(dialog.id==='settings-dialog'?$('settings-form'):form))===original||
+    confirm(tr("Отбросить несохранённые изменения? Отмена вернёт к редактированию."));
+}
+
+function rebaseForm(dialog,current,fields,errorId){
+  if(Number(dialog.dataset.revision)===graph.revision&&Number(dialog.dataset.generation)===topologyEpoch)return true;
+  const changed=[];
+  for(const [id,value] of Object.entries(current)){
+    const input=$(id),base=fields[id],local=input.value,remote=String(value??'');
+    if(remote===base)continue;
+    if(local===base)input.value=remote;
+    else if(local!==remote)changed.push(tr("На карте «{0}», в форме «{1}»",remote,local));
+    fields[id]=remote;
+  }
+  dialog.dataset.revision=graph.revision;dialog.dataset.generation=topologyEpoch;
+  $(errorId).textContent=[tr("Карта изменилась. Проверьте изменения и подтвердите сохранение черновика."),...changed].join(' ');
+  return false;
+}
+
+function reviewConflict(submission){
+  submission.onConflict=()=>{
+    refreshAfterWrite=true;
+    if(submission.isCurrent())$(submission.errorId).textContent=tr("Карта изменилась. Проверьте изменения и подтвердите сохранение черновика.");
+  };
 }
 
 function lockEditorForm(form) {
-  const controls=[...form.querySelectorAll('input,select,textarea,button:not([data-close])')]
+  const dialog=form.closest('dialog'),submit=form.querySelector('button[type=submit]'),label=submit?.textContent;
+  const controls=[...dialog.querySelectorAll('input,select,textarea,button')]
     .filter(control=>!control.disabled);
+  if(submit)submit.textContent=tr("Сохранение…");
+  dialog.setAttribute('aria-busy','true');
   for(const control of controls)control.disabled=true;
   const release=()=>{
     if(formLocks.get(form)!==release)return;
     for(const control of controls)control.disabled=false;
+    if(submit)submit.textContent=label;
+    dialog.removeAttribute('aria-busy');
     formLocks.delete(form);
   };
   formLocks.set(form,release);
@@ -104,7 +154,7 @@ function reconcileSavedStatus(previous, saved) {
   state.nodes=updated;
 }
 
-async function change(mutator, revision = graph?.revision, importedBody = null, {errorId, onConflict, isCurrent = () => true, generation = topologyEpoch, form} = {}) {
+async function change(mutator, revision = graph?.revision, importedBody = null, {errorId, onConflict, isCurrent = () => true, generation = topologyEpoch, form, undoable=false} = {}) {
   const report=message=>{
     if(!isCurrent())return;
     if(errorId)$(errorId).textContent=message;else toast(message);
@@ -127,6 +177,9 @@ async function change(mutator, revision = graph?.revision, importedBody = null, 
       path+=`?import_revision=${revision}`;
     }
     const saved = await api(path, {method:'PUT', headers:{'Content-Type':'application/json',...topologyHeaders()}, body});
+    undoEdit=undoable?{nodes:graph.nodes,edges:graph.edges,revision:saved.revision,generation}:null;
+    $('undo-map').hidden=!undoEdit;
+    if(undoable&&$('edit-tools').hidden)$('edit-tools-toggle').click();
     localWrites++;
     reconcileSavedStatus(graph,saved);
     graph = saved; if (state) state.graph = saved;
@@ -134,7 +187,13 @@ async function change(mutator, revision = graph?.revision, importedBody = null, 
     drawGraph(); updateState(); toast(tr("Карта сохранена")); return true;
   } catch (error) {
     if(error.code==='revision-conflict'&&onConflict){if(isCurrent())onConflict();}
-    else report(error.message);
+    else {
+      report(error.message);
+      if(form===$('node-form')&&error.field?.[2]==='addresses'){
+        const input=form.querySelectorAll('.address-input')[error.field[3]];
+        if(input){input.setAttribute('aria-invalid','true');queueMicrotask(()=>input.focus());}
+      }
+    }
     return false;
   }
   finally {
@@ -143,6 +202,12 @@ async function change(mutator, revision = graph?.revision, importedBody = null, 
     if(refreshAfterWrite&&!loading)void refresh();
   }
 }
+$('undo-map').onclick=async()=>{
+  if(!undoEdit)return;
+  const {nodes,edges,revision,generation}=undoEdit;
+  const conflict=()=>toast(tr("Карта изменилась. Отмена затронула бы чужие правки."));
+  await change(g=>{g.nodes=nodes;g.edges=edges;},revision,null,{generation,onConflict:conflict});
+};
 function rawStatusFor(id) {
   const value = state?.nodes[id]?.status || 'unknown';
   return !online && ['up','partial','down'].includes(value) ? 'stale' : value;
@@ -156,11 +221,21 @@ function statusFor(id) {
 function nodeStatusLabel(node) {
   return labels[rawStatusFor(node.id)]+(node.allow_offline?tr(" · недоступность допускается"):'');
 }
+function nodeChoice(node){
+  if(!graph.nodes.some(other=>other!==node&&other.name===node.name))return node.name;
+  return [node.name,node.site,node.addresses[0],node.id].filter(Boolean).join(' · ');
+}
+function addressText(target){
+  const decoded=state?.idna?.[target];
+  return decoded&&typeof decoded==='string'?decoded+' · '+target:target;
+}
+let summaryFilter=false;
 function filteredNodes() {
   const query = $('search').value.trim().toLowerCase(), filter = $('filter').value;
   return (graph?.nodes || []).filter(n => {
     const status = rawStatusFor(n.id);
-    return (!query || [n.name, n.kind, n.notes, n.site, ...n.addresses, ...Object.values(n.address_comments||{})].join(' ').toLowerCase().includes(query)) &&
+    if(summaryFilter&&n.allow_offline)return false;
+    return (!query || [n.name, n.kind, n.notes, n.site, ...n.addresses.map(addressText), ...Object.values(n.address_comments||{})].join(' ').toLowerCase().includes(query)) &&
       (filter === 'all' || (filter === 'optional' ? n.allow_offline : filter === 'problem' ? !n.allow_offline&&['down','partial','error','stale'].includes(status) : status === filter));
   });
 }
@@ -211,6 +286,7 @@ function diagramViewport(nodes, edges = [], {padding=24,minWidth=200,minHeight=1
   return {x:(left+right-w)/2,y:(top+bottom-h)/2,w,h};
 }
 function focusDiagramSite(site) {
+  followSite=true;
   showDiagramOverview(false);
   selectedSite=site.name;
   $('diagram-site').value=`site:${site.name}`;
@@ -245,7 +321,7 @@ function updateSiteOverview(){
     button.onclick=()=>{
       const block=diagramSites.find(item=>item.name===site);
       if(block)focusDiagramSite(block);
-      else{selectedSite=site;autoFit=false;showDiagramOverview(false);view=diagramViewport(nodes);viewChanged();}
+      else{selectedSite=site;autoFit=false;followSite=true;showDiagramOverview(false);view=diagramViewport(nodes);viewChanged();}
       nodeElements.get(nodes[0].id)?.group.focus({preventScroll:true});
     };
     if(!existing)container.append(button);
@@ -396,7 +472,7 @@ function drawGraph() {
   $('map-empty').hidden = graph.nodes.length > 0 || graph.edges.length > 0;
   renderedRevision = graph.revision;
   if (first || autoFit) fit();
-  else if(diagramView&&selectedSite!==null&&!diagramOverview){
+  else if(diagramView&&followSite&&selectedSite!==null&&!diagramOverview){
     const group=diagramSites.find(site=>site.name===selectedSite);
     if(group)focusDiagramSite(group);
     else{view=diagramViewport(graph.nodes.filter(node=>(node.site||'')===selectedSite));viewChanged();}
@@ -429,7 +505,11 @@ function drawList(rebuild = false) {
     refs.button.title = `${node.name}\n${node.addresses.join('\n')}\n${nodeStatusLabel(node)}`;
     const mapNode = nodeElements.get(node.id); mapNode?.group.classList.toggle('dimmed',!visibleIds.has(node.id));
   }
-  $('list-count').textContent = tr("{0} из {1} узлов", visible.length, graph.nodes.length);
+  const query=$('search').value.trim();
+  $('list-count').textContent = [tr("{0} из {1} узлов", visible.length, graph.nodes.length),
+    query?tr("Поиск «{0}»",query):'',summaryFilter?tr("Без непостоянных узлов"):''].filter(Boolean).join(' · ');
+  $('clear-filters').hidden=!query&&$('filter').value==='all';
+  updateSelectionHint(visibleIds);
 }
 function drawDetails() {
   const node = graph?.nodes.find(n=>n.id===selected); $('details').hidden = !node || !detailsOpen;
@@ -446,7 +526,7 @@ function drawDetails() {
     state?.netwatch_ready?tr("Netwatch включён"):tr("Netwatch: почта не настроена")];
   if(netwatchActive&&watch){
     if(watch.started_at!==null)watchParts.push(tr("Первый отказ — {0} МСК",historyTime(watch.started_at)));
-    if(watch.remaining!==null)watchParts.push(tr("До подтверждения — {0}",historyDuration(Math.ceil(watch.remaining))));
+    if(state.netwatch_mail&&watch.remaining!==null)watchParts.push(tr("До подтверждения — {0}",historyDuration(Math.ceil(watch.remaining))));
     if(watch.suppressed_until!==null)watchParts.push(tr("Рассылка приостановлена до {0} МСК",historyTime(watch.suppressed_until)));
     if(event){
       const label=event.event==='outage'?tr('Обрыв'):tr('Восстановление');
@@ -457,13 +537,13 @@ function drawDetails() {
   $('detail-netwatch').textContent=watchParts.join(' · ');
   $('address-count').textContent = `(${node.addresses.length})`;
   const samples = new Map((state?.nodes[node.id]?.addresses || []).map(a=>[a.target,a]));
-  const addressSignature=`${serverGeneration}:${graph.revision}:${selected}`;
+  const addressSignature=`${serverGeneration}:${graph.revision}:${selected}:${node.addresses.map(addressText).join(',')}`;
   if($('address-results').dataset.signature!==addressSignature){
     addressElements.clear();
     $('address-results').replaceChildren(...node.addresses.map(target=>{
       const row=html('div','address-row'),dot=html('i','dot'),body=html('div'),statusText=html('small');
       const metadata=[channelLabels[node.address_channels?.[target]],node.address_comments?.[target]].filter(Boolean);
-      body.append(html('strong','',target),html('span','address-comment',metadata.join(' · ')||tr("Без комментария")),statusText);
+      body.append(html('strong','',addressText(target)),html('span','address-comment',metadata.join(' · ')||tr("Без комментария")),statusText);
       const historyButton=html('button','address-history',tr("История"));
       historyButton.setAttribute('aria-label',tr("История {0}", target));historyButton.addEventListener('click',()=>openHistory(node.id,target));
       const statisticsButton=html('button','',tr("График"));
@@ -522,6 +602,7 @@ function drawDetails() {
   }
 }
 function setStatusFilter(value){
+  summaryFilter=['partial','down'].includes(value);
   $('filter').value=value;drawList();updateSummaryFilter();
   if(value!=='all'&&$('toggle-list').getAttribute('aria-expanded')==='false')$('toggle-list').click();
 }
@@ -538,7 +619,8 @@ function updateSummaryFilter(){
 function drawSummary(counts){
   const summary=$('summary');
   const normal=[['up',tr("Доступны")],['partial',tr("Частично")],['down',tr("Недоступны")]];
-  const secondary=[['error',tr("Ошибки опроса")],['stale',tr("Данные устарели")]];
+  const secondary=[['error',tr("Ошибки опроса")],['stale',tr("Данные устарели")],
+    ['unknown',tr("Ещё не проверены")],['unmonitored',tr("Без адресов")]];
   if(!summary.childElementCount){
     function counter([status,label]){
       const item=html(status?'button':'span','summary-item '+status);
@@ -547,7 +629,7 @@ function drawSummary(counts){
     }
     const additional=html('details','summary-extra');additional.append(html('summary','',tr('Другие состояния')),...secondary.map(counter));
     const reset=html('button','summary-item');reset.id='summary-reset';reset.onclick=()=>{
-      setStatusFilter('all');$('toggle-list').focus();
+      $('search').value='';setStatusFilter('all');$('toggle-list').focus();
     };
     const total=counter(['',tr("Узлов")]);total.id='summary-total';
     summary.append(total,...normal.map(counter),additional,reset);
@@ -555,7 +637,7 @@ function drawSummary(counts){
   $('summary-total').firstChild.textContent=graph.nodes.length;
   for(const button of summary.querySelectorAll('[data-filter]')){
     const status=button.dataset.filter;
-    const count=status==='error'||status==='stale'
+    const count=secondary.some(([value])=>value===status)
       ?graph.nodes.filter(node=>rawStatusFor(node.id)===status).length:counts[status]||0;
     button.firstChild.textContent=count;
     button.disabled=!count;
@@ -606,10 +688,27 @@ function drawLayoutSelection() {
     refs.group.classList.toggle('active',active);refs.group.setAttribute('aria-pressed',String(active));
   }
   updateDiagramLinks();
-  $('layout-help').hidden=!editLayout;
-  const help=tr("Выбрано: {0}. ", layoutSelection.size)+(groupSelect?tr("Выбирайте узлы нажатием или рамкой; потяните выделенный узел для переноса группы."):tr("Ctrl/⌘ или Shift + клик — выбор узлов; Shift + рамка — выбор группы."))+tr(" Стрелки — сдвиг, Esc — снять выделение.");
-  if($('layout-help').textContent!==help)$('layout-help').textContent=help;
+  updateSelectionHint(new Set(filteredNodes().map(node=>node.id)));
 }
+let hintCollapsed=false;
+function updateSelectionHint(visible){
+  $('layout-help').hidden=!editLayout;
+  if(!editLayout)return;
+  const hidden=[...layoutSelection].filter(id=>!visible.has(id)).length;
+  $('visible-selection').hidden=!hidden;
+  const help=tr("Выбрано: {0}. ", layoutSelection.size)+(groupSelect?tr("Выбирайте узлы нажатием или рамкой; потяните выделенный узел для переноса группы."):tr("Ctrl/⌘ или Shift + клик — выбор узлов; Shift + рамка — выбор группы."))+tr(" Стрелки — сдвиг, Esc — снять выделение.");
+  const text=(hintCollapsed?'':help)+(hidden?' '+tr("Вне фильтра — {0}",hidden):'');
+  if($('layout-hint').textContent!==text)$('layout-hint').textContent=text;
+}
+$('toggle-hint').onclick=()=>{
+  hintCollapsed=!hintCollapsed;$('toggle-hint').textContent=hintCollapsed?tr("Подсказка"):tr("Свернуть");drawLayoutSelection();
+};
+$('visible-selection').onclick=()=>{
+  const visible=new Set(filteredNodes().map(node=>node.id));
+  for(const id of layoutSelection)if(!visible.has(id))layoutSelection.delete(id);
+  if(!layoutSelection.has(selected))selected=[...layoutSelection].at(-1)||null;
+  drawList();drawDetails();
+};
 function selectNode(id, toggle=false, preserve=false) {
   if(toggle&&layoutSelection.has(id))layoutSelection.delete(id);
   else{if(!toggle&&!(preserve&&layoutSelection.has(id)))layoutSelection.clear();layoutSelection.add(id);}
@@ -621,11 +720,12 @@ function selectNode(id, toggle=false, preserve=false) {
 async function refresh() {
   if (loading || saving) return;
   loading=true;
+  const afterWrite=refreshAfterWrite;
   refreshAfterWrite=false;
   const writes=localWrites;
   try {
     const query=new URLSearchParams();
-    if(graph&&serverGeneration){query.set('revision',graph.revision);query.set('generation',serverGeneration);}
+    if(graph&&serverGeneration&&!afterWrite){query.set('revision',graph.revision);query.set('generation',serverGeneration);}
     if(selected&&detailsOpen)query.set('selected_node',selected);
     const data=await api('api/state'+(query.size?'?'+query:''));
     if(saving||writes!==localWrites)return;
@@ -633,6 +733,7 @@ async function refresh() {
     if(!Object.hasOwn(data,'graph')){
       if(data.revision!==graph?.revision||generationChanged)return;
       data.graph=graph;
+      data.idna=state.idna;
     }
     if(data.graph&&(generationChanged||data.graph.revision!==renderedRevision)&&(drag||touchPointers.size))cancelMapGesture();
     if(generationChanged||graph&&data.graph?.revision<graph.revision){topologyEpoch++;draftReview=null;}
@@ -645,6 +746,19 @@ async function refresh() {
       if(generationChanged||graph.revision!==renderedRevision)drawGraph();
     }
     const info=data.monitor, age=info.last_completed?Math.max(0,Math.round(data.server_time-info.last_completed)):null;
+    if(requestedRound!==null){
+      const completed=info.manual_completions?.[requestedRound],done=completed!=null;
+      const failed=generationChanged||data.monitoring_paused||!done&&
+        (info.round_number>requestedRound||info.round_number===requestedRound&&!info.polling);
+      $('poll-now').textContent=failed?tr("Опрос прерван"):done?
+        tr("Раунд № {0} завершён в {1} МСК",requestedRound,historyTime(completed)):
+        info.round_number===requestedRound?tr("Выполняется раунд № {0}",requestedRound):tr("Запрошен раунд № {0}",requestedRound);
+      $('poll-now').disabled=true;
+      if(done||failed){
+        requestedRound=null;
+        setTimeout(()=>{$('poll-now').textContent=tr("Опросить сейчас");$('poll-now').disabled=!!state?.monitoring_paused;},6000);
+      }
+    }
     const stale=age!==null&&age>data.stale_after;
     $('connection').classList.toggle('error',!!info.last_error||info.clock_error||info.ping_error||stale||!info.running);
     $('connection').textContent=(data.monitoring_paused==='archived'?tr("Карта в архиве. Опрос приостановлен."):
@@ -662,7 +776,7 @@ async function refresh() {
 }
 async function refreshLoop() {
   if(passwordChanged)return;
-  if(!$('login-dialog').open)await refresh();
+  if(!$('login-dialog').open&&!$('unavailable-map').open)await refresh();
   if(!passwordChanged)setTimeout(refreshLoop,2000);
 }
 
@@ -701,6 +815,12 @@ function addAddress(target='',comment='',channel='') {
   row.setAttribute('role','group');row.tabIndex=-1;
   const addressLabel=html('label','',tr("IP-адрес или DNS-имя")),input=html('input','address-input');
   input.value=target;input.required=true;input.maxLength=253;input.placeholder=tr("192.0.2.10 или server.example");
+  input.addEventListener('input',()=>input.removeAttribute('aria-invalid'));
+  input.addEventListener('paste',event=>{
+    const lines=event.clipboardData?.getData('text/plain').split(/\r\n?|\n/).map(line=>line.trim()).filter(Boolean);
+    if(!lines||lines.length<2)return;
+    event.preventDefault();previewAddresses(input,lines);
+  });
   const inputLine=html('span','address-input-line'),badge=html('span','editor-address-state');
   badge.append(html('i','dot unknown'),html('span','editor-state-label',tr("Нет данных")));
   inputLine.append(input,badge);addressLabel.append(inputLine);input.addEventListener('input',updateEditorAddressStates);
@@ -744,6 +864,37 @@ function addAddress(target='',comment='',channel='') {
   actions.append(remove);fields.append(addressLabel,commentLabel,channelLabel);row.append(fields,actions);$('node-addresses').append(row);
   return input;
 }
+async function previewAddresses(input,lines){
+  const box=$('paste-preview'),form=$('node-form'),version=++pasteVersion;
+  const existing=[...form.querySelectorAll('.address-input')].map(field=>field.value.trim()).filter(Boolean);
+  box.hidden=false;box.textContent=tr("Проверка адресов…");
+  const snapshot=JSON.stringify(formValues(form));
+  try{
+    const {rows}=await api('api/map/addresses',jsonOptions('POST',[...existing,...lines]));
+    if(version!==pasteVersion||!input.isConnected)return;
+    const known=new Set(rows.slice(0,existing.length).map(row=>row.target));
+    const list=html('ol'),accepted=[];
+    rows.slice(existing.length).forEach(({target,error},index)=>{
+      const problem=error?serverMessage(error):known.has(target)?tr("Повтор адреса"):'';
+      list.append(html('li','',lines[index]+(problem?' — '+problem:'')));
+      if(!problem){accepted.push(lines[index]);known.add(target);}
+    });
+    const apply=html('button','',tr("Добавить проверенные адреса ({0})",accepted.length)),cancel=html('button','text-button',tr("Отмена"));
+    apply.type=cancel.type='button';apply.disabled=!accepted.length;
+    cancel.onclick=()=>{box.hidden=true;input.focus();};
+    apply.onclick=()=>{
+      if(snapshot!==JSON.stringify(formValues(form))){previewAddresses(input,lines);return;}
+      let row=input.closest('.address-editor');
+      if(!input.value.trim())input.value=accepted.shift();
+      for(const value of accepted){
+        const next=addAddress(value).closest('.address-editor');row.after(next);row=next;
+      }
+      updateAddressOrder();updateEditorAddressStates();box.hidden=true;input.focus();
+    };
+    box.replaceChildren(list,apply,cancel);box.scrollIntoView({block:'nearest'});
+  }catch(error){if(version===pasteVersion)box.textContent=error.message;}
+}
+let pasteVersion=0;
 let draftBase=null,draftReview=null,nodeEditor=0;
 const nodeFields={name:tr("Название"),kind:tr("Тип устройства"),site:tr("Площадка"),notes:tr("Заметки"),
   enabled:tr("Мониторить этот узел"),allow_offline:tr("Допускается недоступность"),netwatch:'Netwatch',
@@ -783,11 +934,12 @@ function openNode(id=null, duplicate=false) {
   if(!graph||!canEditMap())return;
   const node=graph.nodes.find(n=>n.id===id);if(duplicate&&!node)return;
   nodeEditor++;
+  pasteVersion++;$('paste-preview').hidden=true;$('paste-preview').replaceChildren();
   draftBase=(!duplicate&&node)?structuredClone(node):null;
   clearDraftReview();$('node-edit-error').textContent='';
   const dialog=$('node-dialog');resetEditor(dialog,$('node-form'));dialog.dataset.id=duplicate?'':id||'';dialog.dataset.revision=graph.revision;dialog.dataset.generation=topologyEpoch;
   dialog.dataset.templateId=duplicate?node.id:'';
-  $('node-dialog-title').textContent=duplicate?tr("Копия узла"):node?tr("Изменить узел"):tr("Новый узел");$('node-name').value=duplicate?tr("{0} (копия)", node.name.slice(0,492)):node?.name||'';$('node-kind').value=node?.kind||'Server';
+  $('node-dialog-title').textContent=duplicate?tr("Копия узла"):node?tr("Изменить узел"):tr("Новый узел");$('node-name').value=duplicate?tr("{0} (копия)", node.name.slice(0,492)):node?.name||'';$('node-kind').value=node?.kind??'Server';
   const focusedSite=diagramView&&graph.nodes.some(node=>(node.site||'')===selectedSite)?selectedSite:'';
   $('site-options').replaceChildren(...siteNames().map(site=>new Option(site,site)));$('node-site').value=node?.site??focusedSite;
   $('node-addresses').replaceChildren();
@@ -798,10 +950,19 @@ function openNode(id=null, duplicate=false) {
   $('node-allow-offline').checked=node?.allow_offline??false;
   $('node-netwatch').checked=node?.netwatch??true;
   updateNetwatchControl();
+  rememberForm($('node-form'));
   $('delete-node').hidden=!node||duplicate;dialog.showModal();updateEditorAddressStates();$('node-name').focus();
 }
 function updateNetwatchControl() {
   $('node-netwatch').disabled=!$('node-enabled').checked||$('node-allow-offline').checked;
+}
+let edgeFields={},settingsFields={};
+function edgeValues(edge){
+  return {'edge-from':edge?.from_id||'','edge-to':edge?.to_id||'','edge-label':edge?.label||'','edge-color':edge?.color||'#7894a5'};
+}
+function settingsValues(){
+  return {'settings-name':graph.name,'settings-interval':String(graph.settings.interval),'settings-timeout':String(graph.settings.timeout),
+    'settings-netwatch-recipient':graph.settings.netwatch_recipient,'settings-netwatch-minutes':String(graph.settings.netwatch_minutes)};
 }
 function openEdge(id=null) {
   if(!graph||!canEditMap())return;
@@ -810,10 +971,11 @@ function openEdge(id=null) {
   for(const select of [$('edge-from'),$('edge-to')]) {
     const hasGeometry=(edge?.points.length||0)>=2;
     select.required=!hasGeometry;
-    select.replaceChildren(new Option(hasGeometry?tr("Свободный конец"):tr("Выберите узел"),''),...nodes.map(n=>new Option(n.name,n.id)));
+    select.replaceChildren(new Option(hasGeometry?tr("Свободный конец"):tr("Выберите узел"),''),...nodes.map(n=>new Option(nodeChoice(n),n.id)));
   }
   $('edge-from').value=(edge?edge.from_id:selected)||'';$('edge-to').value=edge?.to_id||'';$('edge-label').value=edge?.label||'';$('edge-color').value=edge?.color||'#7894a5';
   $('edge-edit-error').textContent='';
+  edgeFields=edgeValues(edge);rememberForm($('edge-form'));
   $('delete-edge').hidden=!edge;dialog.showModal();
 }
 const settingsTabs=document.querySelectorAll('[data-settings-section]');
@@ -838,6 +1000,7 @@ function openSettings() {
   $('settings-netwatch-recipient').value=graph.settings.netwatch_recipient;
   resetTestMail();
   $('settings-netwatch-minutes').value=graph.settings.netwatch_minutes;
+  settingsFields=settingsValues();rememberForm($('settings-form'));loadMailWarning();
   $('password-button').hidden=!!state?.account||!state?.password_change;
   $('settings-source').textContent=graph.source?tr("Источник: {0}", graph.source):'';$('import-notes').textContent=graph.import_notes.join('\n');dialog.showModal();
 }
@@ -869,7 +1032,13 @@ async function runDiagnostic(node,target,kind) {
         if(follow)output.scrollTop=output.scrollHeight;
       }else if(message.type==='done'){finished=true;$('diagnostic-status').textContent=message.returncode===0?tr("Команда завершена"):tr("Команда завершена с кодом {0}", message.returncode);}
       else if(message.type==='error'){finished=true;$('diagnostic-status').textContent=serverMessage(message.text);}
-      else if(message.type==='start')$('diagnostic-status').textContent=tr("Выполняется…");
+      else if(message.type==='start'){
+        $('diagnostic-status').textContent=tr("Выполняется…");
+        const sample=state.nodes[node.id]?.addresses.find(item=>item.target===target);
+        const old=/^DNS → ([^;]+)/.exec(sample?.detail)?.[1];
+        if(message.target&&target!==message.target)$('diagnostic-target').textContent+=' · '+
+          (old&&old!==message.target?tr("Сейчас {0}, в последнем опросе {1} в {2} МСК",message.target,old,historyTime(sample.checked_at)):message.target);
+      }
     }
     while(true){
       const {value,done}=await reader.read();pending+=decoder.decode(value||new Uint8Array(),{stream:!done});
@@ -885,7 +1054,34 @@ async function runDiagnostic(node,target,kind) {
 }
 $('diagnostic-stop').addEventListener('click',stopDiagnostic);
 $('diagnostic-dialog').addEventListener('close',stopDiagnostic);
-for(const close of document.querySelectorAll('[data-close]'))close.addEventListener('click',()=>close.closest('dialog').close());
+for(const dialog of document.querySelectorAll('dialog'))dialog.addEventListener('cancel',event=>{
+  if(!mayDiscard(dialog))event.preventDefault();
+});
+for(const close of document.querySelectorAll('[data-close]'))close.addEventListener('click',()=>{
+  const dialog=close.closest('dialog');
+  if(dialog.hasAttribute('aria-busy')||close.closest('.dialog-title')&&!mayDiscard(dialog))return;
+  dialog.close();
+});
+
+function placeNode(node){
+  const extent=item=>({
+    width:Math.max(46,Math.min(item.name.length,24)*8,(item.addresses[0]?.length||0)*6)+16,
+    height:74+Math.ceil(item.addresses.length/8)*8
+  });
+  const occupied=graph.nodes.map(item=>({...extent(item),x:item.x,y:item.y}));
+  const {width,height}=extent(node);
+  const fits=(x,y)=>Math.abs(x)<=1e7&&Math.abs(y)<=1e7&&occupied.every(other=>
+    Math.abs(other.x-x)>=(width+other.width)/2||y>=other.y+other.height||other.y>=y+height);
+  if(fits(node.x,node.y))return;
+  for(let radius=1;;radius++){
+    for(let i=0;i<=radius;i++){
+      for(const [dx,dy] of [[i,radius],[i,-radius],[radius,i],[-radius,i],[-i,radius],[-i,-radius],[radius,-i],[-radius,-i]]){
+        const x=node.x+dx*width,y=node.y+dy*height;
+        if(fits(x,y)){node.x=x;node.y=y;return;}
+      }
+    }
+  }
+}
 $('node-form').addEventListener('submit',async event=>{
   event.preventDefault();
   if(saving||!graph)return;
@@ -896,7 +1092,11 @@ $('node-form').addEventListener('submit',async event=>{
     const target=row.querySelector('.address-input').value.trim(), field=row.querySelector('.comment-input');
     const original=initialAddressComments.get(field);
     const comment=field.value===original?.display?original.original:field.value.trim();
-    if(!target)continue;
+    if(!target){
+      $('node-edit-error').textContent=tr("Введите адрес или удалите строку");
+      row.querySelector('.address-input').focus();
+      return;
+    }
     const key=target.toLowerCase().replace(/\.$/,'');
     const duplicate=addresses.find(a=>a.toLowerCase().replace(/\.$/,'')===key);
     if(duplicate){
@@ -914,6 +1114,7 @@ $('node-form').addEventListener('submit',async event=>{
   const node={id,name:$('node-name').value.trim(),kind:$('node-kind').value.trim(),addresses,address_comments:comments,site,address_channels:channels,notes:$('node-notes').value,enabled:$('node-enabled').checked,allow_offline:$('node-allow-offline').checked,
     x:old?.x??(anchor?offset(anchor.x):view.x+view.w/2),y:old?.y??(anchor?offset(anchor.y):view.y+view.h/2)};
   node.netwatch=$('node-netwatch').checked;
+  if(!old)placeNode(node);
   const revision=Number(dialog.dataset.revision);
   const merge=current=>{
     if(!current||!draftBase)return node;
@@ -962,12 +1163,32 @@ $('delete-node').addEventListener('click',async()=>{
   const editor=nodeEditor,isCurrent=()=>dialog.open&&editor===nodeEditor;
   if(confirm(tr("Удалить узел и все привязанные к нему связи?"))&&await change(g=>{
     g.nodes=g.nodes.filter(n=>n.id!==id);g.edges=g.edges.filter(e=>e.from_id!==id&&e.to_id!==id);
-  },Number(dialog.dataset.revision),null,{form:$('node-form'),errorId:'node-edit-error',isCurrent,generation:Number(dialog.dataset.generation)})&&isCurrent()){
+  },Number(dialog.dataset.revision),null,{form:$('node-form'),errorId:'node-edit-error',isCurrent,generation:Number(dialog.dataset.generation),undoable:true})&&isCurrent()){
     dialog.close();selected=null;drawDetails();
   }
 });
 $('edge-form').addEventListener('submit',async event=>{
   event.preventDefault();const dialog=$('edge-dialog'),id=dialog.dataset.id||newId(),old=graph.edges.find(e=>e.id===id);
+  if(dialog.dataset.id&&!old){$('edge-edit-error').textContent=tr("Связь удалена. Можно сохранить её как новую.");dialog.dataset.id='';return;}
+  const updated=edgeValues(old);
+  if(Number(dialog.dataset.revision)!==graph.revision||Number(dialog.dataset.generation)!==topologyEpoch){
+    for(const select of [$('edge-from'),$('edge-to')]){
+      const current=graph.nodes.find(node=>node.id===updated[select.id]);
+      if(current&&!Array.from(select.options).some(option=>option.value===current.id))
+        select.add(new Option(nodeChoice(current),current.id));
+    }
+  }
+  if(!rebaseForm(dialog,updated,edgeFields,'edge-edit-error')){
+    for(const select of [$('edge-from'),$('edge-to')]){
+      const value=select.value;
+      select.replaceChildren(select.options[0],...graph.nodes.map(n=>new Option(nodeChoice(n),n.id)));
+      select.value=value;
+      if(value&&!select.value){
+        select.required=true;$('edge-edit-error').textContent=tr("Узел удалён. Выберите другой конец связи.");
+      }
+    }
+    return;
+  }
   const from=$('edge-from').value||null,to=$('edge-to').value||null;
   if(from&&from===to&&(old?.from_id!==from||old?.to_id!==to)){$('edge-edit-error').textContent=tr("Выберите два разных узла");return;}
   const points=structuredClone(old?.points||[]);
@@ -980,17 +1201,25 @@ $('edge-form').addEventListener('submit',async event=>{
   }
   const edge={id,from_id:from,to_id:to,label:$('edge-label').value,color:$('edge-color').value,points};
   const submission=formSubmission(dialog,event.currentTarget,'edge-edit-error');
+  reviewConflict(submission);
   if(await change(g=>{const i=g.edges.findIndex(e=>e.id===id);if(i<0)g.edges.push(edge);else g.edges[i]=edge;},Number(dialog.dataset.revision),null,submission)&&submission.isCurrent())dialog.close();
 });
 $('delete-edge').addEventListener('click',async()=>{
   const dialog=$('edge-dialog'),id=dialog.dataset.id;
   const submission=formSubmission(dialog,$('edge-form'),'edge-edit-error');
   if(confirm(tr("Удалить эту связь?"))&&await change(g=>g.edges=g.edges.filter(e=>e.id!==id),
-      Number(dialog.dataset.revision),null,submission)&&submission.isCurrent())dialog.close();
+      Number(dialog.dataset.revision),null,{...submission,undoable:true})&&submission.isCurrent())dialog.close();
 });
 $('settings-form').addEventListener('submit',async event=>{
   event.preventDefault();const dialog=$('settings-dialog');
+  if(!rebaseForm(dialog,settingsValues(),settingsFields,'map-settings-error')){syncTestMail();return;}
   const submission=formSubmission(dialog,event.currentTarget,'map-settings-error');
+  reviewConflict(submission);
+  if(mailRecipient.value.trim()&&mailRecipient.value.trim()!==graph.settings.netwatch_recipient){
+    const release=lockEditorForm(submission.form);
+    try{await loadMailWarning();}finally{release();}
+    if(!submission.isCurrent()||!$('mail-warning').hidden&&!confirm($('mail-warning').textContent))return;
+  }
   if(await change(g=>{
     g.name=$('settings-name').value.trim();
     g.settings.interval=Number($('settings-interval').value);
@@ -1048,6 +1277,7 @@ $('duplicate-node').addEventListener('click',()=>openNode(selected,true));
 $('close-details').addEventListener('click',()=>{selected=null;detailsOpen=false;drawList();drawDetails();});
 function focusMapNodes(nodes){
   if(!nodes.length)return;
+  followSite=false;
   if(diagramOverview)showDiagramOverview(false);
   autoFit=false;
   if(diagramView){
@@ -1074,11 +1304,16 @@ $('edit-tools-toggle').addEventListener('click',()=>{
 });
 $('toggle-list').addEventListener('click',()=>{
   const mobile=mobileLayout.matches;
-  const open=mobile?$('sidebar').classList.toggle('open'):!$('sidebar').classList.toggle('collapsed');
-  $('toggle-list').setAttribute('aria-expanded',String(open));
-  if(open){if(mobile){detailsOpen=false;drawDetails();}$('search').focus();}
+  $('sidebar').classList.remove('collapsed');
+  if(mobile){$('sidebar').classList.add('open');detailsOpen=false;drawDetails();}
+  updateListToggle();$('search').focus();
 });
-$('search').addEventListener('input',()=>drawList());$('filter').addEventListener('change',()=>{drawList();updateSummaryFilter();});
+$('collapse-list').onclick=()=>{
+  $('sidebar').classList.remove('open');$('sidebar').classList.toggle('collapsed',!mobileLayout.matches);
+  updateListToggle();$('toggle-list').focus();
+};
+$('clear-filters').onclick=()=>{$('search').value='';setStatusFilter('all');$('search').focus();};
+$('search').addEventListener('input',()=>drawList());$('filter').addEventListener('change',()=>{summaryFilter=false;drawList();updateSummaryFilter();});
 $('fit').addEventListener('click',fit);
 $('view-classic').addEventListener('click',()=>switchMapView(false));
 $('view-diagram').addEventListener('click',()=>switchMapView(true));
@@ -1090,6 +1325,7 @@ $('diagram-site').addEventListener('change',()=>{
 });
 function zoom(factor,at={x:view.x+view.w/2,y:view.y+view.h/2}) {
   if(view.w*factor<80||view.w*factor>1e7)return;
+  followSite=false;
   autoFit=false;
   view={x:at.x-(at.x-view.x)*factor,y:at.y-(at.y-view.y)*factor,w:view.w*factor,h:view.h*factor};viewChanged();
 }
@@ -1132,7 +1368,7 @@ async function flushKeyboardMoves() {
     while(keyboardMoves.length){
       const move=keyboardMoves.shift();if(!move.dx&&!move.dy)continue;
       if(!move.ids.every(id=>graph?.nodes.some(n=>n.id===id))){keyboardMoves.length=0;toast(tr("Узел больше не существует"));break;}
-      const ok=await change(g=>moveGraphNodes(g,move.ids,move.dx,move.dy));
+      const ok=await change(g=>moveGraphNodes(g,move.ids,move.dx,move.dy),graph.revision,null,{undoable:true});
       if(!ok){keyboardMoves.length=0;await refresh();break;}
       const active=document.activeElement;
       if(editLayout&&!document.querySelector('dialog[open]')&&(active===document.body||svg.contains(active)))nodeElements.get(selected)?.group.focus({preventScroll:true});
@@ -1169,7 +1405,7 @@ function touchGeometry() {
     center:{clientX:(a.clientX+b.clientX)/2,clientY:(a.clientY+b.clientY)/2}};
 }
 function startPinch() {
-  cancelMapDrag();blockMapClick=true;autoFit=false;
+  cancelMapDrag();blockMapClick=true;autoFit=false;followSite=false;
   const pair=touchGeometry();pinch={distance:pair.distance,anchor:world(pair.center),view:{...view}};
   for(const id of touchPointers.keys())if(!svg.hasPointerCapture(id))svg.setPointerCapture(id);
 }
@@ -1197,7 +1433,7 @@ svg.addEventListener('pointerdown',event=>{
     if(touchPointers.size)return;
     blockMapClick=false;
   }
-  if(drag||event.button!==0||event.target.closest('.edge-hit,.address-point,.diagram-site-title'))return;
+  if(drag||event.button!==0||event.target.closest('.edge-hit,.address-point,.diagram-site-title,.diagram-site-link'))return;
   const node=event.target.closest('.map-node');if(node&&!editLayout)return;
   if(node&&(saving||movingWithKeyboard)){toast(tr("Дождитесь завершения сохранения"));return;}
   const additive=event.ctrlKey||event.metaKey||event.shiftKey;
@@ -1233,7 +1469,7 @@ svg.addEventListener('pointermove',event=>{
     const overrides=new Map(drag.ids.map(id=>[id,{dx:drag.dx,dy:drag.dy}]));
     for(const edge of graph.edges)if(layoutSelection.has(edge.from_id)||layoutSelection.has(edge.to_id))updateEdgeGeometry(edge,edgeElements.get(edge.id),overrides);
   }else{
-    if(drag.moved)autoFit=false;
+    if(drag.moved){autoFit=false;followSite=false;}
     const matrix=svg.getScreenCTM();view.x=drag.view.x-(event.clientX-drag.clientX)/matrix.a;view.y=drag.view.y-(event.clientY-drag.clientY)/matrix.d;viewChanged();
   }
 });
@@ -1267,7 +1503,7 @@ async function endMapPointer(event,cancelled=false) {
   }else if(done.id&&done.moved){
     autoFit=false;
     selected=done.id;
-    const ok=await change(g=>moveGraphNodes(g,done.ids,done.dx,done.dy),done.revision);
+    const ok=await change(g=>moveGraphNodes(g,done.ids,done.dx,done.dy),done.revision,null,{undoable:true});
     if(!ok){drawGraph();updateState();}
     if(editLayout)nodeElements.get(selected)?.group.focus({preventScroll:true});
   }else if(done.id)selectNode(done.id,done.additive,true);
@@ -1287,7 +1523,13 @@ function cancelMapGesture() {
 }
 window.addEventListener('blur',cancelMapGesture);
 document.addEventListener('visibilitychange',()=>{if(document.hidden)cancelMapGesture();});
-$('poll-now').addEventListener('click',async()=>{try{await api('api/poll',{method:'POST'});toast(tr("Опрос запланирован"));}catch(e){toast(e.message);}});
+$('poll-now').addEventListener('click',async()=>{
+  $('poll-now').disabled=true;
+  try{
+    const data=await api('api/poll',{method:'POST'});
+    requestedRound=data.round_number;$('poll-now').textContent=tr("Запрошен раунд № {0}",requestedRound);
+  }catch(e){$('poll-now').disabled=false;toast(e.message);}
+});
 let pendingImport=null;
 function importFields(before,after,names,geometry=false){
   const rows=html('ul'), detail=html('details');
@@ -1324,7 +1566,11 @@ function importFields(before,after,names,geometry=false){
 function drawImportPreview(preview){
   const body=$('import-changes');
   body.replaceChildren();
-  $('import-revision').textContent=tr("Текущая ревизия {0}", preview.revision);
+  $('import-revision').textContent=mapLabel({name:graph.name,id:activeMapId||1,personal:state.personal})+' · '+tr("Текущая ревизия {0}", preview.revision);
+  const q=preview.quota;
+  notice('import-quota',q?quotaText(q)+' · '+tr("Цели после замены — {0} → {1}",q.targets,q.after)+
+    (q.archived?' · '+tr("Карта в архиве. При возврате добавится целей — {0}",q.map_targets):'')+
+    (q.blocked?' · '+tr("Превышена квота опроса"):''):'');
   function list(title,items){
     if(!items.length)return;
     const rows=html('ul');
@@ -1340,7 +1586,8 @@ function drawImportPreview(preview){
   if(preview.nodes.reordered)body.append(html('p','muted',tr("Изменится порядок существующих узлов.")));
   if(preview.edges.reordered)body.append(html('p','muted',tr("Изменится порядок существующих связей.")));
   list(tr("Связи с одной исходной точкой будут показаны прямыми"),preview.single_point_edges||[]);
-  list(tr("Новые узлы"),preview.nodes.added.map(nodeDescription));
+  list(tr("Новые узлы"),preview.nodes.added.map(node=>nodeDescription(node)+' · '+
+    (node.netwatch?tr("Netwatch включён"):tr("Netwatch выключен"))));
   list(tr("Удаляемые узлы"),preview.nodes.removed.map(nodeDescription));
   list(tr("Изменения узлов"),preview.nodes.changed.map(({before,after})=>{
     const changes=[];
@@ -1402,6 +1649,8 @@ $('import-file').addEventListener('change',async event=>{
     const source=await file.text();
     let data;
     try{data=JSON.parse(source);}catch{throw new Error(tr("Не удалось прочитать JSON-копию карты"));}
+    if(typeof data?.map==='string'&&Object.hasOwn(data,'config'))
+      throw new Error(tr("Экспорт Friendly Pinger. См. инструкцию в README для python -m netmap.import_friendly. Нужен новый файл БД, даже если карта пуста."));
     if(!Array.isArray(data?.nodes)||!Array.isArray(data.edges))throw new Error(tr("Выберите JSON-копию карты"));
     const complete=['name','source','import_notes','settings'].every(key=>Object.hasOwn(data,key));
     const body=complete?source.replace(/^\uFEFF/,''):JSON.stringify({...current,...data,revision:current.revision});
@@ -1413,8 +1662,8 @@ $('import-form').addEventListener('submit',async event=>{
   const proposed=pendingImport,button=$('apply-import');
   if(!proposed||button.disabled)return;
   button.disabled=true;
-  if(await change(null,proposed.revision,proposed.body,{errorId:'import-error',generation:proposed.generation})){
-    $('import-dialog').close();fit();
+  if(await change(null,proposed.revision,proposed.body,{errorId:'import-error',generation:proposed.generation,form:event.currentTarget})){
+    $('import-dialog').close();$('settings-dialog').close();fit();
   }else{
     button.disabled=graph.revision!==proposed.revision||topologyEpoch!==proposed.generation;
   }
@@ -1432,7 +1681,7 @@ async function previewImport(body,revision,generation){
   if(preview.revision!==graph.revision||generation!==topologyEpoch)
     throw new Error(tr("Карта изменилась. Выберите JSON-копию заново."));
   pendingImport={revision,generation,body};drawImportPreview(preview);
-  $('import-error').textContent='';$('apply-import').disabled=false;
+  $('import-error').textContent='';$('apply-import').disabled=!!(preview.unchanged||preview.quota?.blocked);
   $('import-dialog').showModal();
 }
 $('topology-versions').addEventListener('toggle',async()=>{

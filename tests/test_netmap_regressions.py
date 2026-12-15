@@ -97,9 +97,73 @@ def test_normalized_export_round_trips_and_preview_shows_metadata_and_geometry(t
         assert preview["edges"]["changed"][0]["after"]["geometry"] == [[4.0, 0.0], [1.0, 1.0]]
         result = client.put("/api/map?import_revision=1", content=export.content,
                             headers=REQUEST | {"Content-Type": "application/json"})
-        assert result.json()["revision"] == 2
+        assert result.json()["revision"] == 1
         graph["nodes"][0]["notes"] += "я" * 100
-        assert client.put("/api/map?import_revision=2", json=graph, headers=REQUEST).status_code == 413
+        assert client.put("/api/map?import_revision=1", json=graph, headers=REQUEST).status_code == 413
+
+
+@pytest.mark.parametrize("excluded", ["127.0.0.1", "fe80::4"])
+def test_excluded_dns_answer_prevents_partial_assignment(excluded):
+    graph = Graph(nodes=[host(target="2001:db8::1")])
+    enriched, report = inventory.enrich(graph, {}, {"mix.example": ["2001:db8::1", excluded]})
+    assert enriched == graph
+    assert report["ambiguous_dns"][0]["unconfirmed"] == [excluded]
+
+
+def test_batch_validation_idna_search_and_export_identity(tmp_path):
+    with TestClient(create_app(tmp_path / "map.db", monitoring=False)) as client:
+        client.app.state.monitor.clock = lambda: 100
+        values = ["пример.рф", "https://bad.example:1234", "xn--e1afmkfd.xn--p1ai"]
+        rows = client.post("/api/map/addresses", headers=REQUEST, json=values).json()["rows"]
+        assert rows[0] == rows[2] == {"target": values[2]}
+        assert "URL" in rows[1]["error"]
+        graph = Graph(nodes=[host()]).model_dump()
+        graph["nodes"][0]["addresses"] = values
+        invalid = client.put("/api/map", headers=REQUEST, json=graph)
+        assert invalid.status_code == 422
+        assert invalid.json()["detail"][0]["loc"] == ["body", "nodes", 0, "addresses", 1]
+        graph["nodes"][0]["addresses"] = values[:1]
+        assert client.put("/api/map", headers=REQUEST, json=graph).status_code == 200
+        assert client.get("/api/state").json()["idna"] == {values[2]: values[0]}
+        assert "netmap-1-r1-1970-01-01.json" in client.get("/api/export").headers["Content-Disposition"]
+
+
+def test_manual_poll_completion_survives_later_automatic_rounds(tmp_path):
+    with TestClient(create_app(tmp_path / "map.db", monitoring=False)) as client:
+        monitor = client.app.state.monitor
+        monitor.clock = lambda: 100
+        number = client.post("/api/poll", headers=REQUEST).json()["round_number"]
+        assert number == 1
+        client.portal.call(monitor.round)
+        monitor.clock = lambda: 120
+        client.portal.call(monitor.round)
+        info = client.get("/api/state").json()["monitor"]
+        assert info["completed_round"] == 2 and info["manual_completions"] == {"1": 100}
+
+
+def test_combined_enrichment_joins_sources_by_node_and_address():
+    from netmap.enrich import prepare
+
+    network = {"routers": {"edge": {"ip": "192.0.2.1", "interfaces": {
+        "uplink": {"ip": "192.0.2.7", "role": "provider"}}}}}
+    result, report = prepare(Graph(nodes=[host()]), network, ["inventory", "labels", "comments"],
+                             {}, {"192.0.2.7": {"wan"}})
+    row = report["addresses"][1]
+    assert row["address"] == result.nodes[0].addresses[1] == "192.0.2.7"
+    assert row["channel"] == "wan" and "uplink" in row["comment"]
+    assert set(row["evidence"]) == {"inventory", "channel", "comments"}
+
+
+def test_wan_evidence_and_private_provider_overlap():
+    network = {"sites": {"North": {"wan_ip": "100.64.0.2/24", "subnets": ["100.64.0.0/24"]}},
+               "vpn-servers": {"svc": {"site": "North", "ip": "8.8.8.8"}}}
+    graph = Graph(nodes=[host(target="100.64.0.2"), host("svc", "8.8.8.8")])
+    updated, report = labels.annotate(graph, network, {})
+    assert not updated.nodes[0].address_channels and report["site_conflicts"][0]["review_required"]
+    assert report["changes"][-1]["match"] == "vpn-servers/svc/ip"
+    described, details = comments.annotate(updated, network)
+    assert described.nodes[0].address_comments["100.64.0.2"].startswith("WAN")
+    assert details["site_conflicts"][0]["review_required"]
 
 
 def test_history_search_returns_removed_objects_and_last_target_closes_immediately(tmp_path):

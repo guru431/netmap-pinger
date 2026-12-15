@@ -546,12 +546,32 @@ function drawDiagramSiteBar({points,bar}) {
 }
 
 function drawDiagramSiteLink({sites,edges,points,label,routing}) {
-  const group = elem('g',{class:'diagram-site-link'});
+  const group = elem('g',{class:'diagram-site-link',role:'button',tabindex:0});
   const fallback=routing==='shared'?tr('Общий коридор'):routing==='direct'?tr('Прямой маршрут'):'';
   if(fallback)label=[label,fallback].filter(Boolean).join(' · ');
   const d = points.map(([x,y],i)=>`${i?'L':'M'}${x} ${y}`).join(' ');
   group.append(elem('path',{class:'diagram-site-link-path',d}),
     elem('title',{},`${sites.map(name=>name||tr("Без площадки")).join(' ↔ ')}${label?' · '+label:''}`));
   group.dataset.edges = edges.join(' ');
+  group.append(elem('path',{d,fill:'none',stroke:'transparent','stroke-width':14,'pointer-events':'stroke'}));
+  const open=()=>{
+    const dialog=$('site-links-dialog'),list=$('site-links-list');
+    list.replaceChildren();
+    for(const edge of graph.edges.filter(edge=>edges.includes(edge.id))){
+      const pair=[edge.from_id,edge.to_id].map(id=>graph.nodes.find(node=>node.id===id));
+      const row=html('div','edge-detail');
+      row.append(html('strong','',pair.map(nodeChoice).join(' ↔ ')),html('p','',edge.label));
+      const show=html('button','text-button',tr("Показать оба на карте"));
+      show.onclick=()=>{dialog.close();focusMapNodes(pair);};row.append(show);
+      for(const node of pair){
+        const button=html('button','text-button',tr("Открыть узел {0}",nodeChoice(node)));
+        button.onclick=()=>{dialog.close();selectNode(node.id);};row.append(button);
+      }
+      list.append(row);
+    }
+    dialog.showModal();
+  };
+  group.addEventListener('click',open);
+  group.addEventListener('keydown',event=>{if(event.key==='Enter'||event.key===' '){event.preventDefault();open();}});
   return group;
 }

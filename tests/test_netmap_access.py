@@ -63,7 +63,8 @@ def test_original_map_opens_for_admin_and_grants_apply_per_map(managed_db):
         member = sign_in(client, "MEMBER")
         assert client.get("/api/state", headers=member).json()["graph"] is None
         assert client.get("/api/state?map_id=1", headers=member).status_code == 404
-        assert client.get("/api/maps", headers=member).json() == {"maps": []}
+        listing = client.get("/api/maps", headers=member).json()
+        assert listing["maps"] == [] and listing["quota"]["targets"] == 0
         assert client.get("/api/admin/directory", headers=member).status_code == 403
         assert client.post("/api/maps", headers=member, json={"name": "Shared", "personal": False}).status_code == 403
         shared = client.post("/api/maps", headers=admin, json={"name": "Shared", "personal": False}).json()["id"]
@@ -261,6 +262,9 @@ def test_personal_quotas_and_account_map_permissions_before_json(managed_db, mon
         assert client.post("/api/maps", headers=editor, json={"name": "Overflow"}).status_code == 409
         private = Graph(nodes=[Node(id="host", name="Targets", x=0, y=0,
                                     addresses=[TARGET, "192.0.2.6"])]).model_dump()
+        preview = client.post(f"/api/map/preview?map_id={personal}", headers=editor, json=private).json()
+        assert preview["quota"]["blocked"] and preview["quota"]["after"] == 2
+        assert preview["quota"]["targets"] == 0 and preview["quota"]["maps"] == 1
         assert client.put(f"/api/map?map_id={personal}", headers=editor, json=private).status_code == 409
         assert client.put(f"/api/admin/users/{user}/state", headers=admin, json={"disabled": True}).status_code == 200
         assert personal not in client.app.state.monitors
@@ -495,7 +499,7 @@ def test_policy_preview_and_conditional_state_keep_map_permissions(managed_db):
         old = client.get(policy, headers=other_admin_tab).json()
         proposed = old | {"networks": []}
         assert client.post(policy + "/preview", headers=admin, json=proposed).json() == {
-            "enabled": 0, "disabled": 1, "dns": 0, "revision": old["revision"]}
+            "enabled": 0, "disabled": 1, "allowed": 0, "denied": 1, "dns": 0, "revision": old["revision"]}
         assert client.put(policy, headers=admin, json=proposed).status_code == 200
         assert client.put(policy, headers=other_admin_tab, json=old).status_code == 409
         assert client.post(policy + "/preview", headers=viewer, json=proposed).status_code == 403
@@ -525,7 +529,7 @@ def test_shared_policy_preview_reads_topology_without_monitor(managed_db):
         app.state.monitors.pop(map_id)
         response = client.post(endpoint + "/preview", headers=admin, json={"networks": [], "revision": revision})
         assert response.status_code == 200
-        assert response.json() == {"enabled": 0, "disabled": 1, "dns": 0, "revision": revision}
+        assert response.json() == {"enabled": 0, "disabled": 1, "allowed": 0, "denied": 1, "dns": 0, "revision": revision}
 
 
 def test_body_limit_responds_to_streamed_password_request(tmp_path, monkeypatch):
@@ -551,11 +555,17 @@ def test_previous_topology_is_retained_and_previewed_without_old_settings(manage
     with TestClient(create_app(managed_db, monitoring=False), base_url="https://testserver") as client:
         admin = sign_in(client, "admin")
         initial = client.get("/api/export?map_id=1", headers=admin).json()
+        initial["nodes"][0]["netwatch"] = False
+        initial = client.put("/api/map?map_id=1", headers=admin, json=initial).json()
         replacement = initial | {"nodes": []}
         replacement["settings"] = initial["settings"] | {"interval": 7.5}
         response = client.put("/api/map", params={"map_id": 1, "import_revision": initial["revision"]},
                               headers=admin, json=replacement)
         assert response.status_code == 200
+        for _ in range(6):
+            repeated = client.put("/api/map", params={"map_id": 1, "import_revision": response.json()["revision"]},
+                                  headers=admin, json=replacement)
+            assert repeated.json() == response.json()
         version, = client.get("/api/map/versions?map_id=1", headers=admin).json()["versions"]
         endpoint = f"/api/map/versions/{version['id']}"
         previous = client.get(endpoint, params={"map_id": 1}, headers=admin).json()

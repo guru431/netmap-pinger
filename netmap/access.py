@@ -304,7 +304,12 @@ async def change_password(body: PasswordRequest, request: Request):
 @router.get("/maps")
 async def list_maps(request: Request):
     user = require_user(request)
-    return {"maps": [dict(row) | {"access": LEVELS[row["access"]], "personal": bool(row["personal"]),
+    accounts = request.app.state.accounts
+    quota = accounts.quota(user["id"])
+    quota["archived_targets"] = {row["id"]: accounts.target_count(request.app.state.store.for_map(row["id"]).graph())
+                                  for row in accounts.personal_maps(user["id"], include_archived=True)
+                                  if accounts.archived(row["id"])}
+    return {"quota": quota, "maps": [dict(row) | {"access": LEVELS[row["access"]], "personal": bool(row["personal"]),
                                   "archived": bool(row["archived"])}
                      for row in request.app.state.accounts.map_access(user, names=True)]}
 
@@ -474,7 +479,7 @@ async def preview_policy(map_id: Identifier, body: ProbePolicy, request: Request
     networks = parse_policy(body.networks)
     state = request.app.state
     current = state.policies.get(map_id)
-    result = {"enabled": 0, "disabled": 0, "dns": 0, "revision": body.revision}
+    result = {"enabled": 0, "disabled": 0, "allowed": 0, "denied": 0, "dns": 0, "revision": body.revision}
     graph = state.store.for_map(map_id).graph()
     targets = {target for node in graph.nodes if node.enabled for target in node.addresses}
     for target in targets:
@@ -483,6 +488,7 @@ async def preview_policy(map_id: Identifier, body: ProbePolicy, request: Request
         except ValueError:
             result["dns"] += 1
             continue
+        result["allowed" if allowed else "denied"] += 1
         if allowed != permits_address(target, current):
             result["enabled" if allowed else "disabled"] += 1
     return result

@@ -20,6 +20,7 @@ from .store import Store
 def sections(text: str) -> dict[str, dict]:
     data, section, nested = {}, None, None
     for number, line in enumerate(text.splitlines(), 1):
+        line = line.rstrip()
         if match := re.fullmatch(r"\[([^]]+)\]", line):
             section = match[1]
             if section in data:
@@ -31,6 +32,8 @@ def sections(text: str) -> dict[str, dict]:
             if nested in data[section]:
                 raise ValueError(f"{section}: повтор или конфликт поля {nested}, строка {number}")
             data[section][nested] = {}
+        elif line.lstrip().startswith("["):
+            raise ValueError(f"Некорректная секция Friendly Pinger, строка {number}: {line}")
         elif section is not None and "=" in line:
             key, value = line.strip().split("=", 1)
             use_nested = nested is not None and line.startswith(("  ", "\t\t"))
@@ -58,6 +61,8 @@ def color(value: str) -> str:
 def convert(bundle: dict) -> Graph:
     raw = base64.b64decode(bundle["map"], validate=True).decode("cp1251")
     source = sections(raw)
+    if not any(re.fullmatch(r"(Device|Line)\d+", key) for key in source):
+        raise ValueError("Нет секций устройств или линий Friendly Pinger")
     config = sections(bundle["config"])
     types = {value.get("ID"): value for key, value in config.items()
              if re.fullmatch(r"Device\d+", key)}
@@ -73,9 +78,14 @@ def convert(bundle: dict) -> Graph:
         if isinstance(label, dict):
             try:
                 count = int(label.get("Count", 0))
+                items = {key for key in label if re.fullmatch(r"Item\d+", key)}
                 if count < 0 or count > len(label) or any(f"Item{i}" not in label for i in range(count)):
                     raise ValueError("Count exceeds the available label fields")
-                lines = [label[f"Item{i}"] for i in range(count)]
+                if len(items) != count:
+                    notes.append(f"{key}: Count отсутствует или занижен; лишние строки Name включены по индексам.")
+                    lines = [label[item] for item in sorted(items, key=lambda item: int(item[4:]))]
+                else:
+                    lines = [label[f"Item{i}"] for i in range(count)]
             except ValueError:
                 notes.append(f"{key}: некорректный Count или отсутствует Item в Name; имя заменено адресом устройства.")
                 lines = []

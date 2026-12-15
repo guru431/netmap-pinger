@@ -156,7 +156,7 @@ class Netwatch:
         if episode and not episode["announced"] and now - episode["last_down_at"] > gap_after:
             episode = None
         elapsed = (episode["elapsed"] or 0) if episode else 0
-        remaining = max(0, threshold * 60 - elapsed) if episode and not episode["announced"] else None
+        remaining = max(0, threshold * 60 - elapsed) if ready and episode and not episode["announced"] else None
         return {"ready": ready, "started_at": episode["started_at"] if episode else None,
                 "remaining": remaining, "suppressed_until": suppressed_until,
                 "delivery": dict(event) if event else None}

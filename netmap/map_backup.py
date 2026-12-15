@@ -16,7 +16,9 @@ from .model import Graph, address
 from .statistics import HISTOGRAM_SCALE, RETENTION, histogram_code
 from .store import Store
 
-VERSION = 2
+VERSION = 3
+CONTEXT = ("node_id", "changed_at", "name", "site", "added")
+WORK = ("node_id", "site", "since", "until", "reason")
 HISTORY = ("id", "map_id", "node_id", "node_name", "target", "status", "started_at",
            "last_at", "ended_at", "initial", "detail")
 DETAIL = ("history_id", "observed_at", "detail")
@@ -48,7 +50,15 @@ def export_backup(database, map_id, output, *, clock=time.time):
         staged = Path(scratch) / "map.sqlite"
         with closing(sqlite3.connect(staged)) as archive, archive:
             archive.execute("CREATE TABLE map_data (version, map_id, graph, captured_at)")
-            archive.execute("INSERT INTO map_data VALUES (?,?,?,?)", (VERSION, map_id, graph.model_dump_json(), clock()))
+            captured = clock()
+            archive.execute("INSERT INTO map_data VALUES (?,?,?,?)", (VERSION, map_id, graph.model_dump_json(), captured))
+            for table, columns in (("node_context", CONTEXT), ("maintenance_windows", WORK)):
+                archive.execute(f"CREATE TABLE {table} ({','.join(columns)})")
+                if source.execute("SELECT 1 FROM sqlite_schema WHERE name=?", (table,)).fetchone():
+                    sql = f"SELECT {','.join(columns)} FROM {table} WHERE map_id=?"
+                    rows = (source.execute(sql + " AND until<=?", (map_id, captured))
+                            if table == "maintenance_windows" else source.execute(sql + " ORDER BY rowid", (map_id,)))
+                    archive.executemany(f"INSERT INTO {table} VALUES ({','.join('?' for _ in columns)})", rows)
             has_bindings = source.execute("SELECT 1 FROM sqlite_schema WHERE name='probe_bindings'").fetchone()
             bindings = source.execute("""SELECT node_id,target,bound_at FROM probe_bindings
                 WHERE map_id=?""", (map_id,)).fetchall() if has_bindings else []
@@ -178,10 +188,10 @@ def restore_archive(database, archive, username):
         raise ValueError("Not a map backup")
     header, = select(archive, "map_data", ("version", "map_id", "graph")).fetchmany(2)
     version, source_id, raw_graph = tuple(header)
-    if version not in (1, VERSION) or type(source_id) is not int or source_id <= 0:
+    if version not in (1, 2, VERSION) or type(source_id) is not int or source_id <= 0:
         raise ValueError("Unsupported map backup version")
-    captured_at = archive.execute("SELECT captured_at FROM map_data").fetchone()[0] if version == VERSION else None
-    if version == VERSION and not number(captured_at):
+    captured_at = archive.execute("SELECT captured_at FROM map_data").fetchone()[0] if version >= 2 else None
+    if version >= 2 and not number(captured_at):
         raise ValueError("Invalid map backup snapshot time")
     graph = Graph.model_validate_json(raw_graph)
     revision = graph.revision
@@ -199,6 +209,19 @@ def restore_archive(database, archive, username):
             map_id = Accounts(conn, initialize=False).insert_map(graph, owner["id"])
             conn.execute("INSERT INTO map_archives VALUES (?)", (map_id,))
             restore_history(archive, conn, source_id, map_id)
+            if version >= 3:
+                for node, ts, name, site, added in select(archive, "node_context", CONTEXT):
+                    if (not isinstance(node, str) or not node or not number(ts) or added not in (0, 1)
+                            or not ((name is None and site is None) or (isinstance(name, str) and isinstance(site, str)))):
+                        raise ValueError("Invalid node context")
+                    conn.execute("INSERT INTO node_context VALUES (?,?,?,?,?,?)", (map_id, node, ts, name, site, added))
+                for node, site, start, end, reason in select(archive, "maintenance_windows", WORK):
+                    if (not number(start) or not number(end) or not start < end <= captured_at
+                            or (node is None) == (site is None) or not isinstance(node or site, str)
+                            or not (node or site) or not isinstance(reason, str) or not reason.strip()):
+                        raise ValueError("Invalid completed maintenance")
+                    conn.execute("""INSERT INTO maintenance_windows (map_id,node_id,site,since,until,reason,suppress_mail)
+                                    VALUES (?,?,?,?,?,?,0)""", (map_id, node, site, start, end, reason))
             restore_statistics(archive, conn, source_id, map_id)
             if "probe_bindings" in tables:
                 addresses = {(node.id, target) for node in graph.nodes for target in node.addresses}
@@ -232,17 +255,20 @@ def verify_backup(input_file):
         with closing(Store(database)) as store:
             Accounts(store.conn).create_initial_admin("verification", "verification")
         archive.execute("BEGIN")
+        history = archive.execute("SELECT count(*), min(started_at), max(last_at) FROM history").fetchone()
         map_id, source_id, revision = restore_archive(database, archive, "verification")
         with closing(read_only(database)) as verified:
             graph = Graph.model_validate_json(verified.execute(
                 "SELECT body FROM topology WHERE id=?", (map_id,)).fetchone()[0])
-            history = verified.execute("""SELECT count(*), min(started_at), max(last_at)
-                FROM history WHERE map_id=? AND (status<>'paused' OR detail<>?)""",
-                                       (map_id, MAP_PAUSES["archived"])).fetchone()
+            restored = verified.execute("SELECT count(*) FROM history WHERE map_id=?", (map_id,)).fetchone()[0]
+            work = verified.execute("SELECT count(*) FROM maintenance_windows WHERE map_id=?", (map_id,)).fetchone()[0]
             statistics = verified.execute("""SELECT count(*), min(first_at), max(last_at)
                 FROM probe_statistics WHERE map_id=?""", (map_id,)).fetchone()
             return {"verified": True, "name": graph.name, "source_map_id": source_id,
                     "source_revision": revision, "nodes": len(graph.nodes),
+                    "added_pauses": restored - history[0], "completed_maintenance": work,
+                    "excluded": ["accounts", "permissions", "policies", "live_probes", "topology_versions",
+                                 "mail_recipient", "mail_queue", "mail_pauses", "ongoing_and_future_maintenance"],
                     "history": dict(zip(("intervals", "first_at", "last_at"), history)),
                     "statistics": dict(zip(("buckets", "first_at", "last_at"), statistics))}
 

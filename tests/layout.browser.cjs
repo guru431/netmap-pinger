@@ -56,7 +56,8 @@ async function check(browserType, mobile=false) {
     const awaitingProbe=new Set();
     let availableWatch=null,watchRequests=0,remoteRevisions=0,heldSave=null;
     const historyQueries=[];
-    let comparisonFixture=false,compareRequests=0;
+    let comparisonFixture=false,compareRequests=0,mailEnabled=true,queueSize=0;
+    const maintenance=[];
     let account=null;
     const directory={users:[{id:1,username:'fixture-admin',admin:true}],groups:[],members:[]};
     const maps=[{id:1,name:'Initial map',personal:false,access:'edit'},{id:2,name:'Shared map',personal:false,access:'edit'}];
@@ -76,6 +77,7 @@ async function check(browserType, mobile=false) {
     await page.route('https://netmap.test/**',async route=>{
       const url=new URL(route.request().url()),name=url.pathname;
       if(name==='/api/state'){
+        if(url.searchParams.get('map_id')==='404')return route.fulfill({status:404,json:{detail:'Missing'}});
         if(stateUnavailable)return route.fulfill({status:503,body:'Fixture outage'});
         const map=account&&maps.find(map=>map.id===Number(url.searchParams.get('map_id')||1));
         const nodes=Object.fromEntries(stored.nodes.map(node=>{
@@ -89,11 +91,18 @@ async function check(browserType, mobile=false) {
           });
           return [node.id,{status,addresses}];
         }));
-        return route.fulfill({json:{graph:map?{...stored,name:map.name}:stored,nodes,server_time:100,stale_after:45,
+        return route.fulfill({json:{graph:map?{...stored,name:map.name}:stored,nodes,server_time:100,stale_after:45,netwatch_mail:mailEnabled,
+          idna:{'xn--e1afmkfd.xn--p1ai':'пример.рф'},
           monitor:{last_completed:100,running:true,duration:0,completed:0,targets:0},
           ...(map&&{account,map_id:map.id,personal:map.personal,access:account.admin||map.personal?'edit':'view'})}});
       }
-      if(name==='/api/maintenance')return route.fulfill({json:{items:[]}});
+      if(name==='/api/maintenance'){
+        if(route.request().method()==='POST'){
+          const item={id:1,...route.request().postDataJSON()};
+          maintenance.push(item);return route.fulfill({json:{id:item.id}});
+        }
+        return route.fulfill({json:{items:maintenance}});
+      }
       if(name==='/watch/navigation.json'||name==='/api/watch'){
         watchRequests++;
         return availableWatch?route.fulfill({json:availableWatch}):route.fulfill({status:503,body:'Fixture outage'});
@@ -111,7 +120,7 @@ async function check(browserType, mobile=false) {
       }
       if(name.endsWith('probe-policy/preview')){
         policyPreviews.push(name);
-        return route.fulfill({json:{enabled:0,disabled:1,dns:0,revision:0}});
+        return route.fulfill({json:{enabled:0,disabled:1,allowed:0,denied:1,dns:0,revision:0}});
       }
       if(name==='/api/admin/users'){
         const user={id:2,username:route.request().postDataJSON().username,admin:false};
@@ -134,6 +143,10 @@ async function check(browserType, mobile=false) {
         const map=maps.find(item=>item.id===Number(url.searchParams.get('map_id')||1));
         return route.fulfill({json:{...stored,name:map.name},
           headers:{'Content-Disposition':'attachment; filename="network-map.json"'}});
+      }
+      if(name==='/api/map/addresses'){
+        return route.fulfill({json:{rows:route.request().postDataJSON().map(target=>
+          target.includes('/')?{error:'Invalid URL'}:{target:target.toLowerCase()})}});
       }
       if(name==='/api/map'){
         if(heldSave)await heldSave;
@@ -163,7 +176,7 @@ async function check(browserType, mobile=false) {
         assert.equal(next.revision,stored.revision);
         assert.equal(next.nodes.length,stored.nodes.length);
         assert.equal(next.edges.length,stored.edges.length);
-        if(account)return route.fulfill({json:{revision:stored.revision,nodes:{added:[],removed:[],changed:[]},
+        if(account)return route.fulfill({json:{revision:stored.revision,unchanged:true,nodes:{added:[],removed:[],changed:[]},
           edges:{added:[],removed:[],changed:[]},metadata:{},settings:{},stopped_targets:[]}});
         return route.fulfill({json:{revision:stored.revision,
           nodes:{added:[newNode],removed:[stored.nodes.find(n=>n.id==='d')],
@@ -187,6 +200,9 @@ async function check(browserType, mobile=false) {
       if(name==='/api/history'){
         const query=Object.fromEntries(url.searchParams);
         historyQueries.push(query);
+        if(query.node_id==='a'&&query.level==='node')return route.fulfill({json:{
+          items:[],timeline:[[Number(query.since),Number(query.until),'up',1]],work_spans:[],
+          summary:{observed:86400,duration:86400,states:{up:86400}},server_time:100,recorded_since:80}});
         if(query.node_id==='b')return route.fulfill({status:503,json:{detail:'Fixture error'}});
         const item={id:1,node_id:query.node_id||'a',node_name:query.node_id?'Удалённый узел':'Первый результат',
           started_at:80,ended_at:95,duration:15,status:'down',target:query.node_id?'':'192.0.2.1',
@@ -194,7 +210,7 @@ async function check(browserType, mobile=false) {
         return route.fulfill({json:{items:[item],next_cursor:query.node_id?null:'fixture-cursor',recorded_since:80}});
       }
       if(name==='/api/operations')return route.fulfill({json:{maps:[{id:1,name:'Layout test',
-        collector:{status:'ready',completed:2,targets:2,last_completed:100}}],mail:null}});
+        collector:{status:'ready',completed:2,targets:2,last_completed:100}}],mail:{status:'ready',queued:queueSize,oldest_age:queueSize?3000:null,last_delivered:null}}});
       if(name==='/api/netwatch/test')return route.fulfill({json:{sent:true}});
       if(name==='/api/statistics'||name==='/api/statistics/compare'){
         const measurement={sent:3,received:2,errors:1,loss:100/3,rtt_ms:{min:10,median:14,p95:18,max:20,mean:15,stddev:5}};
@@ -313,6 +329,9 @@ async function check(browserType, mobile=false) {
     assert.equal(await page.locator('#edge-layer > g.diagram-link-remote').first().isVisible(),false);
     assert.deepEqual(await page.locator('.diagram-site-link').evaluateAll(links=>links.map(link=>[link.dataset.edges,link.textContent])),
       [['internal new','Без площадки ↔ Site B · ×2']]);
+    await page.locator('.diagram-site-link').press('Enter');
+    assert.equal(await page.locator('#site-links-list .edge-detail').count(),2);
+    await page.locator('#site-links-dialog [data-close]').click();
     assert.equal(await page.locator('.edge-open, .edge-end').count(),0);
     assert.deepEqual(await page.locator('[data-id="a"] .diagram-target').allTextContents(),['192.0.2.1','router.example']);
     assert.deepEqual(await page.locator('[data-id="a"] .diagram-channel').allTextContents(),['LAN','WAN']);
@@ -459,9 +478,10 @@ async function check(browserType, mobile=false) {
     await clickNode('b',mobile?null:'Meta',mobile);assert.deepEqual(await selection(),['a','b']);
     if(mobile)await page.locator('#toggle-list').click();
     await page.locator('#search').fill('c');
+    await page.locator('#visible-selection').waitFor();
     await page.keyboard.press('ArrowRight');assert.equal(writes,3);
     await page.locator('#search').fill('');
-    if(mobile)await page.locator('#toggle-list').click();
+    if(mobile)await page.locator('#collapse-list').click();
     await page.locator('#settings-button').click();
     await page.locator('#settings-name').press('ArrowRight');assert.equal(writes,3);
     await page.locator('#settings-dialog [data-close]').first().click();
@@ -552,7 +572,8 @@ async function check(browserType, mobile=false) {
     assert.notEqual(copy.id,original.id);
     assert.deepEqual(copy,{...original,id:copy.id,name:'New router',addresses:['192.0.2.2','router.example'],
       address_comments:{'192.0.2.2':'New LAN','router.example':'DNS\nsecondary'},address_channels:{'192.0.2.2':'lan','router.example':'wan'},
-      enabled:true,allow_offline:false,netwatch:false,x:original.x+60,y:original.y+60});
+      enabled:true,allow_offline:false,netwatch:false,x:copy.x,y:copy.y});
+    assert.ok(beforeDuplicate.nodes.every(n=>Math.abs(n.x-copy.x)>40||Math.abs(n.y-copy.y)>70));
     assert.deepEqual(stored.nodes.slice(0,-1),beforeDuplicate.nodes);
     assert.deepEqual(stored.edges,beforeDuplicate.edges);
     assert.equal(await page.locator('#detail-name').textContent(),copy.name);
@@ -632,6 +653,17 @@ async function check(browserType, mobile=false) {
     assert.equal(historyQueries.at(-1).node_id,'__incident__');
     assert.equal(historyQueries.at(-1).cursor,undefined);
     await page.locator('#history-timeline').waitFor();
+    await page.evaluate(()=>{$('history-dialog').close();openHistory('a');});
+    const coverageBar=page.locator('#history-timeline rect').first();
+    await coverageBar.waitFor();
+    assert.equal(Number(historyQueries.at(-1).until)-Number(historyQueries.at(-1).since),86400);
+    assert.equal(Number(historyQueries.at(-1).until),100);
+    assert.ok(await coverageBar.evaluate(el=>{
+      const svg=el.closest('svg'),bounds=el.getBoundingClientRect();
+      return Math.abs(bounds.width-svg.clientWidth)<1&&Math.abs(bounds.height-svg.clientHeight)<1;
+    }));
+    await page.locator('#history-from').fill('1970-01-01T03:00:20');
+    for(const id of ['history-share','history-download','history-more'])assert.ok(await page.locator('#'+id).isHidden());
     await page.locator('#history-dialog [data-close]').click();
     await page.locator('#settings-button').click();
     const recipient=page.getByLabel('Почта для уведомлений');
@@ -668,6 +700,11 @@ async function check(browserType, mobile=false) {
     assert.deepEqual(statisticsQuery,{period:'1y',page:'1',site:'Site B',channel:'wan'});
     await plot.press('ArrowLeft');
     assert.match(await statistics.locator('.statistics-cursor').textContent(),/Нет измерений/);
+    if(mobile){
+      const before=await statistics.locator('.statistics-cursor').textContent();
+      await plot.tap({position:{x:5,y:12}});
+      assert.notEqual(await statistics.locator('.statistics-cursor').textContent(),before);
+    }
     assert.equal(await statistics.evaluate(dialog=>dialog.scrollWidth<=dialog.clientWidth),true);
     if(screenshotDir)await page.screenshot({path:path.join(screenshotDir,`${browserType.name()}-${mobile?'touch':'desktop'}-statistics.png`)});
     await statistics.getByRole('button',{name:'Закрыть'}).click();
@@ -844,9 +881,10 @@ async function check(browserType, mobile=false) {
     account=directory.users[0];
     await page.goto('https://netmap.test/?map=2');
     await page.locator('#maps-button').waitFor();
-    assert.equal(await page.locator('#maps-button').textContent(),'Shared map');
+    assert.equal(await page.locator('#maps-button').textContent(),'Shared map · общая · № 2');
     await page.evaluate(()=>previewImport(JSON.stringify(graph),graph.revision,topologyEpoch));
     const exportLink=page.locator('#import-export');
+    assert.ok(await page.locator('#apply-import').isDisabled());
     assert.equal(await exportLink.getAttribute('href'),'api/export?map_id=2');
     let savedMap;
     if(browserType.name()==='firefox'){
@@ -936,7 +974,10 @@ async function check(browserType, mobile=false) {
         try{
           await page.locator('#node-form button[type=submit]').click();
           await request;
-          await page.locator('#node-dialog [data-close]').first().click();
+          assert.equal(await page.locator('#node-dialog [data-close]').first().isDisabled(),true);
+          await page.keyboard.press('Escape');
+          assert.equal(await page.locator('#node-dialog').isVisible(),true);
+          await page.evaluate(()=>$('node-dialog').close());
           await page.evaluate(()=>openNode('b'));
           await page.locator('#node-name').fill('Unsubmitted draft');
           rejectSave=conflict;
@@ -946,6 +987,7 @@ async function check(browserType, mobile=false) {
         assert.equal(await page.locator('#node-name').inputValue(),'Unsubmitted draft');
         assert.equal(await page.locator('#node-conflict').isHidden(),true);
         assert.equal(await page.locator('#node-edit-error').textContent(),'');
+        page.once('dialog',dialog=>dialog.accept());
         await page.locator('#node-dialog [data-close]').first().click();
       }
       await page.evaluate(()=>openNode('b'));
@@ -956,6 +998,7 @@ async function check(browserType, mobile=false) {
       assert.equal(await page.locator('#node-name').inputValue(),'My draft survives rollback');
       await page.locator('#node-form button[type=submit]').click();
       await page.locator('#node-conflict').waitFor();
+      page.once('dialog',dialog=>dialog.accept());
       await page.locator('#node-dialog [data-close]').first().click();
       stored={...fixture(),revision:3};
       stored.nodes.forEach(node=>{node.site='Склад';});
@@ -987,6 +1030,73 @@ async function check(browserType, mobile=false) {
       assert.equal(await page.locator('#map').isVisible(),true);
       assert.equal(await page.evaluate(()=>document.activeElement.dataset.id),'b');
       const bounds=()=>page.locator('#zoom-in').boundingBox();
+      await page.locator('#zoom-in').click();
+      const zoomed=await page.evaluate(()=>({...view}));
+      stored.revision++;stored.settings.interval=45;
+      await page.evaluate(()=>refresh());
+      assert.deepEqual(await page.evaluate(()=>view),zoomed);
+      await page.locator('#view-classic').click();
+      await page.locator('#edit-tools-toggle').click();
+      await page.locator('#edit-layout').click();
+      if(mobile){
+        for(const id of ['view-classic','edit-layout','group-select','add-node']){
+          assert.ok((await page.locator('#'+id).boundingBox()).height>=43.9,id);
+        }
+        await page.setViewportSize({width:844,height:390});
+        assert.ok((await page.locator('#map').boundingBox()).height>90);
+        await page.setViewportSize({width:390,height:844});
+      }
+      await page.locator('#edit-layout').click();
+      const beforeDelete=structuredClone(stored);
+      await page.evaluate(()=>openNode('a'));
+      const address=page.locator('#node-addresses .address-input').first();
+      await address.fill(' ');
+      await page.locator('#node-form button[type=submit]').click();
+      assert.equal(await address.evaluate(el=>el===document.activeElement),true);
+      assert.deepEqual(stored,beforeDelete);
+      await address.fill('192.0.2.1');
+      await address.evaluate(el=>{
+        const clipboardData=new DataTransfer();
+        clipboardData.setData('text/plain','192.0.2.7\n192.0.2.1\nhttps://bad.example\n192.0.2.8');
+        el.dispatchEvent(new ClipboardEvent('paste',{clipboardData,cancelable:true}));
+      });
+      await page.locator('#paste-preview button').first().click();
+      assert.deepEqual(await page.locator('#node-addresses .address-input').evaluateAll(fields=>fields.map(el=>el.value)),
+        ['192.0.2.1','192.0.2.7','192.0.2.8','router.example']);
+      assert.equal(await page.locator('#node-addresses .comment-input').first().inputValue(),'LAN');
+      page.once('dialog',dialog=>dialog.dismiss());
+      await page.keyboard.press('Escape');
+      assert.ok(await page.locator('#node-dialog').isVisible());
+      page.once('dialog',dialog=>dialog.accept());
+      await page.locator('#delete-node').click();
+      await page.locator('#undo-map').waitFor();
+      assert.ok(!stored.nodes.some(node=>node.id==='a'));
+      await page.locator('#undo-map').click();
+      await page.locator('#undo-map').waitFor({state:'hidden'});
+      assert.deepEqual(stored,{...beforeDelete,revision:beforeDelete.revision+2});
+      await page.evaluate(()=>openEdge());
+      await page.locator('#edge-to').selectOption('c');
+      await page.locator('#edge-from').selectOption('d');
+      await page.locator('#edge-label').fill('Saved draft');
+      stored.revision++;
+      await page.evaluate(()=>refresh());
+      await page.locator('#edge-form [type=submit]').click();
+      assert.equal(await page.locator('#edge-to').inputValue(),'c');
+      assert.equal(await page.locator('#edge-label').inputValue(),'Saved draft');
+      await page.locator('#edge-form [type=submit]').click();
+      await page.locator('#edge-dialog').waitFor({state:'hidden'});
+      assert.equal(stored.edges.at(-1).label,'Saved draft');
+      await page.locator('#edit-tools-toggle').click();
+      await page.locator('#view-diagram').click();
+      await page.locator('#settings-button').click();
+      await page.locator('#settings-name').fill('Unsaved map');
+      await page.locator('[data-settings-section=appearance]').click();
+      page.once('dialog',dialog=>dialog.dismiss());
+      await language.selectOption('en');
+      assert.equal(await language.inputValue(),'ru');
+      assert.equal(await page.locator('#settings-name').inputValue(),'Unsaved map');
+      page.once('dialog',dialog=>dialog.accept());
+      await settings.locator('[data-close]').first().click();
       if(mobile){
         assert.ok((await bounds()).width>=43.9&&(await bounds()).height>=43.9);
         await openAppearance();
@@ -1009,6 +1119,72 @@ async function check(browserType, mobile=false) {
         await page.waitForFunction(()=>document.documentElement.lang==='en');
         await page.locator('.diagram .map-node').first().waitFor();
         assert.ok(await selectorFits());
+      }
+      if(!mobile){
+        mailEnabled=false;queueSize=1;
+        stored=fixture();
+        stored.nodes[0].kind='';
+        stored.nodes[0].addresses.push('xn--e1afmkfd.xn--p1ai');
+        await page.goto('https://netmap.test/');
+        await page.locator('.map-node').first().waitFor();
+        await page.locator('#toggle-list').click();
+        assert.ok(await page.locator('#search').evaluate(el=>el===document.activeElement));
+        for(const target of ['пример.рф','xn--e1afmkfd.xn--p1ai']){
+          await page.locator('#search').fill(target);
+          assert.equal(await page.locator('#node-list .node-button:visible').count(),1);
+        }
+        await page.evaluate(()=>openNode('a'));
+        assert.equal(await page.locator('#node-kind').inputValue(),'');
+        await page.locator('#node-notes').fill('Edited');
+        await page.locator('#node-form button[type=submit]').click();
+        await page.locator('#node-dialog').waitFor({state:'hidden'});
+        assert.equal(stored.nodes[0].kind,'');
+        await page.locator('#settings-button').click();
+        assert.ok(await page.locator('#netwatch-test').isDisabled());
+        await recipient.fill('new@example.org');
+        await page.locator('#mail-warning').getByText(/50 мин/).waitFor();
+        await page.locator('#mail-log').click();
+        await page.locator('#operations-dialog [data-close]').click();
+        assert.equal(await recipient.inputValue(),'new@example.org');
+        await settings.getByRole('button',{name:'Отмена',exact:true}).click();
+        await page.evaluate(()=>openHistory('a'));
+        await page.locator('#maintenance-panel summary').click();
+        await page.locator('#maintenance-target').waitFor();
+        assert.equal(await page.locator('#maintenance-target').inputValue(),'node:a');
+        await page.locator('#maintenance-from').fill('1970-01-01T03:02:00');
+        await page.locator('#maintenance-until').fill('1970-01-01T03:03:00');
+        await page.locator('#maintenance-reason').fill('Future work');
+        await page.locator('#maintenance-form button').click();
+        await page.locator('#maintenance-upcoming').getByText(/Future work/).waitFor();
+        assert.equal(maintenance[0].node_id,'a');
+        await page.locator('#maintenance-reason').fill('Unsaved work');
+        await page.locator('#history-dialog [data-close]').click();
+        page.once('dialog',dialog=>dialog.dismiss());
+        await page.evaluate(()=>openHistory('d'));
+        await page.locator('#maintenance-panel summary').click();
+        await page.locator('#maintenance-target').waitFor();
+        assert.equal(await page.locator('#maintenance-target').inputValue(),'node:d');
+        assert.equal(await page.locator('#maintenance-reason').inputValue(),'');
+        stored=fixture();
+        stored.nodes[2].addresses=stored.nodes[1].addresses;
+        availableWatch={version:2,identities:{'192.0.2.2':['beta']},objects:{}};
+        await page.goto('https://netmap.test/?canonical=beta&since=10&until=99');
+        const candidates=page.locator('#incident-context input');
+        await candidates.first().waitFor();
+        assert.equal(await candidates.count(),2);
+        assert.ok(await page.locator('#history-dialog').isHidden());
+        await candidates.first().check();await candidates.last().check();
+        await page.locator('#incident-context button').click();
+        await page.locator('#history-share').click();
+        const link=await page.locator('#history-share-url').inputValue();
+        assert.deepEqual(new URL(link).searchParams.getAll('node_ids'),['b','c']);
+        await page.goto(link);await page.locator('#history-share').waitFor();
+        assert.deepEqual(await page.evaluate(()=>historyIncidentNodes),['b','c']);
+        account=directory.users[1];
+        await page.goto('https://netmap.test/?map=404&history=1&since=10&until=99');
+        await page.locator('#choose-map').click();
+        await page.locator('#unavailable-map').getByText(/Shared map/).waitFor();
+        assert.equal(new URL(page.url()).searchParams.get('map'),'404');
       }
     }
     assert.deepEqual(errors,[]);

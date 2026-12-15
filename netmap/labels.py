@@ -9,7 +9,7 @@ from pathlib import Path
 import re
 
 from .enrichment_files import distinct_paths, publish_pair, read_graph
-from .inventory import address_owners, explicit_site, ip_value, match, names, records, target_sites
+from .inventory import address_owners, explicit_site, ip_value, match, names, provider_address, records, target_sites
 from .model import Graph, address
 
 GROUPS = {"Sites": "sites-vpn", "VPN-OVPN": "openvpn", "VPN-WG-My": "wg-my",
@@ -88,16 +88,19 @@ def annotate(graph: Graph, network: dict, targets: dict[str, set[str]]) -> tuple
             report["unlabeled_sites"].append({"id": node.id, "name": node.name})
 
         site_fields = sites.get(site, {})
-        wan = {ip_value(site_fields.get("wan_gateway"))}
+        wan = defaultdict(list)
+        if gateway := ip_value(site_fields.get("wan_gateway")):
+            wan[gateway].append(f"sites/{site}/wan_gateway")
         wan_ip = ip_value(site_fields.get("wan_ip"))
-        if wan_ip and ipaddress.ip_address(wan_ip).is_global and "CG-NAT" not in str(site_fields.get("wan_ip_note")):
-            wan.add(wan_ip)
+        if wan_ip and not provider_address(wan_ip, site_fields):
+            wan[wan_ip].append(f"sites/{site}/wan_ip")
         if not site_fields.get("wan_domain_stale"):
-            wan.update(names(site_fields.get("wan_domain")))
+            for domain in names(site_fields.get("wan_domain")):
+                wan[domain].append(f"sites/{site}/wan_domain")
         if vps:
             public_ip = ip_value(entry.get("ip"))
             if public_ip and ipaddress.ip_address(public_ip).is_global:
-                wan.add(public_ip)
+                wan[public_ip].append(f"{device['section']}/{device['key']}/ip")
         for target in node.addresses:
             candidates = target_sites(target, sites)
             if len(candidates) > 1 or (label and candidates and site not in candidates):
@@ -114,9 +117,12 @@ def annotate(graph: Graph, network: dict, targets: dict[str, set[str]]) -> tuple
             if channel is None:
                 if target in wan:
                     channel = "wan"
-                    field = next((f for f in ("wan_gateway", "wan_ip") if ip_value(site_fields.get(f)) == target), "wan_domain")
-                    evidence = {"source": "network", "match": f"sites/{site}/{field}" if site_fields else
-                                f"{device['section']}/{device['key']}/ip"}
+                    evidence = {"source": "network", "match": wan[target][0], "matches": wan[target]}
+                elif any(ip_value(sites[key].get("wan_ip")) == target for key in candidates):
+                    report["site_conflicts"].append({"node_id": node.id, "address": target, "inferred": candidates,
+                                                     "declared": declared, "selected": label,
+                                                     "reason": "wan_ip", "review_required": True})
+                    continue
                 elif (ip := ip_value(target)) and any(
                     ipaddress.ip_address(ip) in subnet for subnet in subnets.get(site, [])
                 ):

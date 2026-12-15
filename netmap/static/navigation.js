@@ -118,17 +118,53 @@ function applyWatchIncident(){
     else if(identity.owners.some(owner=>requested.has(owner)))ambiguous.push(node.name);
   }
   const missing=wanted.filter(name=>!matched.has(name));
+  const owners=new Map(),shared=new Map(),choices=[];
+  for(const node of graph.nodes)for(const ip of node.addresses){
+    if(!owners.has(ip))owners.set(ip,[]);
+    owners.get(ip).push(node);
+  }
+  for(const [ip,candidates] of owners){
+    if(candidates.length>1&&watchNavigation.identities[ip]?.some(name=>requested.has(name)))
+      shared.set(ip,candidates);
+  }
   watchIncidentWindow={since,until};
   banner.textContent=tr("Инцидент watch · {0} → {1} МСК · узлов: {2}", historyTime(since), historyTime(until), nodes.length)
     +(missing.length?tr(" · нет однозначного узла: ")+missing.join(', '):'')+(ambiguous.length?tr(" · неоднозначные узлы: ")+ambiguous.join(', '):'');
-  for(const id of nodes){watchIncidentNodes.add(id);nodeElements.get(id)?.group.classList.add('incident');}
   const open=html('button','text-button',tr("История инцидента"));
+  for(const [ip,candidates] of shared){
+    banner.append(html('p','',tr("Общий адрес {0}, один замер — {1}",ip,candidates.map(nodeChoice).join(', '))));
+  }
+  for(const id of nodes){
+    const node=graph.nodes.find(item=>item.id===id);
+    if(!node.addresses.some(ip=>shared.has(ip))){
+      watchIncidentNodes.add(id);
+      continue;
+    }
+    const proof=node.addresses.filter(ip=>owners.get(ip).length===1&&watchNavigation.identities[ip]?.some(name=>requested.has(name)));
+    const label=html('label','check'),check=html('input');
+    check.type='checkbox';check.checked=!!proof.length;
+    if(check.checked)watchIncidentNodes.add(id);
+    check.onchange=()=>{
+      if(check.checked)watchIncidentNodes.add(id);else watchIncidentNodes.delete(id);
+      nodeElements.get(id)?.group.classList.toggle('incident',check.checked);
+      open.disabled=!watchIncidentNodes.size||watchIncidentNodes.size>200;
+    };
+    label.append(check,document.createTextNode(nodeChoice(node)+' · '+(proof.length?
+      tr("Подтверждают также {0}",proof.join(', ')):tr("Только общий адрес"))));
+    choices.push(label);
+  }
+  for(const id of watchIncidentNodes)nodeElements.get(id)?.group.classList.add('incident');
+  if(choices.length)banner.append(html('p','',tr("Уточните участников перед открытием истории")),...choices);
   const unavailable=!nodes.length?tr("Нет однозначно сопоставленных узлов."):
     nodes.length>200?tr("Для истории выберите не больше 200 узлов."):'';
-  open.type='button';open.disabled=!!unavailable;
+  open.type='button';open.disabled=!watchIncidentNodes.size||watchIncidentNodes.size>200;
   open.onclick=()=>openHistory('',null,{nodes:[...watchIncidentNodes],since,until});
   banner.append(document.createTextNode(' '),open);
   if(unavailable)banner.append(document.createTextNode(' '+unavailable));
+  if(choices.length){
+    if(!first&&$('history-dialog').open&&$('history-node').value===allIncidentNodes)$('history-dialog').close();
+    return;
+  }
   if(!first){
     historyIncidentNodes=nodes.length<=200?nodes:[];
     if($('history-dialog').open&&$('history-node').value===allIncidentNodes){
@@ -160,6 +196,9 @@ async function loadWatchNavigation(){
   try{
     const response=await fetch(state?.account?mapEndpoint('api/watch'):'../watch/navigation.json',
       {signal:AbortSignal.timeout(8000),cache:'no-store'});
+    if(response.status===404&&!state?.account&&!watchLastLoaded&&!watchQuery.has('canonical')){
+      $('watch-section').hidden=true;watchRetryAt=Infinity;return;
+    }
     if(!response.ok)throw new Error('index unavailable');
     const next=readWatchNavigation(await response.json());
     if(JSON.stringify(next)!==JSON.stringify(watchNavigation)){

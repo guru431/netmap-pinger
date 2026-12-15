@@ -50,10 +50,15 @@ class MapStore:
                 self.conn.execute("""DELETE FROM topology_backups WHERE map_id=? AND id NOT IN (
                     SELECT id FROM topology_backups WHERE map_id=? ORDER BY id DESC LIMIT 5)""",
                                   (self.map_id, self.map_id))
-            self.history.topology_changed(
-                previous, graph, now,
-                previous.settings.interval * 3 if gap_after is None else gap_after,
-            )
+            if gap_after is None:
+                gap_after = previous.settings.interval * 3
+            self.history.topology_changed(previous, graph, now, gap_after)
+            if previous.settings.interval != graph.settings.interval:
+                self.conn.execute("DELETE FROM probes WHERE map_id=? AND checked_at<?",
+                                  (self.map_id, now - gap_after))
+                if self.netwatch:
+                    self.conn.execute("DELETE FROM netwatch_outages WHERE announced=0 AND last_down_at<?",
+                                      (now - gap_after,))
             if self.netwatch:
                 self.netwatch.topology_changed(previous, updated)
             self.statistics.topology_changed(previous, updated, now)
@@ -190,7 +195,7 @@ class Store(MapStore):
             with conn:
                 conn.execute("BEGIN IMMEDIATE")
                 self._schema(conn)
-                History.initialize(conn)
+                History.initialize(conn, clock)
                 ProbeStatistics.initialize(conn)
                 netwatch = Netwatch(conn, clock=clock)
             super().__init__(conn, clock, 1, netwatch)

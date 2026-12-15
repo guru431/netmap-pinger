@@ -126,6 +126,11 @@ def target_sites(target, sites):
                           for cidr in fields.get("subnets") or [])]
 
 
+def provider_address(target, site):
+    return (target == ip_value(site.get("wan_ip"))
+            and (not ipaddress.ip_address(target).is_global or "CG-NAT" in str(site.get("wan_ip_note"))))
+
+
 def address_owners(candidates):
     owners = {}
     for record in candidates:
@@ -155,10 +160,15 @@ def match(node, candidates: list[dict], owners: dict) -> dict | None:
 
 def enrich(graph: Graph, network: dict, dns: dict) -> tuple[Graph, dict]:
     updated = graph.model_copy(deep=True)
-    normalized_dns = {}
+    normalized_dns, excluded = {}, {}
     for key, answers in dns.items():
         for alias in names(key):
-            normalized_dns.setdefault(alias, set()).update(ip for value in answers if (ip := ip_value(value)))
+            valid = normalized_dns.setdefault(alias, set())
+            for value in answers:
+                if ip := ip_value(value):
+                    valid.add(ip)
+                else:
+                    excluded.setdefault(alias, set()).add(str(value))
     candidates = records(network)
     ip_owners, name_owners = address_owners(candidates), {}
     for candidate in candidates:
@@ -225,7 +235,7 @@ def enrich(graph: Graph, network: dict, dns: dict) -> tuple[Graph, dict]:
         declared = name_owners.get(alias, set())
         shared = any(len(map_owners.get(ip, ())) > 1 for ip in resolved)
         mismatch = declared and any(records_by_node.get(node) not in declared for node in nodes)
-        unknown = sorted(ip for ip in resolved if not matched_owners.get(ip))
+        unknown = sorted({ip for ip in resolved if not matched_owners.get(ip)} | excluded.get(alias, set()))
         if (nodes or inventory_owners) and (len(nodes) != 1 or len(inventory_owners) > 1 or
                 len(declared) > 1 or shared or mismatch or unknown or nodes & blocked_nodes):
             ambiguous_dns.append({"alias": alias, "addresses": sorted(resolved), "nodes": sorted(nodes),

@@ -4,9 +4,9 @@ from __future__ import annotations
 import ipaddress
 import math
 import re
-from typing import Literal
+from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, field_validator, model_validator
 from pydantic_core import PydanticCustomError
 
 
@@ -37,7 +37,7 @@ class StrictModel(BaseModel):
 class Node(StrictModel):
     id: str = Field(min_length=1, max_length=100, pattern=r"^[a-zA-Z0-9_-]+$")
     name: str = Field(min_length=1, max_length=500)
-    addresses: list[str] = Field(default_factory=list)
+    addresses: list[Annotated[str, AfterValidator(address)]] = Field(default_factory=list)
     address_comments: dict[str, str] = Field(default_factory=dict)
     site: str = Field(default="", max_length=100)
     address_channels: dict[str, Channel] = Field(default_factory=dict)
@@ -100,7 +100,7 @@ class Node(StrictModel):
     @field_validator("addresses")
     @classmethod
     def clean_addresses(cls, values: list[str]) -> list[str]:
-        return list(dict.fromkeys(address(value) for value in values))
+        return list(dict.fromkeys(values))
 
     @field_validator("site")
     @classmethod

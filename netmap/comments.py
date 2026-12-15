@@ -7,7 +7,8 @@ import json
 from pathlib import Path
 
 from .enrichment_files import distinct_paths, publish_pair, read_graph
-from .inventory import IP_FIELDS, address_owners, explicit_site, interface_retired, ip_value, match, names, records, target_sites, values
+from .inventory import (IP_FIELDS, address_owners, explicit_site, interface_retired, ip_value, match, names,
+                        provider_address, records, target_sites, values)
 from .model import Graph
 
 
@@ -97,6 +98,9 @@ def annotate(graph: Graph, network: dict) -> tuple[Graph, dict]:
             if node.address_comments.get(target):
                 continue
             selected = site if declared else inferred[0] if len(inferred) == 1 else None
+            if (selected and target not in node.address_channels and provider_address(target, sites[selected])):
+                conflicts.append({"node_id": node.id, "address": target, "declared": declared, "inferred": inferred,
+                                  "reason": "wan_ip", "review_required": True})
             interfaces = active_interfaces(target, entry)
             if len(interfaces) > 1:
                 ambiguous.append({"node_id": node.id, "address": target, "review_required": True,

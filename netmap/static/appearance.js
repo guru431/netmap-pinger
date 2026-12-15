@@ -65,6 +65,10 @@
     languageInput.value = language;
     languageInput.addEventListener('change', () => {
       if (languageInput.value === language) return;
+      if (!mayDiscard(document.getElementById('settings-dialog'))) {
+        languageInput.value = language;
+        return;
+      }
       if (save(keys.language, languageInput.value)) {
         location.reload();
       } else {

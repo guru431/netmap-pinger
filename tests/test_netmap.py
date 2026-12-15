@@ -30,6 +30,20 @@ def test_bad_import_label_keeps_nodes_and_records_device(count):
     assert len(graph.import_notes) == 1 and "Device0" in graph.import_notes[0]
 
 
+def test_friendly_label_count_and_section_whitespace():
+    def parse(text):
+        return convert({"map": base64.b64encode(text.encode()).decode(), "config": ""})
+
+    text = "[Device1]\nID=1\nAddress=192.0.2.1\n [Name] \n  Item0=A\n  Item1=B\n"
+    for count in ("", "  Count=1\n"):
+        graph = parse(text + count + "[Line1] \nNodes=[1;1][100;100]")
+        assert len(graph.edges) == 1 and "Count" in graph.import_notes[0]
+    with pytest.raises(ValueError, match="строка 7"):
+        parse(text + "[Line1")
+    with pytest.raises(ValueError, match="Friendly Pinger"):
+        parse("garbage")
+
+
 def topology(addresses=None):
     return Graph(nodes=[Node(id="server", name="Сервер", x=10, y=20,
                              addresses=addresses if addresses is not None else ["192.0.2.1", "server.example"])])
