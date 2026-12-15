@@ -1151,8 +1151,8 @@ async function check(browserType, mobile=false) {
         await page.locator('#maintenance-panel summary').click();
         await page.locator('#maintenance-target').waitFor();
         assert.equal(await page.locator('#maintenance-target').inputValue(),'node:a');
-        await page.locator('#maintenance-from').fill('1970-01-01T03:02:00');
-        await page.locator('#maintenance-until').fill('1970-01-01T03:03:00');
+        await page.locator('#maintenance-from').fill('1970-01-01T03:02');
+        await page.locator('#maintenance-until').fill('1970-01-01T03:03');
         await page.locator('#maintenance-reason').fill('Future work');
         await page.locator('#maintenance-form button').click();
         await page.locator('#maintenance-upcoming').getByText(/Future work/).waitFor();
