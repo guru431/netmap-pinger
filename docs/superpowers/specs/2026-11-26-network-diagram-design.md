@@ -1,6 +1,6 @@
 # Режим «Схема»: читаемая сетевая схема
 
-> Superseded implementation plan. The current site trees, symbols, address labels, routing and performance checks are described in [README](../../../README.md#виды-карты). Edit topology in the classic map.
+> Superseded implementation plan. The current site trees, symbols, address labels, routing and performance checks are described in the [user guide](../../guide.ru.md#виды-карты). Edit topology in the classic map.
 
 Дата: 2026-11-26. Заменяет оформление «Схемы» из коммитов 2813790, cf9569f и df49390.
 
