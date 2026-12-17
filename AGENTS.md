@@ -1,18 +1,40 @@
-# AGENTS — Netmap Pinger
+# Netmap Pinger
 
-Read [CLAUDE.md](CLAUDE.md) for project conventions and [README.md](README.md)
-for setup, operations and tests.
+Netmap Pinger is a standalone FastAPI and SQLite network map with continuous ICMP monitoring.
+Read the [quick start](README.md#getting-started) for OS prerequisites and the [module guide](docs/architecture.md) before changing the API, collector or UI.
 
-- `netmap/app.py` serves the map and runs the collector in its lifespan.
-- `netmap/store.py`, `history.py` and `statistics.py` share a local SQLite database.
-- `netmap/static/` contains the browser editor, charts and optional watch navigation.
-- `netmap/import_friendly.py` imports a Friendly Pinger map into an empty database.
-- `netmap/deploy/` contains configurable systemd and Apache examples.
+## Run and verify
 
-Keep one worker per database. Run `python -m pytest` from the repository root.
-Tests use synthetic maps and addresses. Keep site topology, exports, mail settings,
-password files, and production configuration out of Git.
+Work from the repository root in an active Python 3.11+ virtual environment.
+Python and [browser assets](netmap/static/) run directly. There is no build step, configured linter or project Git hook.
 
-Use HTTPS at the reverse proxy for shared access and require application sessions with
-`NETMAP_ACCOUNTS=1`. In the legacy single-map mode, require Apache Basic Auth for the
-page and API. Keep browser mutation checks and topology revision checks when changing the API.
+| Task | Command |
+| --- | --- |
+| Install runtime dependencies | `python -m pip install -r netmap/requirements.txt` |
+| Install runtime and test dependencies | `python -m pip install -r requirements-dev.txt` |
+| Start on loopback | `python -m netmap.app --port 55474` (use `--port 0` if busy) |
+| Test one module | `python -m pytest -q tests/test_netmap_access.py` (substitute the relevant file) |
+| Fast suite | `python -m pytest -q --durations=5` (60 s budget, [pytest.ini](pytest.ini)) |
+| Full Python suite including integration | `python -m pytest -q -m "not manual" --timeout=300` |
+| Browser suite | `node tests/layout.browser.cjs` (Node.js Playwright with Firefox, Chromium and WebKit) |
+
+Use synthetic maps and addresses for tests and [screenshots](docs/screenshots/README.md).
+The fast suite and `git diff --check` should pass before handoff. Report failures and skipped checks.
+Run browser tests for UI or browser API changes and both full suites before release. See [CLI smoke tests and diagram limits](docs/guide.ru.md#проверки).
+
+## Data and access
+
+- Run one Uvicorn worker per local database (default `var/netmap.sqlite`). [app.py](netmap/app.py) starts the collector and optional mail worker in each worker's lifespan.
+- Keep probe, history and statistics updates in one [SQLite transaction](netmap/store.py). Use the SQLite Backup API for live backups.
+- [Friendly Pinger import](docs/guide.ru.md#импорт-friendly-pinger) needs a new file path. Verify [single-map backups](docs/guide.ru.md#перенос-карты) and stop the destination service before restore.
+- Authorize every map endpoint. Admins open the initial map by default. Other users need grants on shared maps. Personal maps are owner-only.
+- Preserve browser mutation checks, optimistic topology revisions and generation checks. Enforce [probe policies](docs/guide.ru.md#аккаунты-и-карты) on the resolved IP for polling and diagnostics.
+- Bind direct runs to loopback. For shared access use HTTPS at the proxy, a private backend socket and explicit `NETMAP_HOSTS`.
+  Require app sessions (`NETMAP_ACCOUNTS=1`) or, in legacy single-map mode only, Apache Basic Auth for both the page and API.
+
+## Publication and operations
+
+- Keep real topology, exports, databases, SMTP settings, credentials, password files, runtime data and production configuration out of Git.
+- Leave the administrator password with the owner. Use a separate view-only account for automated production map and Watch checks.
+- Ask first unless already authorized to push, publish, change visibility, deploy, interrupt service, delete data or send messages. Push and deployment require separate authorization.
+- Read [hosting](docs/guide.ru.md#размещение) before editing [generic systemd and Apache examples](netmap/deploy/). For updates follow [pinned release, verification and rollback](docs/guide.ru.md#выкладка-фиксированного-коммита).

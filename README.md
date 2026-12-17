@@ -53,7 +53,7 @@ Netmap Pinger runs on your server and keeps checking devices when every browser 
 
 ### Editing, sharing and data
 
-- Import a prepared Friendly Pinger JSON bundle into an empty database. Preview changes before loading a Netmap JSON export, including which addresses will stop being checked.
+- Import a prepared Friendly Pinger JSON bundle into a new database file. The file must not already exist. Preview changes before loading a Netmap JSON export, including which addresses will stop being checked.
 - Give users or groups view or edit access to shared maps. Personal maps are visible only to their owners. Each map has its own topology, history and statistics.
 - Concurrent edits are checked against the map revision. Preview and restore one of the last five topology snapshots saved before bulk replacements.
 - Export topology and settings as JSON. Use [`netmap.map_backup`](netmap/map_backup.py) to transfer a map with its history and ICMP statistics.
@@ -147,6 +147,7 @@ The diagram shows the supplied Linux deployment. [FastAPI](netmap/app.py) serves
 | --- | --- |
 | [Русское описание](README.ru.md) | Project overview and quick start in Russian |
 | [User guide (Russian)](docs/guide.ru.md) | Map controls, monitoring, accounts, alerts and maintenance |
+| [Project internals](docs/architecture.md) | Trace a map edit or an ICMP measurement through the code, or update the interface |
 | [Screenshot gallery](docs/screenshots/README.md) | Desktop and mobile captures in both languages and how to reproduce them |
 | [Friendly Pinger import](docs/guide.ru.md#импорт-friendly-pinger) · [Inventory tools](docs/guide.ru.md#дополнение-адресов-из-реестра) | Import format, address metadata and SmokePing labels |
 | [Map backups](docs/guide.ru.md#перенос-карты) · [Deployment](docs/guide.ru.md#размещение) | Verification, restore, upgrades and rollback |

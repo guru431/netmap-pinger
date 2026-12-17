@@ -1,0 +1,38 @@
+# Netmap Pinger internals
+
+Netmap Pinger became a standalone project on 2026-11-25, when it split from the `netmap/` module of Monitoring.
+The original Monitoring repository holds earlier commits and installation records.
+For the running services and their connections, see the [deployment diagram](../README.md#architecture).
+
+## Following a map request
+
+1. The browser's [API helper](../netmap/static/app.js) calls `mapEndpoint()` in [access.js](../netmap/static/access.js).
+   Add new map routes to `mapAPIs` so requests carry the selected `map_id`. Without it the server can select the user's first accessible map.
+2. [app.py](../netmap/app.py) checks mutations in `browser_boundary` (`X-Netmap-Request: 1`, `Origin` and `Sec-Fetch-Site`).
+   Use `map_scope` for reads and `editable_map` for writes, polling and diagnostics. Keep authorization before large body parsing in `MapBodyRoute`.
+   [access.py](../netmap/access.py) handles sessions and administration. [Accounts.map_access](../netmap/accounts.py) applies the strongest direct or group grant on shared maps. Even administrators cannot open another owner's personal map.
+3. [model.py](../netmap/model.py) validates the graph. [MapStore.save](../netmap/store.py) matches the map ID and revision in the update itself.
+   A stale revision or mismatched `X-Netmap-Generation` on preview or save returns HTTP 409 with `X-Netmap-Error: revision-conflict`.
+   Reload the map and review the edit. A restart can change the generation even when the revision matches.
+
+For a new database, use [import_friendly.py](../netmap/import_friendly.py) with a [prepared Friendly Pinger bundle](guide.ru.md#импорт-friendly-pinger).
+For an existing map, [preview a Netmap JSON import](guide.ru.md#импорт-json) against its current revision.
+To transfer history and statistics too, use [map_backup.py](../netmap/map_backup.py) and follow the [restore procedure](guide.ru.md#перенос-карты).
+
+## Following a measurement
+
+[monitor.py](../netmap/monitor.py) checks that the node still owns the address before attributing an in-flight result.
+[MapStore.result](../netmap/store.py) records the probe, [ICMP aggregates](../netmap/statistics.py) and [history intervals](../netmap/history.py) together.
+Manual [diagnostics](../netmap/diagnostics.py) operate on a saved address and leave those measurements unchanged.
+For both paths, an empty network allowlist blocks all targets. A null policy leaves targets unrestricted.
+
+[Netwatch](../netmap/netwatch.py) queues mail for the initial map only. In account mode only administrators configure it.
+[Watch navigation](../netmap/static/navigation.js) links to incident reports. See [Watch integration](guide.ru.md#интеграция-со-сводкой-watch) for index access in each authentication mode.
+
+## Changing the interface
+
+[index.html](../netmap/static/index.html) loads plain scripts in order. Keep the saved coordinates in the classic editor separate from the computed [diagram layout](../netmap/static/diagram.js).
+Use the [current view descriptions](guide.ru.md#виды-карты) for layout changes. Consult the superseded [design](superpowers/specs/2026-11-26-network-diagram-design.md) and [plan](superpowers/plans/2026-11-26-network-diagram.md) only for historical context.
+
+[i18n.js](../netmap/static/i18n.js) uses Russian source strings as keys in [en.js](../netmap/static/en.js). Keep numbered placeholders intact and translate only interface text.
+For gallery updates, [regenerate both languages](screenshots/README.md) with [the capture script](../tools/capture_screenshots.py) and Python Playwright. The browser test suite uses Node.js Playwright.
