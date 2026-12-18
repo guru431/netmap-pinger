@@ -308,10 +308,11 @@ function diagramSiteLinks(links, siteOf, blocks) {
         if (x>=block.x-4 && x<=block.x+block.width+4 && y>=block.y-4 && y<=block.y+block.height+4) blocked[index(column,row)] = 1;
       }
   }
-  for (const bar of bars) for (let column=bar.columns[0]; column<=bar.columns[1]; column++) used[index(column,bar.row)] |= 1;
-  // The first step out of every port is reserved for its own link.
-  const reserve = port => [index(port.column,port.row),index(port.column,port.row+port.side)];
-  for (const pair of list) for (const cellIndex of [...reserve(pair.from),...reserve(pair.to)]) used[cellIndex] |= 2;
+  // Store horizontal and vertical segments at their left or top endpoint.
+  for (const bar of bars) for (let column=bar.columns[0]; column<bar.columns[1]; column++) used[index(column,bar.row)] |= 1;
+  // The first segment out of every port is reserved for its own link.
+  const portSegment = port => index(port.column,Math.min(port.row,port.row+port.side));
+  for (const pair of list) for (const port of [pair.from,pair.to]) used[portSegment(port)] |= 2;
 
   // A* over grid cells with a direction per state: bends cost extra, running along another link is avoided.
   const dx = [0,1,0,-1], dy = [-1,0,1,0], offsets = [-columns,1,columns,-1];
@@ -321,7 +322,7 @@ function diagramSiteLinks(links, siteOf, blocks) {
   let generation = 0;
   function route(from, to, strict) {
     if(budget<=0)return null;
-    const own = [...reserve(from),...reserve(to)];
+    const own = [portSegment(from),portSegment(to)];
     for (const cellIndex of own) used[cellIndex] &= ~2;
     const start = index(from.column,from.row+from.side), goal = index(to.column,to.row+to.side);
     // Leave a port away from its site and enter the other port towards its site.
@@ -368,8 +369,9 @@ function diagramSiteLinks(links, siteOf, blocks) {
         const next = cellIndex+offsets[turn];
         if (blocked[next]) continue;
         const axis = turn%2 ? 1 : 2;
-        if (strict && used[next]&axis) continue;
-        const step = 1+(turn!==direction?6:0)+(used[next]&axis?1000:used[next]?3:0)+(next===goal&&turn!==towards?12:0);
+        const occupied = used[Math.min(cellIndex,next)]&axis;
+        if (strict && occupied) continue;
+        const step = 1+(turn!==direction?6:0)+(occupied?1000:used[next]?3:0)+(next===goal&&turn!==towards?12:0);
         const nextState = next*4+turn;
         if (visited[nextState]!==generation || cost[state]+step<cost[nextState]) {
           visited[nextState] = generation;
@@ -386,9 +388,8 @@ function diagramSiteLinks(links, siteOf, blocks) {
     cells.forEach((cellIndex,i)=>{
       if (!i) return;
       const before = cells[i-1], axis = Math.abs(cellIndex-before)===1 ? 1 : 2;
-      used[before] |= axis; used[cellIndex] |= axis;
+      used[Math.min(before,cellIndex)] |= axis;
     });
-    used[start] |= 2; used[goal] |= 2;
     const points = [[from.column*cell,from.row*cell],...cells.map(cellIndex=>
       [(cellIndex%columns+minColumn)*cell,(Math.floor(cellIndex/columns)+minRow)*cell]),[to.column*cell,to.row*cell]];
     return points.filter((point,i)=>i===0||i===points.length-1||

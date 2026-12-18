@@ -129,6 +129,18 @@ function checkDiagramQuality(runDensePerformance=false) {
       const bar=layout.siteBars.find(bar=>bar.site==='Campus');
       if(bar.points[0][0]!==gateway.x)problems.push('site bar does not start at the external gateway');
     }
+    if(name==='many-singles'){
+      // These label metrics crowd the ports enough to reproduce on any browser font stack.
+      const prototype = CanvasRenderingContext2D.prototype;
+      const measureText = prototype.measureText;
+      prototype.measureText = text => ({width:text.length*8.5});
+      try {
+        const crowded = layoutDiagram(nodes,edges,svg);
+        if(crowded.siteLinks.some(link=>link.routing!=='dedicated'))problems.push('crowded ports force links to share tracks');
+      } finally {
+        prototype.measureText = measureText;
+      }
+    }
     const boxes = nodes.map(node => [node.id, layout.positions.get(node.id).bounds]);
     boxes.forEach(([a, boxA], i) => boxes.slice(i + 1).forEach(([b, boxB]) => { if (!separate(boxA, boxB)) problems.push(`devices ${a} and ${b} overlap`); }));
     const sites = layout.sites.map(site => site.bounds);
