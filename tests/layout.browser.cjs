@@ -283,6 +283,8 @@ async function check(browserType, mobile=false) {
     };
     await page.goto('https://netmap.test/');
     await page.locator('.map-node').first().waitFor();
+    const availabilitySymbols=page.locator('.map-node:is([data-id="b"],[data-id="c"]) .status-symbol');
+    assert.deepEqual(await availabilitySymbols.allTextContents(),['','!']);
     assert.ok(await page.evaluate(()=>{
       const zone=state.timezone;
       state.timezone='America/New_York';
@@ -311,6 +313,7 @@ async function check(browserType, mobile=false) {
     assert.deepEqual(stored,fixture());assert.equal(writes,0);
     await page.locator('#view-diagram').click();
     assert.equal(await page.locator('#view-diagram').getAttribute('aria-pressed'),'true');
+    assert.deepEqual(await availabilitySymbols.allTextContents(),['','!']);
     assert.deepEqual(await page.locator('.map-node .node-icon').evaluateAll(icons=>icons.map(icon=>icon.getAttribute('href'))),
       ['#diagram-server','#diagram-router','#diagram-switch','#diagram-firewall']);
     assert.equal(await page.locator('.diagram .node-box').count(),0);

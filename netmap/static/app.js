@@ -739,7 +739,7 @@ function updateState() {
     if(refs.status!==raw){
       refs.status=raw;
       refs.symbol??=refs.group.appendChild(elem('text',{class:'status-symbol',x:diagramView?26:18,y:diagramView?-15:-10,'aria-hidden':'true'}));
-      refs.symbol.textContent=({down:'×',partial:'!',error:'?',stale:'?'})[raw]||'';
+      refs.symbol.textContent=({partial:'!',error:'?',stale:'?'})[raw]||'';
       if (diagramView) refs.group.style.setProperty('--device',colors[status]);
       else { refs.dot.setAttribute('fill',colors[status]); refs.icon.style.color = colors[status]; }
       refs.group.classList.toggle('allows-offline',!!node.allow_offline);
