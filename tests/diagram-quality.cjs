@@ -148,14 +148,26 @@ function checkDiagramQuality(runDensePerformance=false) {
     const sites = layout.sites.map(site => site.bounds);
     sites.forEach((a, i) => sites.slice(i + 1).forEach(b => { if (!separate(a, b)) problems.push('sites overlap'); }));
     const lines = layout.siteLinks.map(link => link.points);
-    for (const points of lines) {
+    const bars = new Map(layout.siteBars.map(site=>[site.site,site.bar]));
+    for (const {points,routing,sites: endpoints} of layout.siteLinks) {
+      const correctlyAttached = points.length>=2 && [points[0],points.at(-1)].every(([x,y],i)=>{
+        const bar = bars.get(endpoints[i]);
+        return bar && y===bar[0][1] && x>=bar[0][0] && x<=bar[1][0];
+      });
+      if (!correctlyAttached) problems.push('a link does not end at both site bars');
+      if (routing==='direct') {
+        if (points.length!==2) problems.push('a direct fallback is not a single segment');
+        continue;
+      }
+      if (routing!=='dedicated' && routing!=='shared') problems.push('unknown routing mode');
       for (const [p, q] of segments(points)) {
         if (p[0] !== q[0] && p[1] !== q[1]) problems.push('a link between sites is not right-angled');
         else if (sites.some(site => crosses(p, q, site))) problems.push('a link between sites runs through a site');
       }
     }
-    // Two links must not run on top of each other.
-    const runs = lines.flatMap((points, index) => segments(points).map(([p, q]) => ({index, p, q})));
+    // Shared paths may use existing corridors. Dedicated paths cannot overlap each other.
+    const runs = layout.siteLinks.flatMap(({points,routing}, index) =>
+      routing==='dedicated' ? segments(points).map(([p, q])=>({index,p,q})) : []);
     runs.forEach((a, i) => runs.slice(i + 1).forEach(b => {
       if (a.index === b.index) return;
       const vertical = a.p[0] === a.q[0] && b.p[0] === b.q[0] && a.p[0] === b.p[0];
