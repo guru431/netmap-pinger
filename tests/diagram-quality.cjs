@@ -113,6 +113,7 @@ function checkDiagramQuality(runDensePerformance=false) {
     const densityTime=Math.round(denseSamples.sort((a,b)=>a-b)[1]);
     report.push({name:'dense-inter-site-performance',problems:densityTime>900?['dense routing exceeded 900 ms']:[],time:densityTime,used:0});
   }
+  const crowdedLabelWidths = {'many-singles':8.5,operator:6.75};
   for (const {name, nodes, edges} of families) {
     const problems = [];
     const layout = layoutDiagram(nodes, edges, svg);
@@ -129,14 +130,15 @@ function checkDiagramQuality(runDensePerformance=false) {
       const bar=layout.siteBars.find(bar=>bar.site==='Campus');
       if(bar.points[0][0]!==gateway.x)problems.push('site bar does not start at the external gateway');
     }
-    if(name==='many-singles'){
+    const labelWidth = crowdedLabelWidths[name];
+    if(labelWidth){
       // These label metrics crowd the ports enough to reproduce on any browser font stack.
       const prototype = CanvasRenderingContext2D.prototype;
       const measureText = prototype.measureText;
-      prototype.measureText = text => ({width:text.length*8.5});
+      prototype.measureText = text => ({width:text.length*labelWidth});
       try {
         const crowded = layoutDiagram(nodes,edges,svg);
-        if(crowded.siteLinks.some(link=>link.routing!=='dedicated'))problems.push('crowded ports force links to share tracks');
+        if(crowded.siteLinks.some(link=>link.routing!=='dedicated'))problems.push('crowded ports require a fallback');
       } finally {
         prototype.measureText = measureText;
       }

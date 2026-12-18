@@ -309,10 +309,19 @@ function diagramSiteLinks(links, siteOf, blocks) {
       }
   }
   // Store horizontal and vertical segments at their left or top endpoint.
-  for (const bar of bars) for (let column=bar.columns[0]; column<bar.columns[1]; column++) used[index(column,bar.row)] |= 1;
-  // The first segment out of every port is reserved for its own link.
-  const portSegment = port => index(port.column,Math.min(port.row,port.row+port.side));
-  for (const pair of list) for (const port of [pair.from,pair.to]) used[portSegment(port)] |= 2;
+  let portSteps = 1;
+  const exitRow = port => port.row+portSteps*port.side;
+  const portSegments = port => {
+    const first = index(port.column,Math.min(port.row,exitRow(port)));
+    return portSteps===1 ? [first] : [first,first+columns];
+  };
+  function reservePorts() {
+    used.fill(0);
+    for (const bar of bars) for (let column=bar.columns[0]; column<bar.columns[1]; column++) used[index(column,bar.row)] |= 1;
+    for (const pair of list) for (const port of [pair.from,pair.to])
+      for (const segment of portSegments(port)) used[segment] |= 2;
+  }
+  reservePorts();
 
   // A* over grid cells with a direction per state: bends cost extra, running along another link is avoided.
   const dx = [0,1,0,-1], dy = [-1,0,1,0], offsets = [-columns,1,columns,-1];
@@ -322,9 +331,10 @@ function diagramSiteLinks(links, siteOf, blocks) {
   let generation = 0;
   function route(from, to, strict) {
     if(budget<=0)return null;
-    const own = [portSegment(from),portSegment(to)];
+    const own = [...portSegments(from),...portSegments(to)];
     for (const cellIndex of own) used[cellIndex] &= ~2;
-    const start = index(from.column,from.row+from.side), goal = index(to.column,to.row+to.side);
+    const fromRow = exitRow(from), toRow = exitRow(to);
+    const start = index(from.column,fromRow), goal = index(to.column,toRow);
     // Leave a port away from its site and enter the other port towards its site.
     const away = from.side<0 ? 0 : 2, towards = to.side<0 ? 2 : 0;
     generation++;
@@ -339,10 +349,10 @@ function diagramSiteLinks(links, siteOf, blocks) {
       }
       heapScores[i] = score; heapStates[i] = state;
     };
-    const goalColumn = to.column-minColumn, goalRow = to.row+to.side-minRow;
+    const goalColumn = to.column-minColumn, goalRow = toRow-minRow;
     const startState = start*4+away;
     cost[startState] = 0; previous[startState] = -1; visited[startState] = generation;
-    push(startState,Math.abs(from.column-minColumn-goalColumn)+Math.abs(from.row+from.side-minRow-goalRow));
+    push(startState,Math.abs(from.column-minColumn-goalColumn)+Math.abs(fromRow-minRow-goalRow));
     let found = -1;
     let remaining=250_000;
     while (heapSize && remaining-- > 0 && budget-- > 0) {
@@ -396,8 +406,22 @@ function diagramSiteLinks(links, siteOf, blocks) {
       !((points[i-1][0]===point[0]&&point[0]===points[i+1][0])||(points[i-1][1]===point[1]&&point[1]===points[i+1][1])));
   }
   const distance = pair => Math.abs(pair.from.column-pair.to.column)+Math.abs(pair.from.row-pair.to.row);
-  const siteLinks = [...list].sort((p,q)=>distance(p)-distance(q)||diagramByText(p.a.name+p.b.name,q.a.name+q.b.name)).map(pair=>{
-    const path = routeBetweenSites(route,pair.from,pair.to,cell);
+  const ordered = [...list].sort((p,q)=>distance(p)-distance(q)||diagramByText(p.a.name+p.b.name,q.a.name+q.b.name));
+  let paths = ordered.map(pair=>routeBetweenSites(route,pair.from,pair.to,cell));
+  if (budget>0 && paths.some(path=>path.routing!=='dedicated')) {
+    // A longer exit can clear a crowded row of ports. The retry shares the same search budget.
+    portSteps = 2;
+    reservePorts();
+    const retried = [];
+    for (const pair of ordered) {
+      const points = route(pair.from,pair.to,true);
+      if (!points) break;
+      retried.push({points,routing:'dedicated'});
+    }
+    if (retried.length===ordered.length) paths = retried;
+  }
+  const siteLinks = ordered.map((pair,i)=>{
+    const path = paths[i];
     const counts = new Map();
     for (const edge of pair.edges) if (edge.label) counts.set(edge.label,(counts.get(edge.label)||0)+1);
     const label = [...counts].sort((p,q)=>q[1]-p[1]||diagramByText(p[0],q[0]))[0]?.[0] || '';
