@@ -152,3 +152,7 @@ The diagram shows the supplied Linux deployment. [FastAPI](netmap/app.py) serves
 | [Friendly Pinger import](docs/guide.ru.md#импорт-friendly-pinger) · [Inventory tools](docs/guide.ru.md#дополнение-адресов-из-реестра) | Import format, address metadata and SmokePing labels |
 | [Map backups](docs/guide.ru.md#перенос-карты) · [Deployment](docs/guide.ru.md#размещение) | Verification, restore, upgrades and rollback |
 | [Browser tests](tests/layout.browser.cjs) · [Diagram checks](tests/diagram-quality.cjs) | Synthetic maps, interactions and layout quality |
+
+## License
+
+Netmap Pinger is available under the [MIT License](LICENSE).
