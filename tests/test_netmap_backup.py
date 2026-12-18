@@ -42,6 +42,11 @@ def test_map_backup_is_scoped_and_restores_history_details_and_aggregates(tmp_pa
         assert store.conn.execute("SELECT networks FROM map_probe_policy WHERE map_id=?", (map_id,)).fetchone()[0]
         restored = store.for_map(map_id)
         assert restored.graph().name == "Selected" and restored.revision() == 0
+        assert tuple(store.conn.execute("SELECT node_id,name,added FROM node_context WHERE map_id=?",
+                                        (map_id,)).fetchone()) == ("one", "One", 1)
+        assert tuple(store.conn.execute("SELECT node_id,target,bound_at FROM probe_bindings WHERE map_id=?",
+                                        (map_id,)).fetchone()) == ("one", target, 0)
+        assert accounts.audit_entries(action="restore_map_backup", map_id=map_id)[0]["actor"] == "cli"
         history = restored.history.query(since=1200, until=1203, now=1203, stale_after=20)["items"]
         assert history[0]["id"] != 1 and history[0]["detail"] == "first"
         assert history[0]["detail_changes"] == [{"observed_at": 1202, "detail": "second"}]

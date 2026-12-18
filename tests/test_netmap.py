@@ -276,16 +276,20 @@ def test_netwatch_mail_uses_starttls_and_configured_recipient(monkeypatch):
         def send_message(self, message):
             calls.append((message["From"], message["To"], message["Message-ID"], message.get_content()))
 
+        def quit(self):
+            calls.append("quit")
+
         def close(self):
             calls.append("closed")
 
-    monkeypatch.setattr(netwatch.smtplib, "SMTP", SMTP)
-    netwatch.send_email("<event@netmap.invalid>", "Netwatch", "Узел недоступен",
+    from netmap import smtp_send
+    monkeypatch.setattr(smtp_send.smtplib, "SMTP", SMTP)
+    smtp_send.send_messages([("<event@netmap.invalid>", "Netwatch", "Узел недоступен")],
                         recipient="alerts+netmap@example.org", host="smtp.example.org",
                         port=2525, sender="sender@example.org", password="test-secret")
     assert calls == [("smtp.example.org", 2525, 10), True, ("sender@example.org", "test-secret"),
                      ("sender@example.org", "alerts+netmap@example.org", "<event@netmap.invalid>",
-                      "Узел недоступен\n"), "closed"]
+                      "Узел недоступен\n"), "quit", "closed"]
 
 
 def test_netwatch_settings_defaults_validation_preview_and_persistence(tmp_path):

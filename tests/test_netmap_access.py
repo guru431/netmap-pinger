@@ -6,7 +6,7 @@ import sqlite3
 from types import SimpleNamespace
 
 import bcrypt
-import httpx
+import httpx2 as httpx
 from fastapi.testclient import TestClient
 import pytest
 
@@ -373,6 +373,144 @@ def test_failed_password_budget_reserves_overlapping_checks(managed_db, monkeypa
     monkeypatch.setattr(access, "verify_password", delayed_failure)
     monkeypatch.setattr(access, "password_replacement", delayed_failure)
     asyncio.run(scenario())
+
+
+def test_empty_policy_blocks_dns_and_archived_maps_are_lazy(managed_db, monkeypatch):
+    async def forbidden(*args):
+        pytest.fail("A blocked map attempted DNS or ICMP")
+
+    with TestClient(create_app(managed_db, monitoring=False), base_url="https://testserver") as client:
+        assert client.get("/api/admin/probe-maps").status_code == 401
+        admin = sign_in(client, "admin")
+        create_user(client, admin, "operator")
+        owner = sign_in(client, "operator")
+        assert client.post("/api/maps", headers=owner, json={"name": "invalid\nname"}).status_code == 422
+        ident = client.post("/api/maps", headers=owner, json={"name": "Hidden topology"}).json()["id"]
+        assert client.get("/api/admin/probe-maps", headers=owner).status_code == 403
+        listing = client.get("/api/admin/probe-maps?after=1", headers=admin).json()["maps"]
+        assert listing == [{"id": ident, "name": None, "owner": "operator"}]
+        suffix = f"?map_id={ident}"
+        monitor = client.app.state.monitors[ident]
+        monkeypatch.setattr(monitor, "resolver", forbidden)
+        monkeypatch.setattr(monitor, "probe", forbidden)
+        node = Node(id="n", name="N", x=1, y=1, addresses=["blocked.example"])
+        graph = Graph(nodes=[node]).model_dump()
+        assert client.put("/api/map" + suffix, headers=owner, json=graph).status_code == 200
+        assert client.get("/api/state" + suffix, headers=owner).json()["probe_blocked"]
+        client.portal.call(monitor.round)
+        body = {"target": "blocked.example"}
+        check = "/api/map/target-check" + suffix
+        assert client.post(check, headers=owner, json=body).json() == {"status": "denied"}
+        assert client.post("/api/diagnostics" + suffix, headers=owner,
+                           json=dict(body, node_id="n", command="ping")).status_code == 403
+        assert client.app.state.diagnostics.active == 0
+        assert client.put(f"/api/maps/{ident}/archive", headers=owner, json={"archived": True}).status_code == 200
+        assert client.post(check, headers=owner, json=body).status_code == 409
+        assert client.get("/api/state" + suffix, headers=owner).json()["nodes"]["n"]["status"] == "paused"
+        assert client.get("/api/operations", headers=owner).json()["maps"][0]["collector"]["paused_reason"] == "archived"
+        assert ident not in client.app.state.monitors
+
+
+def test_generation_and_permissions_protect_work_and_policies(managed_db):
+    with TestClient(create_app(managed_db, monitoring=False), base_url="https://testserver") as client:
+        admin = sign_in(client, "admin")
+        viewer_id = create_user(client, admin, "viewer")
+        viewer = sign_in(client, "viewer")
+        assert client.put("/api/admin/maps/1/access", headers=admin,
+                          json={"kind": "user", "principal_id": viewer_id, "access": "view"}).is_success
+        windows = "/api/maintenance"
+        data = {"node_id": "same-id", "since": 100, "until": 200, "reason": "Synthetic"}
+        assert client.post(windows, headers=viewer, json=data).status_code == 403
+        assert client.post(windows, headers=admin, json=dict(data, until=1e20)).status_code == 422
+        ident = client.post(windows, headers=admin, json=data).json()["id"]
+        url = f"{windows}/{ident}"
+        listed = client.get(windows + "?since=1&until=300", headers=admin).json()
+        assert listed["generation"] and listed["items"][0]["version"] == 0
+        body = {"version": 0, "suppress_mail": True}
+        stale = admin | {"X-Netmap-Generation": "stale"}
+        assert client.put(url + "/mail", headers=stale, json=body).status_code == 409
+        assert client.put(url + "/mail", headers=viewer, json=body).status_code == 403
+        assert client.delete(url, headers=viewer).status_code == 403
+        assert client.put(url + "/mail", headers=admin, json=body).status_code == 200
+        assert client.put(url + "/mail", headers=admin, json=body).status_code == 409
+        assert client.delete(url + "?version=1", headers=stale).status_code == 409
+        assert client.delete(url + "?version=0", headers=admin).status_code == 409
+        assert client.delete(url + "?version=1", headers=admin).status_code == 204
+        assert client.delete(url, headers=admin).status_code == 404
+        assert client.put(url + "/mail", headers=admin, json=body).status_code == 404
+        policy = "/api/admin/maps/1/probe-policy"
+        for path in (policy, "/api/admin/personal-probe-policy"):
+            assert client.get(path, headers=admin).json()["generation"] == listed["generation"]
+            assert client.put(path, headers=stale, json={"networks": [], "revision": 0}).status_code == 409
+        assert client.post(policy + "/preview", headers=stale, json={"networks": [], "revision": 0}).status_code == 409
+
+
+def test_guard_health_and_cross_site_boundaries(managed_db):
+    with TestClient(create_app(managed_db, monitoring=False), base_url="https://testserver") as client:
+        admin = sign_in(client, "admin")
+        assert set(client.get("/api/health").json()) == {"alive", "ready", "status", "last_completed", "last_progress"}
+        other = admin | {"Sec-Fetch-Site": "cross-site"}
+        assert client.post("/api/poll", headers=other).status_code == 403
+        assert client.get("/api/history?download=true", headers=other).status_code == 403
+        managed_db.with_name(managed_db.name + ".deploying").touch()
+        assert client.post("/api/poll", headers=admin).status_code == 503
+        assert client.post("/api/netwatch/test", headers=admin).status_code == 503
+        assert client.get("/api/state", headers=admin).status_code == 200
+
+
+def test_release_guard_suspends_mail_without_losing_saved_recipient(managed_db, monkeypatch):
+    from netmap.netwatch import Netwatch
+
+    guard = managed_db.with_name(managed_db.name + ".deploying")
+    guard.touch()
+    monkeypatch.setenv("NETMAP_SMTP_HOST", "relay.example")
+    monkeypatch.setenv("NETMAP_SMTP_SENDER", "from@example.org")
+    monkeypatch.setenv("NETMAP_SMTP_PASSWORD", "test-only")
+    with closing(Store(managed_db)) as store:
+        graph = store.graph()
+        graph.settings.netwatch_recipient = "test@example.org"
+        store.save(graph)
+    callbacks = []
+
+    async def mail(self, send, get_recipient, *, batch):
+        callbacks.append(get_recipient)
+        await self.stopping.wait()
+
+    async def probe(target, timeout):
+        return "up", 1, ""
+
+    monkeypatch.setattr(Netwatch, "deliver", mail)
+    with TestClient(create_app(managed_db, probe=probe)) as client:
+        client.get("/api/health")
+        get_recipient, = callbacks
+        assert not get_recipient()
+        guard.unlink()
+        assert get_recipient() == "test@example.org"
+
+
+def test_session_limits_revocation_and_audit_filters(managed_db):
+    with closing(Store(managed_db)) as store:
+        directory = accounts.Accounts(store.conn)
+        user = directory.user("admin")
+        tokens = [directory.start_session(user, NOW + i) for i in range(21)]
+        assert directory.session_user(tokens[0], NOW + 21) is None
+        assert directory.session_user(tokens[1], NOW + 21)
+        directory.session_user(tokens[-1], NOW + 900)
+        assert store.conn.execute("SELECT max(last_seen_at) FROM sessions").fetchone()[0] == NOW + 900
+    with TestClient(create_app(managed_db, monitoring=False), base_url="https://testserver") as client:
+        first, admin = sign_in(client, "admin"), sign_in(client, "admin")
+        assert client.post("/api/account/revoke", headers=admin).status_code == 200
+        assert client.get("/api/state", headers=first).status_code == 401
+        uid = create_user(client, admin, "guest")
+        guest = sign_in(client, "guest")
+        assert client.post(f"/api/admin/users/{uid}/revoke", headers=admin).status_code == 200
+        assert client.get("/api/state", headers=guest).status_code == 401
+        logged = client.get("/api/admin/audit?action=login&actor=guest", headers=admin).json()["entries"]
+        assert len(logged) == 1 and logged[0]["outcome"] == "applied"
+        assert logged[0]["source"] and PASSWORD not in repr(logged)
+        bad = {"username": "guest", "password": "no"}
+        assert client.post("/api/login", headers=REQUEST, json=bad).status_code == 401
+        assert client.get("/api/admin/audit?action=login&actor=guest", headers=admin).json()["entries"][0]["outcome"] == "denied"
 
 
 def test_initial_probe_policy_is_saved_with_personal_map(managed_db):

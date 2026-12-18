@@ -5,13 +5,10 @@ Shared gateway/NAT/service addresses never establish a device's identity.
 """
 from __future__ import annotations
 
-import argparse
 import ipaddress
-import json
 import re
-from pathlib import Path
 
-from .enrichment_files import distinct_paths, publish_pair, read_graph
+from .enrichment_files import run_cli
 from .model import Graph, address
 
 SECTIONS = ("routers", "servers-windows", "servers-windows-srv", "servers-windows-hnm",
@@ -33,15 +30,24 @@ def ip_value(value) -> str | None:
         ip = ipaddress.ip_interface(value.strip()).ip
     except ValueError:
         return None
-    if ip.is_unspecified or ip.is_loopback or ip.is_multicast or ip.is_link_local:
+    literal = getattr(ip, "ipv4_mapped", None) or ip
+    if "%" in value or literal.is_unspecified or literal.is_loopback or literal.is_multicast or literal.is_link_local:
         return None
     return str(ip)
+
+
+def ip_literal(value):
+    try:
+        ipaddress.ip_interface(value.strip())
+    except ValueError:
+        return False
+    return True
 
 
 def names(value) -> list[str]:
     result = []
     for item in values(value):
-        if not isinstance(item, str) or ip_value(item):
+        if not isinstance(item, str) or ip_literal(item):
             continue
         try:
             result.append(address(item))
@@ -54,10 +60,10 @@ RETIRED = re.compile(r"(?<!не )(?<!not )\b(?:удал[её]н[аоы]?|removed
 
 
 def interface_retired(interface: dict) -> bool:
-    status = str(interface.get("status", "")).strip()
+    status = str(interface.get("status") or "").strip()
     if status:
         return status.lower() == "decommission" or bool(RETIRED.fullmatch(status))
-    note = " ".join(str(interface.get("note", "")).split())
+    note = " ".join(str(interface.get("note") or "").split())
     return bool(RETIRED.search(note))
 
 
@@ -67,6 +73,8 @@ def records(network: dict) -> list[dict]:
         for key, entry in (network.get(section) or {}).items():
             if not isinstance(entry, dict):
                 continue
+            if not isinstance(entry.get("interfaces") or {}, dict):
+                raise ValueError(f"{section}/{key}/interfaces: expected an object")
             ips, active, retired, sources = set(), {}, {}, {}
             for interface_name, interface in (entry.get("interfaces") or {}).items():
                 if not isinstance(interface, dict):
@@ -114,9 +122,32 @@ def explicit_site(label, sites):
     return matches[0] if len(matches) == 1 else None
 
 
+def valid_sites(sites):
+    result = {}
+    if not isinstance(sites, dict):
+        raise ValueError("sites: expected an object")
+    for key, fields in sites.items():
+        if not isinstance(fields, dict):
+            continue
+        subnets = []
+        for subnet in values(fields.get("subnets")):
+            if not isinstance(subnet, str):
+                continue
+            try:
+                ipaddress.ip_network(subnet)
+            except ValueError:
+                raise ValueError(f"sites/{key}: invalid CIDR {subnet}") from None
+            subnets.append(subnet)
+        result[str(key)] = dict(fields, subnets=subnets)
+    return result
+
+
 def target_sites(target, sites):
+    sites = valid_sites(sites)
     ip = ip_value(target)
     if ip is None:
+        if ip_literal(target):
+            return []
         return [site for site, fields in sites.items() if not fields.get("wan_domain_stale")
                 and target in names(fields.get("wan_domain"))]
     wan = [site for site, fields in sites.items()
@@ -142,7 +173,7 @@ def address_owners(candidates):
 def match(node, candidates: list[dict], owners: dict) -> dict | None:
     primary = ip_value(node.addresses[0]) if node.addresses else None
     known_ips = {ip for a in node.addresses if (ip := ip_value(a))}
-    known_names = set(names(node.name)) | {a for a in node.addresses if not ip_value(a)}
+    known_names = set(names(node.name)) | {a for a in node.addresses if not ip_literal(a)}
     ranked = []
     for record in candidates:
         exact_primary = bool(primary and primary == record["primary"])
@@ -158,10 +189,27 @@ def match(node, candidates: list[dict], owners: dict) -> dict | None:
     return ranked[0][1]
 
 
+def match_nodes(graph, candidates):
+    owners = address_owners(candidates)
+    dns_nodes = {node.id for node in graph.nodes if node.addresses and not ip_literal(node.addresses[0])}
+    matches = {node.id: match(node, candidates, owners) for node in graph.nodes if node.id not in dns_nodes}
+    nodes_by_record = {}
+    for node_id, record in matches.items():
+        if record:
+            nodes_by_record.setdefault(identity(record), []).append(node_id)
+    conflicts = [{"record": key, "nodes": ids} for key, ids in nodes_by_record.items() if len(ids) > 1]
+    for conflict in conflicts:
+        for node_id in conflict["nodes"]:
+            matches.pop(node_id)
+    return matches, dns_nodes, conflicts
+
+
 def enrich(graph: Graph, network: dict, dns: dict) -> tuple[Graph, dict]:
     updated = graph.model_copy(deep=True)
     normalized_dns, excluded = {}, {}
     for key, answers in dns.items():
+        if not isinstance(answers, list):
+            raise ValueError(f"DNS {key}: expected a list of addresses")
         for alias in names(key):
             valid = normalized_dns.setdefault(alias, set())
             for value in answers:
@@ -177,20 +225,15 @@ def enrich(graph: Graph, network: dict, dns: dict) -> tuple[Graph, dict]:
     for domain, entry in (network.get("web-domains") or {}).items():
         if not isinstance(entry, dict) or not (owner := entry.get("hosted_on")):
             continue
+        if not isinstance(owner, str):
+            raise ValueError(f"web-domains/{domain}/hosted_on: expected text")
         owners = {identity(r) for r in candidates if owner in (r["key"], identity(r))} or {owner}
         for alias in names(domain):
             name_owners.setdefault(alias, set()).update(owners)
-    changes, unmatched, conflicts, skipped_shared = [], [], [], []
+    changes, unmatched, skipped_shared = [], [], []
     prepared, map_owners, matched_owners = [], {}, {}
-    dns_nodes = {node.id for node in updated.nodes if node.addresses and not ip_value(node.addresses[0])}
-    matches = {node.id: match(node, candidates, ip_owners) for node in updated.nodes if node.id not in dns_nodes}
-    nodes_by_record = {}
-    for node_id, record in matches.items():
-        if record:
-            nodes_by_record.setdefault(identity(record), []).append(node_id)
-    contested = {key: ids for key, ids in nodes_by_record.items() if len(ids) > 1}
-    conflicts.extend({"record": key, "nodes": ids} for key, ids in contested.items())
-    blocked_nodes = {node_id for ids in contested.values() for node_id in ids}
+    matches, dns_nodes, conflicts = match_nodes(updated, candidates)
+    blocked_nodes = {node_id for conflict in conflicts for node_id in conflict["nodes"]}
     for node in updated.nodes:
         selected = matches.get(node.id)
         by_name = {owner for alias in names(node.name) for owner in name_owners.get(alias, ())}
@@ -213,7 +256,8 @@ def enrich(graph: Graph, network: dict, dns: dict) -> tuple[Graph, dict]:
         domain_probe = node.id in dns_nodes
         if domain_probe:
             for alias in node.addresses:
-                owned.update(normalized_dns.get(alias, ()))
+                if alias not in excluded:
+                    owned.update(normalized_dns.get(alias, ()))
             proposed.extend(sorted(owned))
         if not record:
             owned.update(ip for a in node.addresses if (ip := ip_value(a)))
@@ -236,7 +280,9 @@ def enrich(graph: Graph, network: dict, dns: dict) -> tuple[Graph, dict]:
         shared = any(len(map_owners.get(ip, ())) > 1 for ip in resolved)
         mismatch = declared and any(records_by_node.get(node) not in declared for node in nodes)
         unknown = sorted({ip for ip in resolved if not matched_owners.get(ip)} | excluded.get(alias, set()))
-        if (nodes or inventory_owners) and (len(nodes) != 1 or len(inventory_owners) > 1 or
+        if alias in excluded:
+            nodes.update(n.id for n in graph.nodes if n.id in dns_nodes and alias in n.addresses)
+        if (nodes or inventory_owners or alias in excluded) and (len(nodes) != 1 or len(inventory_owners) > 1 or
                 len(declared) > 1 or shared or mismatch or unknown or nodes & blocked_nodes):
             ambiguous_dns.append({"alias": alias, "addresses": sorted(resolved), "nodes": sorted(nodes),
                                   "inventory_owners": sorted(inventory_owners | declared), "unconfirmed": unknown})
@@ -273,24 +319,7 @@ def enrich(graph: Graph, network: dict, dns: dict) -> tuple[Graph, dict]:
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--network", type=Path, required=True)
-    parser.add_argument("--map", type=Path, required=True)
-    parser.add_argument("--dns", type=Path, required=True, help="Forward-confirmed name -> IP list JSON")
-    parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--report", type=Path, required=True)
-    args = parser.parse_args()
-    args.network, args.map, args.dns, args.output, args.report = distinct_paths(
-        parser, args.network, args.map, args.dns, args.output, args.report)
-    import yaml
-    network = yaml.safe_load(args.network.read_text(encoding="utf-8-sig"))
-    graph = read_graph(parser, args.map)
-    dns = json.loads(args.dns.read_text(encoding="utf-8-sig"))
-    updated, report = enrich(graph, network, dns)
-    publish_pair((args.output, updated.model_dump_json(indent=2)),
-                 (args.report, json.dumps(report, ensure_ascii=False, indent=2)))
-    print(json.dumps({"nodes": len(updated.nodes), "before": report["before"],
-                      "after": report["after"], "changed_nodes": len(report["changed_nodes"])}))
+    run_cli("inventory", __doc__)
 
 
 if __name__ == "__main__":

@@ -2,9 +2,9 @@
 from __future__ import annotations
 
 import asyncio
-from collections import deque
+from collections import OrderedDict, deque
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import suppress
+from contextlib import nullcontext, suppress
 import ipaddress
 import logging
 import math
@@ -19,14 +19,54 @@ from .store import MapStore
 log = logging.getLogger(__name__)
 
 
+def probe_env():
+    if os.name == "nt":
+        return {key: value for key, value in os.environ.items() if not key.startswith("NETMAP_")}
+    return {"PATH": os.defpath + ":/usr/local/bin", "LC_ALL": "C"}
+
+
+class DNSCache:
+    def __init__(self, clock=time.monotonic):
+        self.clock = clock
+        self.cache = OrderedDict()
+        self.pending = {}
+
+    async def lookup(self, resolver, target, timeout):
+        loop = asyncio.get_running_loop()
+        expiry, result = self.cache.get(target, (0, None))
+        if expiry > self.clock():
+            return result
+        if target in self.pending:
+            try:
+                async with asyncio.timeout(timeout):
+                    return await asyncio.shield(self.pending[target])
+            except TimeoutError:
+                return None
+        future = self.pending[target] = loop.create_future()
+        try:
+            result = await resolver(target, timeout)
+            if result and "%" in result:
+                result = None
+            self.cache[target] = (self.clock() + (30 if result else 5), result)
+            self.cache.move_to_end(target)
+            if len(self.cache) > 1024:
+                self.cache.popitem(last=False)
+            future.set_result(result)
+            return result
+        finally:
+            self.pending.pop(target)
+            if not future.done():
+                future.set_result(None)
+
+
 async def resolve_host(target: str, timeout: float) -> str | None:
     """Resolve separately so the shared DNS limit does not serialize slow ICMP probes."""
     proc = None
     try:
         proc = await asyncio.create_subprocess_exec(
-            "getent", "ahosts", target, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+            "getent", "ahosts", target, env=probe_env(), stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
         output, _ = await asyncio.wait_for(proc.communicate(), timeout)
-        ips = [str(ipaddress.ip_address(line.split()[0])) for line in output.decode().splitlines() if line.strip()]
+        ips = [str(ipaddress.ip_address(line.split()[0])) for line in output.decode().splitlines() if line.strip() and "%" not in line.split()[0]]
         return next((ip for ip in ips if ":" not in ip), ips[0] if ips else None)
     except (OSError, TimeoutError, ValueError):
         return None
@@ -60,6 +100,7 @@ class WindowsDNS:
 
                 request.add_done_callback(finished)
                 answers = await asyncio.shield(request)
+                answers = [a for a in answers if "%" not in a[4][0] and not (len(a[4]) > 3 and a[4][3])]
                 return next((a[4][0] for a in answers if a[0] == socket.AF_INET), answers[0][4][0])
         except (OSError, TimeoutError, IndexError):
             return None
@@ -69,14 +110,14 @@ class WindowsDNS:
 
 
 async def ping(target: str, timeout: float) -> tuple[str, float | None, str]:
-    target = address(target)  # defense in depth: target can never be an option or shell expression
-    args = (["ping.exe", "-n", "1", "-w", str(math.ceil(timeout * 1000)), target]
-            if os.name == "nt" else
-            ["ping", "-n", "-c", "1", "-W", str(timeout), "--", target])
     proc = None
     try:
+        target = address(target)  # defense in depth: target can never be an option or shell expression
+        args = (["ping.exe", "-n", "1", "-w", str(math.ceil(timeout * 1000)), target]
+                if os.name == "nt" else
+                ["ping", "-n", "-c", "1", "-W", str(timeout), "--", target])
         proc = await asyncio.create_subprocess_exec(
-            *args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
+            *args, env=probe_env(), stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
         output, _ = await asyncio.wait_for(proc.communicate(), timeout + 1)
         text = output.decode("oem" if os.name == "nt" else "utf-8", errors="replace")
         # The label is localized (time, время, Zeit, temps); the comparison and unit are stable.
@@ -90,7 +131,7 @@ async def ping(target: str, timeout: float) -> tuple[str, float | None, str]:
         return "local_error", None, "Ошибка ping"
     except TimeoutError:
         return "error", None, "Превышено время проверки ICMP/DNS"
-    except OSError as exc:
+    except (OSError, ValueError) as exc:
         log.warning("Cannot start ICMP probe: %s", type(exc).__name__)
         return "local_error", None, "Не удалось запустить ping на сервере"
     finally:
@@ -147,9 +188,16 @@ def phase_summary(values):
 class Monitor:
     def __init__(self, store: MapStore, *, probe=ping, resolver=resolve_host,
                  clock=time.time, monotonic=time.monotonic, netwatch_mail=False,
-                 probe_limit=None, dns_limit=None, check_ping=False, permits=None):
+                 probe_limit=None, dns_limit=None, check_ping=False, permits=None, blocked=lambda: False, cache=None, workers=64,
+                 owner=None, owner_limits=None):
         self.store, self.probe, self.clock, self.monotonic = store, probe, clock, monotonic
         self.resolver = resolver
+        self.blocked, self.cache, self.workers = blocked, cache or DNSCache(monotonic), workers
+        self.owner = owner
+        self.owner_probes, self.owner_dns = owner_limits or (nullcontext(), nullcontext())
+        self.snapshot_token = None
+        self.next_stale = math.inf
+        self.last_stale = -math.inf
         self.probe_limit = probe_limit if probe_limit is not None else asyncio.Semaphore(64)
         self.dns_limit = dns_limit if dns_limit is not None else asyncio.Semaphore(5)
         self.netwatch_mail = netwatch_mail
@@ -230,8 +278,13 @@ class Monitor:
         local_failure = False
         timings = {phase: [] for phase in ("worker_wait", "dns_wait", "dns", "probe_wait", "probe", "write")}
 
+        change_count = self.store.conn.total_changes
+
         def refresh_members():
-            nonlocal current_revision, members, bindings
+            nonlocal current_revision, members, bindings, change_count
+            if self.store.conn.total_changes == change_count:
+                return
+            change_count = self.store.conn.total_changes
             if self.store.revision() != current_revision:
                 current = self.store.graph()
                 current_revision = current.revision
@@ -240,6 +293,8 @@ class Monitor:
 
         def eligible(target):
             refresh_members()
+            if graph.revision == current_revision:
+                return members.get(target, ())
             attributed = []
             for node in members.get(target, ()):
                 key = (node.id, target)
@@ -248,30 +303,56 @@ class Monitor:
                     attributed.append(node)
             return attributed
 
+        batch = []
+
+        def flush():
+            if not batch:
+                return
+            refresh_members()
+            tick = self.monotonic()
+            ready = [(*item, eligible(item[0])) for item in batch]
+            with self.store.conn:
+                self.store.conn.execute("BEGIN")
+                for target, status, checked_at, rtt, detail, observed_tick, attributed in ready:
+                    if attributed and self.store.result(target, status, checked_at, rtt, detail,
+                                                        nodes=attributed, gap_after=self.stale_after(graph.settings)):
+                        observed[target] = (checked_at, observed_tick, {node.id for node in attributed})
+            timings["write"].append(self.monotonic() - tick)
+            self.info["completed"] += len(batch)
+            self.info["last_progress"] = batch[-1][2]
+            self._progress_mono = self.monotonic()
+            self.progress += len(batch)
+            batch.clear()
+
         async def worker():
             nonlocal local_failure
             for target in pending:
                 if not eligible(target):
                     continue
                 timings["worker_wait"].append(self.monotonic() - started)
+                resolved = target
                 try:
                     ipaddress.ip_address(target)
                 except ValueError:
+                    resolved = None
+                if resolved is None and not self.blocked():
                     wait_started = self.monotonic()
-                    async with self.dns_limit:
+                    async with self.owner_dns, self.dns_limit:
                         if not eligible(target):
                             continue
                         phase_started = self.monotonic()
                         timings["dns_wait"].append(phase_started - wait_started)
-                        resolved = await self.resolver(target, graph.settings.timeout)
+                        if not self.blocked():
+                            timeout = min(graph.settings.timeout, 5) if self.owner else graph.settings.timeout
+                            resolved = await self.cache.lookup(self.resolver, target, timeout)
                         timings["dns"].append(self.monotonic() - phase_started)
-                else:
-                    resolved = target
-                if resolved is None:
+                if self.blocked() or (resolved is not None and not self.permits(resolved)):
+                    status, rtt, detail = "error", None, "Направление запрещено политикой опроса"
+                elif resolved is None:
                     status, rtt, detail = "error", None, "Не удалось разрешить DNS-имя"
                 else:
                     wait_started = self.monotonic()
-                    async with self.probe_limit:
+                    async with self.owner_probes, self.probe_limit:
                         if not eligible(target):
                             continue
                         phase_started = self.monotonic()
@@ -281,27 +362,28 @@ class Monitor:
                             timings["probe"].append(self.monotonic() - phase_started)
                         else:
                             status, rtt, detail = "error", None, "Направление запрещено политикой опроса"
-                    if resolved != target:
+                    if resolved != target and self.permits(resolved):
                         detail = f"DNS → {resolved}" + (f"; {detail}" if detail else "")
                 if status == "local_error":
                     local_failure = True
                     status = "error"
                 checked_at, tick = self.sample_time(), self.monotonic()
-                attributed = eligible(target)
-                if attributed:
-                    self.store.result(target, status, checked_at, rtt, detail,
-                                      nodes=attributed, gap_after=self.stale_after(graph.settings))
-                    timings["write"].append(self.monotonic() - tick)
-                    observed[target] = (checked_at, tick, {node.id for node in attributed})
-                self.info["completed"] += 1
                 self.info["last_progress"] = checked_at
-                self._progress_mono = self.monotonic()
-                self.progress += 1
+                self._progress_mono = tick
+                batch.append((target, status, checked_at, rtt, detail, tick))
+                if len(batch) >= 50:
+                    flush()
+                    await asyncio.sleep(0)
 
-        tasks = [asyncio.create_task(worker()) for _ in range(min(graph.settings.concurrency, len(targets)))]
+        tasks = [asyncio.create_task(worker()) for _ in range(min(self.workers, graph.settings.concurrency, len(targets)))]
         try:
             if tasks:
-                await asyncio.gather(*tasks)
+                waiting = set(tasks)
+                while waiting:
+                    done, waiting = await asyncio.wait(waiting, timeout=.2, return_when=asyncio.FIRST_EXCEPTION)
+                    for task in done:
+                        task.result()
+                    flush()
         finally:
             for task in tasks:
                 task.cancel()
@@ -338,6 +420,8 @@ class Monitor:
         self.store.node_results(complete, statuses, now, gap_after, netwatch_minutes=threshold,
                                 watch_nodes=watched, observation_times=observation_times, clock_error=self.clock_error)
         self.store.statistics.prune(now)
+        if self.store.map_id == 1:
+            self.store.optimize()
         if self.store.netwatch and self.store.statistics.next_prune != self.next_delivery_prune:
             with self.store.conn:
                 self.store.netwatch.prune_delivery_events(now)
@@ -429,11 +513,27 @@ class Monitor:
                     progress_age=progress_age, progress_limit=progress_limit,
                     data_age=data_age, stale_after=self.stale_after(settings))
 
-    def snapshot(self, *, known_revision=None, paused=False, selected_node=None) -> dict:
+    def snapshot(self, *, known_revision=None, paused=False, selected_node=None, state_version=None, access=None) -> dict:
         if self.snapshot_graph.revision != self.store.revision():
             self.snapshot_graph = self.store.graph()
-        graph, results, now = self.snapshot_graph, self.store.results(), self.now()
+        graph, now = self.snapshot_graph, self.now()
         stale_after = self.stale_after(graph.settings)
+        token = (graph.revision, self.progress, selected_node, paused, access, self.clock_error,
+                 self.info["ping_error"], self.info["last_error"], self.info["polling"])
+        if (state_version and known_revision == graph.revision and self.snapshot_token == token
+                and self.state_version == state_version and self.last_stale < now - stale_after <= self.next_stale
+                and not (selected_node and self.netwatch_mail)):
+            return {"revision": graph.revision, "state_version": state_version, "server_time": now,
+                    "stale_after": stale_after, "monitor": self.info | {"clock_error": self.clock_error,
+                    "manual_completions": dict(self.manual_completions)}}
+        results = self.store.results()
+        if self.snapshot_token != token or not self.last_stale < now - stale_after <= self.next_stale:
+            self.snapshot_token = token
+            self.state_version = os.urandom(12).hex()
+            self.last_stale = max((r["checked_at"] for r in results.values()
+                                   if now - r["checked_at"] > stale_after), default=-math.inf)
+            self.next_stale = min((r["checked_at"] for r in results.values()
+                                   if now - r["checked_at"] <= stale_after), default=math.inf)
         nodes, counts = {}, {}
         memberships = self.store.probe_memberships()
         for node in graph.nodes:
@@ -445,7 +545,7 @@ class Monitor:
                     node, now, stale_after, graph.settings.netwatch_minutes,
                     self.store.mail_suppressed_until(node, now),
                     self.netwatch_mail and bool(graph.settings.netwatch_recipient))
-        snapshot = {"revision": graph.revision, "nodes": nodes, "counts": counts,
+        snapshot = {"revision": graph.revision, "state_version": self.state_version, "nodes": nodes, "counts": counts,
                 "monitor": self.info | {"clock_error": self.clock_error, "manual_completions": dict(self.manual_completions)},
                 "server_time": now, "stale_after": stale_after,
                 "history_since": self.store.history.since(), "netwatch_mail": self.netwatch_mail}

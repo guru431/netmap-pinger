@@ -10,16 +10,25 @@ from pydantic import AfterValidator, BaseModel, ConfigDict, Field, field_validat
 from pydantic_core import PydanticCustomError
 
 
+MAX_BODY_BYTES = 16 * 1024 * 1024
+AddressText = Annotated[str, Field(max_length=512)]
+CONTROL = re.compile(r"[\x00-\x1f]")
+MULTILINE_CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f]")
 Channel = Literal["lan", "sites-vpn", "openvpn", "wg-my", "wg-work", "wan", "internet"]
 
 
 def address(value: str) -> str:
+    if len(value) > 512 or "%" in value or CONTROL.search(value):
+        raise ValueError("Нужен IP-адрес или DNS-имя без порта, URL и пробелов")
     value = value.strip()
     try:
         return str(ipaddress.ip_address(value))
     except ValueError:
         pass
-    value = value.rstrip(".").encode("idna").decode("ascii").lower()
+    try:
+        value = value.rstrip(".").encode("idna").decode("ascii").lower()
+    except UnicodeError:
+        raise ValueError("Некорректное DNS-имя") from None
     if len(value) > 253 or not value or any(
         not re.fullmatch(r"[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?", part)
         for part in value.split(".")
@@ -33,14 +42,27 @@ def address(value: str) -> str:
 class StrictModel(BaseModel):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
+    @field_validator("*", mode="before")
+    @classmethod
+    def validate_text(cls, value, info):
+        multiline = info.field_name in {"notes", "address_comments"}
+        pattern = MULTILINE_CONTROL if multiline else CONTROL
+        if isinstance(value, dict):
+            values = list(value.values()) if multiline else ()
+        else:
+            values = value if info.field_name == "import_notes" and isinstance(value, list) else (value,)
+        if any(isinstance(v, str) and pattern.search(v) for v in values):
+            raise ValueError("Недопустимый управляющий символ")
+        return value
+
 
 class Node(StrictModel):
     id: str = Field(min_length=1, max_length=100, pattern=r"^[a-zA-Z0-9_-]+$")
     name: str = Field(min_length=1, max_length=500)
-    addresses: list[Annotated[str, AfterValidator(address)]] = Field(default_factory=list)
-    address_comments: dict[str, str] = Field(default_factory=dict)
+    addresses: list[Annotated[AddressText, AfterValidator(address)]] = Field(default_factory=list)
+    address_comments: dict[AddressText, str] = Field(default_factory=dict)
     site: str = Field(default="", max_length=100)
-    address_channels: dict[str, Channel] = Field(default_factory=dict)
+    address_channels: dict[AddressText, Channel] = Field(default_factory=dict)
     x: float = Field(ge=-1e7, le=1e7)
     y: float = Field(ge=-1e7, le=1e7)
     kind: str = Field(default="computer", max_length=100)
@@ -151,7 +173,7 @@ class Settings(StrictModel):
     timeout: float = Field(default=3, ge=0.2, le=30)
     concurrency: int = Field(default=32, ge=1, le=64)
     netwatch_recipient: str = Field(default="", max_length=254)
-    netwatch_minutes: int = Field(default=10, ge=1, strict=True)
+    netwatch_minutes: int = Field(default=10, ge=1, le=525600, strict=True)
 
     @field_validator("netwatch_recipient")
     @classmethod
@@ -189,6 +211,29 @@ class Graph(StrictModel):
             if len(edge.points) < 2 and not (edge.from_id and edge.to_id):
                 raise ValueError("У линии нужны два узла или исходные координаты")
         return self
+
+
+def stored_graph(body):
+    """Read legacy text without emitting control characters or probing scoped targets."""
+    from pydantic import ValidationError
+    import json
+    try:
+        return Graph.model_validate_json(body)
+    except ValidationError:
+        data = json.loads(body)
+        for obj in [data, *data.get("nodes", []), *data.get("edges", []), data.get("settings", {})]:
+            for key, value in obj.items():
+                if isinstance(value, str):
+                    obj[key] = (MULTILINE_CONTROL if key == "notes" else CONTROL).sub(" ", value)
+        for node in data.get("nodes", []):
+            node["addresses"] = [a for a in node.get("addresses", []) if "%" not in a]
+            for field in ("address_comments", "address_channels"):
+                node[field] = {a: MULTILINE_CONTROL.sub(" ", v) for a, v in node.get(field, {}).items() if "%" not in a}
+        settings = data.get("settings", {})
+        if isinstance(settings.get("netwatch_minutes"), int):
+            settings["netwatch_minutes"] = min(525600, settings["netwatch_minutes"])
+        data["import_notes"] = [CONTROL.sub(" ", s) for s in data.get("import_notes", [])]
+        return Graph.model_validate(data)
 
 
 def address_bindings(graph: Graph):

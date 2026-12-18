@@ -26,9 +26,9 @@ function diagramLabelSizes(node, fontScale, measure) {
   const nameWidth = Math.min(diagramLabelLimit,Math.ceil(measure.name(node.name))+8);
   const nameHeight = 16*fontScale, rowHeight = 13*fontScale, columnGap = 8;
   const items = node.addresses.map(target=>{
-    const channel = channels[node.address_channels?.[target]]?.short;
+    const channel = channels[Object.hasOwn(node.address_channels||{},target)?node.address_channels[target]:null]?.short;
     const channelWidth = channel ? 4+Math.ceil(measure.channel(channel)) : 0;
-    return {target,channel,width:Math.min(diagramLabelLimit,Math.ceil(measure.address(target))+channelWidth+16)};
+    return {target,channel,width:Math.min(diagramLabelLimit,Math.ceil(measure.address(typeof displayTarget==='function'?displayTarget(target):target))+channelWidth+16)};
   });
   const perColumn = Math.ceil(items.length/Math.min(3,Math.ceil(items.length/6))) || 0;
   const columns = [];
@@ -292,14 +292,16 @@ function diagramSiteLinks(links, siteOf, blocks) {
     bars.push({block,row,rootX,hub:side>0?block.y+block.height:block.y+block.root.y-diagramIcon.height/2,
       columns:[Math.min(own[0].column,Math.floor(rootX/cell)),Math.max(own.at(-1).column,Math.ceil(rootX/cell))]});
   }
-  const margin = 6+Math.ceil(list.length/2);
+  const margin = 6+Math.min(48,Math.ceil(list.length/2));
   const minColumn = Math.floor(Math.min(...blocks.map(block=>block.x))/cell)-margin;
   const minRow = Math.floor(Math.min(...blocks.map(block=>block.y))/cell)-margin;
   const columns = Math.ceil(Math.max(...blocks.map(block=>block.x+block.width))/cell)-minColumn+margin;
   const rows = Math.ceil(Math.max(...blocks.map(block=>block.y+block.height))/cell)-minRow+margin;
   const index = (column,row) => (row-minRow)*columns+(column-minColumn);
-  const blocked = new Uint8Array(columns*rows), used = new Uint8Array(columns*rows);
-  for (const block of blocks) {
+  const cells=columns*rows<=1500000?columns*rows:0;
+  let budget=cells?4_000_000:0;
+  const blocked = new Uint8Array(cells), used = new Uint8Array(cells);
+  if(cells)for (const block of blocks) {
     for (let row=Math.floor((block.y-4)/cell); row<=Math.ceil((block.y+block.height+4)/cell); row++)
       for (let column=Math.floor((block.x-4)/cell); column<=Math.ceil((block.x+block.width+4)/cell); column++) {
         const x = column*cell, y = row*cell;
@@ -313,11 +315,12 @@ function diagramSiteLinks(links, siteOf, blocks) {
 
   // A* over grid cells with a direction per state: bends cost extra, running along another link is avoided.
   const dx = [0,1,0,-1], dy = [-1,0,1,0], offsets = [-columns,1,columns,-1];
-  const cost = new Float64Array(columns*rows*4), previous = new Int32Array(cost.length);
+  const cost = new Float64Array(cells*4), previous = new Int32Array(cost.length);
   const visited = new Uint32Array(cost.length);
   const heapStates = [], heapScores = [];
   let generation = 0;
   function route(from, to, strict) {
+    if(budget<=0)return null;
     const own = [...reserve(from),...reserve(to)];
     for (const cellIndex of own) used[cellIndex] &= ~2;
     const start = index(from.column,from.row+from.side), goal = index(to.column,to.row+to.side);
@@ -340,7 +343,8 @@ function diagramSiteLinks(links, siteOf, blocks) {
     cost[startState] = 0; previous[startState] = -1; visited[startState] = generation;
     push(startState,Math.abs(from.column-minColumn-goalColumn)+Math.abs(from.row+from.side-minRow-goalRow));
     let found = -1;
-    while (heapSize) {
+    let remaining=250_000;
+    while (heapSize && remaining-- > 0 && budget-- > 0) {
       const score = heapScores[0], state = heapStates[0], cellIndex = state>>2, direction = state&3;
       const lastScore = heapScores[--heapSize], lastState = heapStates[heapSize];
       if (heapSize) {
@@ -451,7 +455,7 @@ function layoutDiagram(nodes, edges, viewport) {
   for (const edge of links) {
     const a = siteOf.get(edge.from_id), b = siteOf.get(edge.to_id);
     if (a===b) continue;
-    pairs.add(a<b?`${a}\n${b}`:`${b}\n${a}`);
+    pairs.add(JSON.stringify(a<b?[a,b]:[b,a]));
     for (const id of [edge.from_id,edge.to_id]) outside.set(id,(outside.get(id)||0)+1);
   }
   const footprint = [...groups.values()].flat().reduce((sum,{labels:{bounds:[l,t,r,b]}})=>sum+(r-l)*(b-t),0);
@@ -462,7 +466,7 @@ function layoutDiagram(nodes, edges, viewport) {
     {height:captionHeight,width:scale?measure.caption(name||tr("Без площадки"),scale)+12:0}));
   // A site is wide enough for a port per link; corridors widen with the number of links between sites.
   for (const block of blocks) {
-    const ports = [...pairs].filter(pair=>pair.split('\n').includes(block.name)).length;
+    const ports = [...pairs].filter(pair=>JSON.parse(pair).includes(block.name)).length;
     block.width = Math.max(block.width,(ports+1)*diagramCell);
     block.ports = ports;
   }
@@ -527,7 +531,7 @@ function drawDiagramAddress(layout, target, index) {
   const point = elem('g',{class:'address-point diagram-address',transform:`translate(0 ${y})`});
   const hit = elem('rect',{class:'diagram-address-hit',x,y:0,width,height:rowHeight,rx:3});
   const circle = elem('circle',{class:'diagram-address-status',cx:x+5,cy:rowHeight/2,r:2.8,fill:colors.unknown});
-  const labels = [html('span','diagram-target',target)];
+  const labels = [html('span','diagram-target',displayTarget(target))];
   if (channel) labels.push(html('span','diagram-channel',channel));
   point.append(hit,circle,diagramText(x+12,0,width-12,rowHeight,'diagram-address-label',...labels));
   return {point,circle};
@@ -538,6 +542,57 @@ function diagramEdgePoints(edge, from, to, layout, routes) {
   if (routes.has(edge.id)) return routes.get(edge.id);
   const start = layout.get(from.id), end = layout.get(to.id);
   return [[start.x,start.y],[end.x,end.y]];
+}
+
+function exportDiagram(source,{x,y,w,h}){
+  const snapshot=elem('svg',{viewBox:[x,y,w,h].join(' '),width:w,height:h});
+  const defs=elem('defs'),symbols=new Map();
+  snapshot.append(defs,elem('rect',{x,y,width:w,height:h,fill:getComputedStyle(source.parentElement).backgroundColor}));
+  const styles=['fill','stroke','stroke-width','stroke-dasharray','stroke-linecap','stroke-linejoin',
+    'opacity','font-family','font-size','font-weight','text-anchor','paint-order'];
+  const paint=(from,to)=>{
+    const style=getComputedStyle(from);
+    for(const key of styles)to.setAttribute(key,style.getPropertyValue(key));
+  };
+  function copy(node){
+    if(node.localName==='foreignObject'){
+      const label=node.firstElementChild,style=getComputedStyle(label);
+      const left=Number(node.getAttribute('x')),top=Number(node.getAttribute('y'));
+      const width=Number(node.getAttribute('width')),height=Number(node.getAttribute('height'));
+      const align=label.classList.contains('diagram-address-label')?'start':'middle';
+      const text=elem('text',{x:left+(align==='middle'?width/2:0),y:top+height/2,
+        'dominant-baseline':'central','text-anchor':align,fill:style.color,
+        'font-family':style.fontFamily,'font-size':style.fontSize,'font-weight':style.fontWeight},
+        [...label.children].map(c=>c.textContent).join(' · '));
+      if(label.scrollWidth>width){text.setAttribute('textLength',width);text.setAttribute('lengthAdjust','spacingAndGlyphs');}
+      return text;
+    }
+    const result=node.cloneNode(false);
+    result.removeAttribute('style');
+    paint(node,result);
+    if(node.localName==='use'){
+      const original=node.getAttribute('href').slice(1);
+      const key=original+getComputedStyle(node).getPropertyValue('--device');
+      if(!symbols.has(key)){
+        const id='device-'+symbols.size,symbol=$(original).cloneNode(true);
+        symbol.id=id;
+        // Resolve CSS variables in the same context as the device before detaching its symbol.
+        const group=elem('g',{visibility:'hidden'});
+        group.append(...symbol.children);
+        node.parentNode.append(group);
+        try{
+          for(const shape of group.querySelectorAll('*'))paint(shape,shape);
+          symbol.append(...group.children);
+        }finally{group.remove();}
+        symbols.set(key,id);defs.append(symbol);
+      }
+      result.setAttribute('href','#'+symbols.get(key));
+    }else if(!node.children.length)result.textContent=node.textContent;
+    else for(const child of [...node.children])result.append(copy(child));
+    return result;
+  }
+  for(const layer of source.children)snapshot.append(copy(layer));
+  return new XMLSerializer().serializeToString(snapshot);
 }
 
 function drawDiagramSiteBar({points,bar}) {
@@ -553,7 +608,7 @@ function drawDiagramSiteLink({sites,edges,points,label,routing}) {
   group.append(elem('path',{class:'diagram-site-link-path',d}),
     elem('title',{},`${sites.map(name=>name||tr("Без площадки")).join(' ↔ ')}${label?' · '+label:''}`));
   group.dataset.edges = edges.join(' ');
-  group.append(elem('path',{d,fill:'none',stroke:'transparent','stroke-width':14,'pointer-events':'stroke'}));
+  group.append(elem('path',{d,fill:'none',stroke:'transparent','stroke-width':14,'pointer-events':'stroke','vector-effect':'non-scaling-stroke'}));
   const open=()=>{
     const dialog=$('site-links-dialog'),list=$('site-links-list');
     list.replaceChildren();

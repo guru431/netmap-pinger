@@ -1,13 +1,10 @@
 """Describe existing addresses from the network registry without adding/removing targets."""
 from __future__ import annotations
 
-import argparse
 import ipaddress
-import json
-from pathlib import Path
 
-from .enrichment_files import distinct_paths, publish_pair, read_graph
-from .inventory import (IP_FIELDS, address_owners, explicit_site, interface_retired, ip_value, match, names,
+from .enrichment_files import run_cli
+from .inventory import (IP_FIELDS, explicit_site, interface_retired, ip_value, match_nodes, names, valid_sites,
                         provider_address, records, target_sites, values)
 from .model import Graph
 
@@ -17,6 +14,11 @@ def describe(target: str, entry: dict, network: dict) -> str:
 
 
 def describe_with_source(target: str, entry: dict, sites: dict) -> tuple[str, str]:
+    sites = valid_sites(sites)
+
+    def join(*parts):
+        return " · ".join(text for part in parts if part is not None and (text := str(part).strip()))[:1000]
+
     def interface_comment(name, interface, ip):
         purpose = interface.get("role") or interface.get("type") or "Сетевой интерфейс"
         kind = str(purpose).lower()
@@ -26,7 +28,7 @@ def describe_with_source(target: str, entry: dict, sites: dict) -> tuple[str, st
             purpose = "Локальная сеть (bridge)"
         elif kind == "wireguard":
             purpose = "WireGuard"
-        return f"{purpose} · {name}"[:1000], f"interfaces/{name}"
+        return join(purpose, name), f"interfaces/{name}"
     try:
         ip = ipaddress.ip_address(target)
     except ValueError:
@@ -46,14 +48,14 @@ def describe_with_source(target: str, entry: dict, sites: dict) -> tuple[str, st
         if isinstance(vpn, dict) and any(ip_value(v) == target for field in IP_FIELDS
                                         for v in values(vpn.get(field))):
             purpose = vpn.get("type") or vpn.get("protocol") or "VPN"
-            return f"{purpose} · адрес VPN-клиента", f"vpn/{index}"
+            return join(purpose, "адрес VPN-клиента"), f"vpn/{index}"
     for key, site in sites.items():
         if not isinstance(site, dict):
             continue
         if target == ip_value(site.get("wan_gateway")):
-            return f"Шлюз провайдера · {site.get('wan_provider', '')} · {site.get('name', '')}", f"sites/{key}/wan_gateway"
+            return join("Шлюз провайдера", site.get("wan_provider"), site.get("name")), f"sites/{key}/wan_gateway"
         if target == ip_value(site.get("wan_ip")):
-            return f"WAN · {site.get('wan_provider', '')} · {site.get('name', '')}", f"sites/{key}/wan_ip"
+            return join("WAN", site.get("wan_provider"), site.get("name")), f"sites/{key}/wan_ip"
         for subnet in site.get("subnets") or []:
             try:
                 inside = ip in ipaddress.ip_network(subnet)
@@ -61,7 +63,7 @@ def describe_with_source(target: str, entry: dict, sites: dict) -> tuple[str, st
                 continue
             if inside:
                 prefix = "Основной адрес" if ip_value(entry.get("ip")) == target else "Адрес сети"
-                return f"{prefix} · {site.get('name', subnet)} · {subnet}", f"sites/{key}/subnets/{subnet}"
+                return join(prefix, site.get("name"), subnet), f"sites/{key}/subnets/{subnet}"
     if ip.is_global:
         return "Публичный IP-адрес узла", "address type"
     if ip in ipaddress.ip_network("100.64.0.0/10"):
@@ -83,12 +85,12 @@ def active_interfaces(target, entry):
 def annotate(graph: Graph, network: dict) -> tuple[Graph, dict]:
     updated = graph.model_copy(deep=True)
     candidates, changes, conflicts, ambiguous = records(network), [], [], []
-    owners = address_owners(candidates)
-    sites = network.get("sites") or {}
+    matches, _, contested = match_nodes(updated, candidates)
+    sites = valid_sites(network.get("sites") or {})
     for node in updated.nodes:
-        record = match(node, candidates, owners)
+        record = matches.get(node.id)
         entry = network[record["section"]][record["key"]] if record else {}
-        declared = node.site or entry.get("site") or ""
+        declared = node.site or (str(entry["site"]).strip() if entry.get("site") is not None else "")
         site = explicit_site(declared, sites)
         for target in node.addresses:
             inferred = target_sites(target, sites)
@@ -107,32 +109,19 @@ def annotate(graph: Graph, network: dict) -> tuple[Graph, dict]:
                                   "interfaces": sorted(name for name, _ in interfaces)})
                 continue
             comment, evidence = describe_with_source(target, entry, {selected: sites[selected]} if selected else {})
+            comment = comment[:1000]
             node.address_comments[target] = comment
             changes.append({"node_id": node.id, "node": node.name, "address": target,
                             "comment": comment, "match": evidence,
                             "source": "address" if evidence == "address type" else "network",
                             "record": f"{record['section']}/{record['key']}" if record else None})
     return Graph.model_validate(updated.model_dump()), {
-        "added": len(changes), "changes": changes, "site_conflicts": conflicts, "ambiguous_interfaces": ambiguous,
+        "conflicts": contested, "added": len(changes), "changes": changes, "site_conflicts": conflicts, "ambiguous_interfaces": ambiguous,
     }
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--network", type=Path, required=True)
-    parser.add_argument("--map", type=Path, required=True)
-    parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--report", type=Path, required=True)
-    args = parser.parse_args()
-    args.network, args.map, args.output, args.report = distinct_paths(
-        parser, args.network, args.map, args.output, args.report)
-    import yaml
-    network = yaml.safe_load(args.network.read_text(encoding="utf-8-sig"))
-    graph = read_graph(parser, args.map)
-    updated, report = annotate(graph, network)
-    publish_pair((args.output, updated.model_dump_json(indent=2)),
-                 (args.report, json.dumps(report, ensure_ascii=False, indent=2)))
-    print(f"Nodes: {len(updated.nodes)}, added address comments: {report['added']}")
+    run_cli("comments", __doc__)
 
 
 if __name__ == "__main__":

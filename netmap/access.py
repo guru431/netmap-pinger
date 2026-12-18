@@ -16,9 +16,10 @@ from fastapi.routing import APIRoute
 from pydantic import BaseModel, Field, SecretStr, StringConstraints
 
 from .accounts import FAKE_HASH, LOGIN_PATTERN, SESSION_AGE, QuotaExceeded, hash_password, password_bytes, verify_password
+from .model import StrictModel
 from .store import Conflict
 
-COOKIE = "netmap_session"
+COOKIE = "__Host-netmap_session"
 MAX_ID = 2**63 - 1
 Username = Annotated[str, StringConstraints(pattern=LOGIN_PATTERN)]
 Name = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)]
@@ -36,7 +37,7 @@ class PasswordRequest(BaseModel):
     replacement: SecretStr
 
 
-class NamedRequest(BaseModel):
+class NamedRequest(StrictModel):
     name: Name
 
 
@@ -69,6 +70,8 @@ class ProbePolicy(BaseModel):
 
 
 def probe_network(value):
+    if "%" in value:
+        raise ValueError("Укажите адреса или сети в формате CIDR")
     network = ip_network(value.strip(), strict=True)
     mapped = getattr(network.network_address, "ipv4_mapped", None)
     if mapped is not None and network.prefixlen >= 96:
@@ -83,11 +86,20 @@ def parse_policy(networks):
         raise HTTPException(422, "Укажите адреса или сети в формате CIDR") from None
 
 
-def policy_payload(networks, revision):
-    return {"revision": revision, "networks": [str(network) for network in networks] if networks is not None else None}
+def verify_generation(request):
+    generation = request.headers.get("x-netmap-generation")
+    if generation is not None and generation != request.app.state.generation:
+        raise HTTPException(409, "Карта изменилась. Проверьте текущую топологию.",
+                            headers={"X-Netmap-Error": "revision-conflict"})
+
+
+def policy_payload(request, networks, revision):
+    return {"generation": request.app.state.generation, "revision": revision, "networks": [str(network) for network in networks] if networks is not None else None}
 
 
 def permits_address(target, networks):
+    if "%" in target:
+        return False
     ip = ip_address(target)
     return networks is None or any((getattr(ip, "ipv4_mapped", None) or ip) in network for network in networks)
 
@@ -108,6 +120,8 @@ class PrivateValidationRoute(APIRoute):
             try:
                 if self.path.startswith("/api/admin/"):
                     require_admin(request)
+                    if request.method != "GET" and "probe-policy" in self.path:
+                        verify_generation(request)
                 elif self.path == "/api/login":
                     get_accounts(request)
                     require_transport(request)
@@ -115,6 +129,11 @@ class PrivateValidationRoute(APIRoute):
                 elif request.method != "GET" and self.path != "/api/logout":
                     require_user(request)
                 return await handler(request)
+            except HTTPException as exc:
+                if self.path in {"/api/login", "/api/account/password"} and exc.status_code in (400, 401, 429):
+                    action = "rate_limit" if exc.status_code == 429 else "login" if self.path == "/api/login" else "password"
+                    auth_event(request, getattr(request.state, "actor", "-"), action, "denied")
+                raise
             except RequestValidationError:
                 return JSONResponse({"detail": "Проверьте значения полей"}, status_code=422)
 
@@ -127,10 +146,12 @@ router = APIRouter(prefix="/api", route_class=PrivateValidationRoute)
 class LoginAttempts:
     """Track failed and in-flight checks independently."""
 
-    def __init__(self, *, source_limit=60, account_limit=10):
+    def __init__(self, *, source_limit=60, account_limit=50):
         self.window = 0
         self.counts = Counter()
         self.pending = Counter()
+        self.successes = Counter()
+        self.reported = set()
         self.source_limit, self.account_limit = source_limit, account_limit
 
     def _refresh(self):
@@ -138,13 +159,15 @@ class LoginAttempts:
         if now >= self.window:
             self.window = now + 60
             self.counts.clear()
+            self.successes.clear()
+            self.reported.clear()
 
     def check(self, source, username=None):
         self._refresh()
         limits = [(("source", source), self.source_limit)]
         if username is not None:
             limits.extend([(("user", username), self.account_limit), (("pair", source, username), 5)])
-        if any(self.counts[key] + self.pending[key] >= limit for key, limit in limits):
+        if self.successes[username] >= 30 or any(self.counts[key] + self.pending[key] >= limit for key, limit in limits):
             raise HTTPException(429, "Слишком много попыток. Повторите через минуту.")
 
     def reserve(self, source, username):
@@ -154,6 +177,8 @@ class LoginAttempts:
 
         def finish(result):
             self._refresh()
+            if result:
+                self.successes[username] += 1
             for key in keys:
                 self.pending[key] -= 1
                 if not self.pending[key]:
@@ -195,7 +220,14 @@ class PasswordWorkers:
 
 
 def client_address(request):
-    return request.client.host if request.client else "local"
+    host = request.client.host if request.client else "local"
+    try:
+        ip = ip_address(host)
+    except ValueError:
+        return host
+    if getattr(ip, "ipv4_mapped", None):
+        return str(ip.ipv4_mapped)
+    return str(ip_network((ip, 64), strict=False)) if ip.version == 6 else host
 
 
 def password_replacement(current, replacement, stored):
@@ -222,7 +254,7 @@ def require_transport(request):
 def require_user(request):
     accounts = get_accounts(request)
     require_transport(request)
-    user = accounts.session_user(request.cookies.get(COOKIE), time.time())
+    user = accounts.session_user(request.cookies.get(cookie_name(request)), time.time())
     if user is None:
         raise HTTPException(401, "Войдите в Netmap Pinger")
     return user
@@ -238,8 +270,14 @@ def cookie_path(request):
     return (request.scope.get("root_path", "").rstrip("/") or "") + "/"
 
 
+def cookie_name(request):
+    if request.url.scheme != "https":
+        return "netmap_session"
+    return COOKIE if cookie_path(request) == "/" else "__Secure-netmap_session"
+
+
 def clear_session(request, response):
-    response.delete_cookie(COOKIE, path=cookie_path(request), httponly=True,
+    response.delete_cookie(cookie_name(request), path=cookie_path(request), httponly=True,
                            secure=request.url.scheme == "https", samesite="lax")
     return response
 
@@ -251,10 +289,23 @@ def valid_password(value, *, new=False):
         raise HTTPException(400, str(exc)) from None
 
 
+def auth_event(request, username, action, outcome="applied"):
+    state = request.app.state
+    source = client_address(request)
+    key = source, action, username if action != "rate_limit" else ""
+    if outcome == "denied":
+        if key in state.login_attempts.reported or len(state.login_attempts.reported) >= 4096:
+            return
+        state.login_attempts.reported.add(key)
+    with state.accounts.conn:
+        state.accounts.audit({"username": username}, action, outcome=outcome, source=source)
+
+
 @router.post("/login")
 async def login(body: AccountRequest, request: Request):
     accounts = get_accounts(request)
     require_transport(request)
+    request.state.actor = body.username.lower()
     password = valid_password(body.password)
     client, username = client_address(request), body.username.lower()
     attempts = request.app.state.login_attempts
@@ -267,9 +318,10 @@ async def login(body: AccountRequest, request: Request):
     token = accounts.start_session(user, time.time()) if user and verified else None
     if token is None:
         raise HTTPException(401, "Неверный логин или пароль")
-    accounts.end_session(request.cookies.get(COOKIE))
+    accounts.end_session(request.cookies.get(cookie_name(request)))
+    auth_event(request, username, "login")
     response = JSONResponse({"signed_in": True})
-    response.set_cookie(COOKIE, token, max_age=SESSION_AGE, httponly=True, samesite="lax",
+    response.set_cookie(cookie_name(request), token, max_age=SESSION_AGE, httponly=True, samesite="lax",
                         secure=request.url.scheme == "https", path=cookie_path(request))
     return response
 
@@ -278,13 +330,17 @@ async def login(body: AccountRequest, request: Request):
 async def logout(request: Request):
     accounts = get_accounts(request)
     require_transport(request)
-    accounts.end_session(request.cookies.get(COOKIE))
+    user = accounts.session_user(request.cookies.get(cookie_name(request)), time.time())
+    if user:
+        auth_event(request, user["username"], "logout")
+    accounts.end_session(request.cookies.get(cookie_name(request)))
     return clear_session(request, JSONResponse({"signed_out": True}))
 
 
 @router.post("/account/password")
 async def change_password(body: PasswordRequest, request: Request):
     user = require_user(request)
+    request.state.actor = user["username"]
     current = valid_password(body.current)
     replacement = valid_password(body.replacement, new=True)
     if replacement == current:
@@ -298,7 +354,21 @@ async def change_password(body: PasswordRequest, request: Request):
         raise HTTPException(400, "Текущий пароль неверен")
     if not request.app.state.accounts.change_password(user, digest):
         raise HTTPException(409, "Пароль уже изменён. Войдите снова.")
+    auth_event(request, user["username"], "password")
     return clear_session(request, JSONResponse({"changed": True}))
+
+
+@router.post("/account/revoke")
+async def revoke_others(request: Request):
+    user = require_user(request)
+    request.app.state.accounts.revoke(user, user["id"], request.cookies[cookie_name(request)])
+    return {"revoked": True}
+
+
+@router.post("/admin/users/{user_id}/revoke")
+async def revoke_sessions(request: Request, user_id: Identifier):
+    require_admin(request).revoke(require_user(request), user_id)
+    return {"revoked": True}
 
 
 @router.get("/maps")
@@ -306,9 +376,8 @@ async def list_maps(request: Request):
     user = require_user(request)
     accounts = request.app.state.accounts
     quota = accounts.quota(user["id"])
-    quota["archived_targets"] = {row["id"]: accounts.target_count(request.app.state.store.for_map(row["id"]).graph())
-                                  for row in accounts.personal_maps(user["id"], include_archived=True)
-                                  if accounts.archived(row["id"])}
+    quota["archived_targets"] = dict(accounts.conn.execute("""SELECT p.map_id,p.targets FROM personal_usage p
+        JOIN map_owners USING(map_id) JOIN map_archives USING(map_id) WHERE owner_id=?""", (user["id"],)))
     return {"quota": quota, "maps": [dict(row) | {"access": LEVELS[row["access"]], "personal": bool(row["personal"]),
                                   "archived": bool(row["archived"])}
                      for row in request.app.state.accounts.map_access(user, names=True)]}
@@ -392,8 +461,10 @@ async def account_state(user_id: Identifier, body: AccountState, request: Reques
 
 
 @router.get("/admin/audit")
-async def audit(request: Request, before: int | None = Query(None, ge=1, le=MAX_ID)):
-    return {"entries": require_admin(request).audit_entries(before)}
+async def audit(request: Request, before: int | None = Query(None, ge=1, le=MAX_ID),
+                action: str | None = None, actor: str | None = None,
+                map_id: int | None = Query(None, ge=1, le=MAX_ID), security: bool = False):
+    return {"entries": require_admin(request).audit_entries(before, action, actor, map_id, security)}
 
 
 @router.put("/admin/groups/{group_id}/members/{user_id}")
@@ -436,7 +507,7 @@ async def grant(map_id: Identifier, body: GrantRequest, request: Request):
 @router.get("/admin/personal-probe-policy")
 async def default_policy(request: Request):
     accounts = require_admin(request)
-    return policy_payload(accounts.default_probe_policy(), accounts.probe_policy_revision(None))
+    return policy_payload(request, accounts.default_probe_policy(), accounts.probe_policy_revision(None))
 
 
 @router.put("/admin/personal-probe-policy")
@@ -444,7 +515,7 @@ async def save_default_policy(body: ProbePolicy, request: Request):
     accounts = require_admin(request)
     networks = parse_policy(body.networks)
     revision = save_policy_revision(request, accounts, None, networks, body.revision)
-    return policy_payload(networks, revision)
+    return policy_payload(request, networks, revision)
 
 
 @router.get("/admin/maps/{map_id}/probe-policy")
@@ -452,7 +523,7 @@ async def policy(map_id: Identifier, request: Request):
     accounts = require_admin(request)
     if accounts.conn.execute("SELECT id FROM topology WHERE id=?", (map_id,)).fetchone() is None:
         raise HTTPException(404, "Карта не найдена")
-    return policy_payload(request.app.state.policies.get(map_id), accounts.probe_policy_revision(map_id))
+    return policy_payload(request, request.app.state.policies.get(map_id), accounts.probe_policy_revision(map_id))
 
 
 @router.put("/admin/maps/{map_id}/probe-policy")
@@ -466,7 +537,7 @@ async def save_policy(map_id: Identifier, body: ProbePolicy, request: Request):
     monitor = request.app.state.monitors.get(map_id)
     if monitor is not None:
         monitor.wake.set()
-    return policy_payload(networks, revision)
+    return policy_payload(request, networks, revision)
 
 
 @router.post("/admin/maps/{map_id}/probe-policy/preview")
@@ -495,9 +566,9 @@ async def preview_policy(map_id: Identifier, body: ProbePolicy, request: Request
 
 
 @router.get("/admin/probe-maps")
-async def probe_maps(request: Request):
+async def probe_maps(request: Request, after: int = Query(0, ge=0, le=MAX_ID)):
     accounts = require_admin(request)
     return {"maps": [dict(row) for row in accounts.conn.execute("""SELECT t.id, u.username AS owner,
             CASE WHEN o.owner_id IS NULL THEN json_extract(t.body, '$.name') END AS name
         FROM topology t LEFT JOIN map_owners o ON o.map_id=t.id LEFT JOIN users u ON u.id=o.owner_id
-        ORDER BY t.id""")]}
+        WHERE t.id>? ORDER BY t.id LIMIT 200""", (after,))]}

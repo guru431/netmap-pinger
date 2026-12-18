@@ -3,52 +3,73 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import suppress
-from datetime import datetime, timedelta, timezone
-from email.message import EmailMessage
 from email.utils import make_msgid
 import json
 import logging
-import smtplib
+import os
+from pathlib import Path
+import re
 import sqlite3
-import ssl
 import subprocess
 import sys
 import time
 
 from .model import Graph, Node
+from .timezones import local_time
 
 RETRY_SECONDS = 60
 SMTP_DEADLINE = 25
 MAIL_SHUTDOWN_TIMEOUT = 30
-MSK = timezone(timedelta(hours=3))
 log = logging.getLogger(__name__)
 
 
-def send_email(message_id: str, subject: str, body: str, *, recipient: str,
-               host: str, port: int, sender: str, password: str):
-    message = EmailMessage()
-    message["From"] = sender
-    message["To"] = recipient
-    message["Message-ID"] = message_id
-    message["Subject"] = subject
-    message.set_content(body)
-    client = smtplib.SMTP(host, port, timeout=10)
-    try:
-        client.starttls(context=ssl.create_default_context())
-        client.login(sender, password)
-        client.send_message(message)
-    finally:
-        client.close()
+def smtp_config():
+    host = os.getenv("NETMAP_SMTP_HOST")
+    sender = os.getenv("NETMAP_SMTP_SENDER")
+    password = os.environ.pop("NETMAP_SMTP_PASSWORD", "")
+    if not password and (directory := os.getenv("CREDENTIALS_DIRECTORY")):
+        path = Path(directory) / "smtp_password"
+        if path.is_file():
+            password = path.read_text().rstrip("\r\n")
+    tls = os.getenv("NETMAP_SMTP_TLS", "starttls")
+    local = os.getenv("NETMAP_SMTP_LOCAL") == "1"
+    port = int(os.getenv("NETMAP_SMTP_PORT", "25" if local else "465" if tls == "ssl" else "587"))
+    if not 1 <= port <= 65535 or tls not in {"starttls", "ssl"}:
+        raise ValueError("Invalid NETMAP_SMTP_PORT or NETMAP_SMTP_TLS")
+    if local and host not in {"127.0.0.1", "::1", "localhost"}:
+        raise ValueError("Local SMTP relay must use loopback")
+    if host and sender and (password or local):
+        return dict(host=host, sender=sender, password=password, tls=tls, local=local,
+                    port=port, user=os.getenv("NETMAP_SMTP_USER"))
 
 
-def send_bounded(message_id, subject, body, **settings):
-    # The child can be stopped even when the OS resolver or TLS handshake hangs.
-    payload = json.dumps(dict(settings, message_id=message_id, subject=subject, body=body))
+class DeliveryError(OSError):
+    def __init__(self, reason, code, accepted):
+        self.reason, self.code, self.accepted = reason, code, accepted
+        super().__init__(f"{reason} {code or ''}".strip())
+
+
+def send_bounded(message_id=None, subject=None, body=None, *, messages=None, **settings):
+    messages = messages or [(message_id, subject, body)]
+    payload = json.dumps(dict(settings, messages=messages)).encode()
+    reason, code = "SMTPError", None
     try:
-        subprocess.run([sys.executable, "-m", "netmap.netwatch"], input=payload, text=True,
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True, timeout=SMTP_DEADLINE)
-    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
-        raise OSError("SMTP delivery failed or exceeded its deadline") from exc
+        result = subprocess.run([sys.executable, "-m", "netmap.smtp_send"], input=payload,
+                                capture_output=True, timeout=SMTP_DEADLINE)
+        output = result.stdout
+        if result.returncode:
+            with suppress(ValueError, KeyError, TypeError):
+                failure = json.loads(result.stderr[:256])
+                if re.fullmatch("[a-zA-Z]{1,60}", failure["error"]):
+                    reason = failure["error"]
+                if type(failure["code"]) is int:
+                    code = failure["code"]
+    except subprocess.TimeoutExpired as exc:
+        output = exc.stdout or b""
+        reason = "TimeoutError"
+    accepted = sum(line == b'{"sent":true}' for line in output.splitlines())
+    if accepted < len(messages):
+        raise DeliveryError(reason, code, accepted)
 
 
 class Netwatch:
@@ -58,6 +79,8 @@ class Netwatch:
         self.stopping = asyncio.Event()
         self.down_durations = {}
         self.delivery = {"status": "disabled", "last_delivered": None}
+        self.grouping = None
+        self.inflight = set()
         conn.execute("""CREATE TABLE IF NOT EXISTS netwatch_outages (
                 node_id TEXT PRIMARY KEY, started_at REAL NOT NULL, last_down_at REAL NOT NULL,
                 announced INTEGER NOT NULL DEFAULT 0, elapsed REAL
@@ -73,10 +96,22 @@ class Netwatch:
         conn.execute("""CREATE TABLE IF NOT EXISTS netwatch_delivery (
             id INTEGER PRIMARY KEY CHECK(id=1), last_delivered REAL NOT NULL
         )""")
+        columns = list(conn.execute("PRAGMA table_info(netwatch_delivery_events)"))
+        migrate = columns and sum(bool(c[5]) for c in columns) == 1
+        if migrate:
+            conn.execute("ALTER TABLE netwatch_delivery_events RENAME TO delivery_old")
         conn.execute("""CREATE TABLE IF NOT EXISTS netwatch_delivery_events (
-            message_id TEXT PRIMARY KEY, node_id TEXT NOT NULL, node_name TEXT NOT NULL,
-            event TEXT NOT NULL, queued_at REAL NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, delivered_at REAL
+            message_id TEXT NOT NULL, node_id TEXT NOT NULL, node_name TEXT NOT NULL,
+            event TEXT NOT NULL, queued_at REAL NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, delivered_at REAL,
+            failure TEXT, PRIMARY KEY(message_id,node_id)
         )""")
+        if migrate:
+            conn.execute("INSERT INTO netwatch_delivery_events SELECT *, NULL FROM delivery_old")
+            conn.execute("DROP TABLE delivery_old")
+        if "attempts" not in {row[1] for row in conn.execute("PRAGMA table_info(netwatch_outbox)")}:
+            conn.execute("ALTER TABLE netwatch_outbox ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0")
+            conn.execute("ALTER TABLE netwatch_outbox ADD COLUMN retry_at REAL NOT NULL DEFAULT 0")
+        conn.execute("CREATE INDEX IF NOT EXISTS netwatch_outbox_message ON netwatch_outbox(message_id)")
         conn.execute("CREATE INDEX IF NOT EXISTS netwatch_events_node ON netwatch_delivery_events(node_id, queued_at DESC)")
         previous = conn.execute("SELECT last_delivered FROM netwatch_delivery WHERE id=1").fetchone()
         if previous is not None:
@@ -135,35 +170,52 @@ class Netwatch:
     def enqueue(self, node: Node, started: float, now: float, *, threshold_minutes: int | None = None):
         name = " ".join(node.name.split()) or node.id
         event = "снова доступен" if threshold_minutes is None else f"недоступен {threshold_minutes} мин."
-        start_time, event_time = (datetime.fromtimestamp(ts, MSK).strftime("%d.%m.%Y %H:%M:%S")
+        start_time, event_time = (local_time(ts).strftime("%d.%m.%Y %H:%M:%S %Z")
                                   for ts in (started, now))
         message_id = make_msgid(domain="netmap.invalid")
         self.conn.execute("INSERT INTO netwatch_outbox (message_id, subject, body, queued_at) VALUES (?, ?, ?, ?)", (
             message_id, f"Netwatch · {name} · {event}",
             f"Узел: {name}\nОсновной адрес: {node.addresses[0]}\n"
-            f"Первый замер без ответа: {start_time} МСК\nСобытие: {event_time} МСК\n", now,
+            f"Первый замер без ответа: {start_time}\nСобытие: {event_time}\n", now,
         ))
         self.conn.execute("""INSERT INTO netwatch_delivery_events
             (message_id,node_id,node_name,event,queued_at) VALUES (?,?,?,?,?)""",
                           (message_id, node.id, name, "recovery" if threshold_minutes is None else "outage", now))
+        if self.grouping is not None and node.site:
+            self.grouping.setdefault((node.site, threshold_minutes is None), []).append(message_id)
         self.queued.set()
+
+    def group_notifications(self):
+        for (site, recovered), identifiers in self.grouping.items():
+            if len(identifiers) < 3:
+                continue
+            subject = f"Netwatch · {site} · {'восстановление' if recovered else 'обрыв'} · {len(identifiers)}"
+            first, *rest = identifiers
+            bodies = [self.conn.execute("SELECT body FROM netwatch_outbox WHERE message_id=?", (ident,)).fetchone()[0]
+                      for ident in identifiers]
+            self.conn.execute("UPDATE netwatch_outbox SET subject=?,body=? WHERE message_id=?",
+                              (subject, "\n".join(bodies), first))
+            self.conn.executemany("UPDATE netwatch_delivery_events SET message_id=? WHERE message_id=?",
+                                  ((first, ident) for ident in rest))
+            self.conn.executemany("DELETE FROM netwatch_outbox WHERE message_id=?", ((ident,) for ident in rest))
+        self.grouping = None
 
     def node_state(self, node, now, gap_after, threshold, suppressed_until, ready):
         episode = self.conn.execute("SELECT * FROM netwatch_outages WHERE node_id=?", (node.id,)).fetchone()
-        event = self.conn.execute("""SELECT event, delivered_at, attempts, message_id IN
+        event = self.conn.execute("""SELECT event, delivered_at, attempts, failure, message_id IN
             (SELECT message_id FROM netwatch_outbox) AS pending FROM netwatch_delivery_events
             WHERE node_id=? ORDER BY queued_at DESC, rowid DESC LIMIT 1""", (node.id,)).fetchone()
         if episode and not episode["announced"] and now - episode["last_down_at"] > gap_after:
             episode = None
         elapsed = (episode["elapsed"] or 0) if episode else 0
-        remaining = max(0, threshold * 60 - elapsed) if ready and episode and not episode["announced"] else None
+        remaining = max(0, min(threshold, 525600) * 60 - elapsed) if ready and episode and not episode["announced"] else None
         return {"ready": ready, "started_at": episode["started_at"] if episode else None,
                 "remaining": remaining, "suppressed_until": suppressed_until,
                 "delivery": dict(event) if event else None}
 
     def delivery_events(self, now, limit=100):
         cutoff = now - 30 * 86400
-        return [dict(row) for row in self.conn.execute("""SELECT node_id,node_name,event,queued_at,attempts,delivered_at
+        return [dict(row) for row in self.conn.execute("""SELECT node_id,node_name,event,queued_at,attempts,delivered_at,failure
             FROM netwatch_delivery_events WHERE queued_at>=? OR delivered_at>=? OR message_id IN
                 (SELECT message_id FROM netwatch_outbox)
             ORDER BY queued_at DESC, rowid DESC LIMIT ?""", (cutoff, cutoff, limit))]
@@ -182,27 +234,55 @@ class Netwatch:
         with suppress(TimeoutError):
             await asyncio.wait_for(self.stopping.wait(), RETRY_SECONDS)
 
-    async def deliver(self, send, get_recipient):
+    def fail(self, message_id, reason):
+        with self.conn:
+            deleted = self.conn.execute("DELETE FROM netwatch_outbox WHERE message_id=?", (message_id,)).rowcount
+            if deleted:
+                self.conn.execute("UPDATE netwatch_delivery_events SET failure=? WHERE message_id=?", (reason, message_id))
+        return deleted
+
+    async def deliver(self, send, get_recipient, *, batch=False):
         """Retries keep the oldest message in SQLite and never delay the ICMP scheduler."""
-        acknowledged = None
-        while acknowledged is not None or not self.stopping.is_set():
+        acknowledged = []
+        failure = None
+        while acknowledged or failure or not self.stopping.is_set():
             self.queued.clear()
             try:
-                if acknowledged is not None:
+                if acknowledged:
                     with self.conn:
-                        self.conn.execute("DELETE FROM netwatch_outbox WHERE id=? AND message_id=?", acknowledged)
-                        self.conn.execute("UPDATE netwatch_delivery_events SET delivered_at=? WHERE message_id=?",
-                                          (self.delivery["last_delivered"], acknowledged[1]))
+                        for ident in acknowledged:
+                            self.conn.execute("DELETE FROM netwatch_outbox WHERE message_id=?", (ident,))
+                            self.conn.execute("UPDATE netwatch_delivery_events SET delivered_at=? WHERE message_id=?",
+                                              (self.delivery["last_delivered"], ident))
                         self.conn.execute("""INSERT INTO netwatch_delivery VALUES (1,?)
                             ON CONFLICT(id) DO UPDATE SET last_delivered=excluded.last_delivered""",
                                           (self.delivery["last_delivered"],))
-                    acknowledged = None
+                    acknowledged.clear()
+                self.inflight.clear()
+                if failure:
+                    row, exc = failure
+                    reason = str(exc) if isinstance(exc, DeliveryError) else type(exc).__name__
+                    self.delivery.update(status="smtp_error", last_error=reason)
+                    log.warning("Netwatch SMTP delivery failed (%s)", reason)
+                    if getattr(exc, "code", None) in (552, 554) or row["attempts"] >= 9:
+                        self.fail(row["message_id"], reason)
+                    else:
+                        delay = min(3600, RETRY_SECONDS * 2 ** row["attempts"])
+                        with self.conn:
+                            self.conn.execute("UPDATE netwatch_outbox SET attempts=attempts+1,retry_at=? WHERE id=?",
+                                              (self.clock() + delay, row["id"]))
+                    failure = None
                 if self.stopping.is_set():
                     return
-                pending = self.conn.execute("SELECT * FROM netwatch_outbox ORDER BY id LIMIT 1").fetchone()
-                if pending is None:
+                rows = self.conn.execute("SELECT * FROM netwatch_outbox ORDER BY id LIMIT ?", (10 if batch else 1,)).fetchall()
+                if not rows:
                     self.delivery["status"] = "idle"
                     await self.queued.wait()
+                    continue
+                if rows[0]["retry_at"] > self.clock():
+                    self.delivery["status"] = "smtp_error"
+                    with suppress(TimeoutError):
+                        await asyncio.wait_for(self.queued.wait(), min(60, rows[0]["retry_at"] - self.clock()))
                     continue
                 recipient = get_recipient()
                 if not recipient:
@@ -210,28 +290,34 @@ class Netwatch:
                     await self.retry()
                     continue
                 self.delivery["status"] = "sending"
+                messages = [(row["message_id"], row["subject"], row["body"]) for row in rows]
+                self.inflight = {m[0] for m in messages}
+                accepted = len(rows)
+                try:
+                    if batch:
+                        await asyncio.to_thread(send, messages=messages, recipient=recipient)
+                    else:
+                        await asyncio.to_thread(send, *messages[0], recipient=recipient)
+                except OSError as exc:
+                    accepted = getattr(exc, "accepted", 0)
+                    failure = rows[accepted], exc
+                acknowledged = [m[0] for m in messages[:accepted]]
+                if acknowledged:
+                    self.delivery["last_delivered"] = self.clock()
                 with self.conn:
-                    self.conn.execute("UPDATE netwatch_delivery_events SET attempts=attempts+1 WHERE message_id=?",
-                                      (pending["message_id"],))
-                await asyncio.to_thread(send, pending["message_id"], pending["subject"], pending["body"],
-                                        recipient=recipient)
-                acknowledged = (pending["id"], pending["message_id"])
-                self.delivery["last_delivered"] = self.clock()
+                    for m in messages[:accepted + int(bool(failure))]:
+                        self.conn.execute("UPDATE netwatch_delivery_events SET attempts=attempts+1 WHERE message_id=?",
+                                          (m[0],))
             except sqlite3.OperationalError as exc:
                 self.delivery["status"] = "database_error"
                 log.warning("Netwatch queue unavailable (%s). Will retry in %ds.",
                             type(exc).__name__, RETRY_SECONDS)
                 if self.stopping.is_set():
-                    if acknowledged is None:
+                    if not acknowledged:
                         return
                     await asyncio.sleep(.5)
                 else:
                     await self.retry()
-            except OSError as exc:
-                self.delivery["status"] = "smtp_error"
-                log.warning("Netwatch mail delivery failed (%s). Will retry in %ds.",
-                            type(exc).__name__, RETRY_SECONDS)
-                await self.retry()
 
     def prune_delivery_events(self, now):
         self.conn.execute("""DELETE FROM netwatch_delivery_events WHERE delivered_at<?
@@ -245,7 +331,3 @@ class Netwatch:
         except sqlite3.Error:
             return info | {"status": "database_error", "queued": None, "oldest_age": None}
         return info | {"queued": count, "oldest_age": max(0, now - oldest) if oldest is not None else None}
-
-
-if __name__ == "__main__":
-    send_email(**json.load(sys.stdin))

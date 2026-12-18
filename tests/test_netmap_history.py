@@ -74,6 +74,7 @@ def test_dns_and_probe_reason_changes_preserve_detail_at_the_time_of_query():
         try:
             monitor = Monitor(store, probe=probe, resolver=resolver, clock=lambda: now)
             await monitor.round()
+            monitor.cache.cache.clear()  # a fresh lookup observes the next DNS answer
             now, resolved = 115, "192.0.2.2"
             await monitor.round()
             now, reason = 130, "Сеть недоступна"
@@ -524,8 +525,8 @@ def test_history_export_does_not_repeat_the_period_query_by_page():
                 return 0
 
             store.conn.set_progress_handler(count_batch, 1000)
-            with store.history.download(since=0, until=count, now=count, stale_after=45, limit=500) as output:
-                assert len(json.load(output)["items"]) == count
+            output = store.history.download(since=0, until=count, now=count, stale_after=45, limit=500)
+            assert len(json.loads(b"".join(output))["items"]) == count
             return steps
 
     assert instructions(4000) < instructions(2000) * 2.5

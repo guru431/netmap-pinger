@@ -1,60 +1,62 @@
 """Suggest site and ICMP channel labels for an existing Netmap export."""
 from __future__ import annotations
 
-import argparse
 from collections import defaultdict
 import ipaddress
-import json
-from pathlib import Path
 import re
 
-from .enrichment_files import distinct_paths, publish_pair, read_graph
-from .inventory import address_owners, explicit_site, ip_value, match, names, provider_address, records, target_sites
+from .enrichment_files import run_cli
+from .inventory import explicit_site, ip_value, match_nodes, names, provider_address, records, target_sites, valid_sites
 from .model import Graph, address
 
 GROUPS = {"Sites": "sites-vpn", "VPN-OVPN": "openvpn", "VPN-WG-My": "wg-my",
           "VPN-WG-Work": "wg-work", "LAN": "lan", "WAN": "wan", "Internet": "internet"}
 
 
-def smokeping_targets(config: str) -> dict[str, set[str]]:
+def smokeping_targets(config: str, groups=GROUPS, probes=("FPing", "FPing6")) -> dict[str, set[str]]:
     """Read the FPing targets of the configured, two-level channel groups."""
-    sections = {(0, ""): {}}
-    root, group = (0, ""), ""
-    section = root
+    active = True
+    targets = defaultdict(set)
+    defaults, group_fields = {}, {}
+    fields = defaults
+    group = ""
+    entries = []
     for raw in config.splitlines():
         line = raw.partition("#")[0].strip()
-        if heading := re.fullmatch(r"(\++)\s+(\S+)", line):
-            depth, name = len(heading[1]), heading[2]
-            if depth == 1:
-                group = name
-            section = (depth, group) if depth == 1 else (depth, f"{group}/{name}")
-            sections[section] = {}
+        if line.startswith("***") and line.endswith("***"):
+            active = line.strip("* ").lower() == "targets"
+            group, group_fields, defaults = "", {}, {}
+            fields = defaults
+        elif not active:
+            continue
+        elif heading := re.fullmatch(r"(\++)\s+(\S+)", line):
+            fields = {}
+            if len(heading[1]) == 1:
+                group, group_fields = heading[2], fields
+            elif len(heading[1]) == 2 and group in groups:
+                entries.append((group, fields, group_fields, defaults))
         else:
             name, separator, value = line.partition("=")
             if separator:
-                sections[section][name.strip()] = value.strip()
-    targets = defaultdict(set)
-    for (depth, path), fields in sections.items():
-        group, _, _ = path.partition("/")
-        if depth != 2 or group not in GROUPS or "host" not in fields:
-            continue
-        probe = fields.get("probe", sections[1, group].get("probe", sections[root].get("probe")))
-        if probe == "FPing":
+                fields[name.strip()] = value.strip()
+    for group, fields, group_fields, defaults in entries:
+        probe = fields.get("probe", group_fields.get("probe", defaults.get("probe")))
+        if "host" in fields and probe in probes:
             try:
-                targets[address(fields["host"])].add(GROUPS[group])
+                targets[address(fields["host"])].add(groups[group])
             except ValueError:
                 continue
     return dict(targets)
 
 
-def annotate(graph: Graph, network: dict, targets: dict[str, set[str]]) -> tuple[Graph, dict]:
+def annotate(graph: Graph, network: dict, targets: dict[str, set[str]], groups=GROUPS) -> tuple[Graph, dict]:
     updated = graph.model_copy(deep=True)
     records_by_node = records(network)
-    owners = address_owners(records_by_node)
-    sites = network.get("sites") or {}
+    matches, _, conflicts = match_nodes(updated, records_by_node)
+    sites = valid_sites(network.get("sites") or {})
     subnets = {site: [ipaddress.ip_network(cidr) for cidr in entry.get("subnets") or []]
                for site, entry in sites.items()}
-    report = {"site_updates": 0, "channel_updates": 0, "unlabeled_sites": [],
+    report = {"conflicts": conflicts, "site_updates": 0, "channel_updates": 0, "unlabeled_sites": [],
               "smokeping_missing": {}, "smokeping_ambiguous": {}, "site_conflicts": [], "changes": []}
     present = {target for node in graph.nodes for target in node.addresses}
     for target, channels in sorted(targets.items()):
@@ -64,10 +66,10 @@ def annotate(graph: Graph, network: dict, targets: dict[str, set[str]]) -> tuple
             report["smokeping_ambiguous"][target] = sorted(channels)
 
     for node in updated.nodes:
-        device = match(node, records_by_node, owners)
+        device = matches.get(node.id)
         entry = network[device["section"]][device["key"]] if device else {}
         primary = node.addresses[0] if node.addresses else None
-        declared = node.site or entry.get("site") or ""
+        declared = node.site or (str(entry["site"]).strip() if entry.get("site") is not None else "")
         inferred = target_sites(primary, sites) if primary else []
         site = (explicit_site(declared, sites) if declared else
                 inferred[0] if len(inferred) == 1 else None)
@@ -80,8 +82,8 @@ def annotate(graph: Graph, network: dict, targets: dict[str, set[str]]) -> tuple
             report["site_updates"] += 1
             report["changes"].append({
                 "node_id": node.id, "field": "site", "value": label, "source": "network",
-                "match": (f"{device['section']}/{device['key']}/site" if entry.get("site") else
-                          f"sites/{site}" if inferred else f"{device['section']}/{device['key']}"),
+                "match": (f"{device['section']}/{device['key']}/site" if declared else
+                          f"sites/{site}" if len(inferred) == 1 else f"{device['section']}/{device['key']}"),
                 "address": primary,
             })
         if not node.site:
@@ -113,7 +115,7 @@ def annotate(graph: Graph, network: dict, targets: dict[str, set[str]]) -> tuple
             if len(configured) > 1:
                 continue
             channel = next(iter(configured), None)
-            evidence = {"source": "SmokePing", "group": next((g for g, c in GROUPS.items() if c == channel), None)}
+            evidence = {"source": "SmokePing", "group": next((g for g, c in groups.items() if c == channel), None)}
             if channel is None:
                 if target in wan:
                     channel = "wan"
@@ -138,27 +140,7 @@ def annotate(graph: Graph, network: dict, targets: dict[str, set[str]]) -> tuple
 
 
 def main():
-    import yaml
-
-    parser = argparse.ArgumentParser(description=__doc__)
-    for option in ("network", "map", "smokeping-targets", "output", "report"):
-        parser.add_argument("--" + option, required=True, type=Path)
-    args = parser.parse_args()
-    args.network, args.map, args.smokeping_targets, args.output, args.report = distinct_paths(
-        parser, args.network, args.map, args.smokeping_targets, args.output, args.report)
-    graph = read_graph(parser, args.map)
-    network = yaml.safe_load(args.network.read_text(encoding="utf-8-sig"))
-    targets = smokeping_targets(args.smokeping_targets.read_text(encoding="utf-8-sig"))
-    if not targets:
-        parser.error("No FPing targets found in the supplied SmokePing groups.")
-    from pydantic import ValidationError
-    try:
-        updated, report = annotate(graph, network, targets)
-    except ValidationError as exc:
-        parser.error("; ".join(f"{'.'.join(map(str, error['loc']))}: {error['msg']}"
-                               for error in exc.errors()))
-    publish_pair((args.output, updated.model_dump_json(indent=2) + "\n"),
-                 (args.report, json.dumps(report, indent=2, ensure_ascii=False) + "\n"))
+    run_cli("labels", __doc__)
 
 
 if __name__ == "__main__":

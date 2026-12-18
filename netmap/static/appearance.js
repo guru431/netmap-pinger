@@ -5,6 +5,7 @@
   const root = document.documentElement;
   const keys = {
     language: 'netmap-language',
+    zone:'netmap-timezone',
     theme: 'netmap-theme',
     font: 'netmap-font-size',
     scale: 'netmap-ui-scale'
@@ -43,6 +44,7 @@
   }
 
   root.lang = language;
+  root.dataset.zone=read(keys.zone)==='local'?'local':'server';
   if (language === 'en') {
     document.querySelector('link[rel="manifest"]').href = 'static/pwa/manifest.en.webmanifest';
   }
@@ -61,6 +63,14 @@
       });
     }
 
+    const zone=document.getElementById('interface-zone');
+    zone.value=root.dataset.zone;
+    zone.onchange=()=>{
+      root.dataset.zone=zone.value;
+      save(keys.zone,zone.value);
+      updateZoneLabels();
+      if(graph)drawDetails();
+    };
     const languageInput = document.getElementById('interface-language');
     languageInput.value = language;
     languageInput.addEventListener('change', () => {
@@ -70,6 +80,7 @@
         return;
       }
       if (save(keys.language, languageInput.value)) {
+        document.getElementById('settings-dialog').close();
         location.reload();
       } else {
         languageInput.value = language;

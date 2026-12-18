@@ -5,6 +5,7 @@ import argparse
 from contextlib import closing
 import json
 import math
+import os
 import time
 from pathlib import Path
 import sqlite3
@@ -14,7 +15,7 @@ from .accounts import Accounts
 from .history import History, MAP_PAUSES, STATES
 from .model import Graph, address
 from .statistics import HISTOGRAM_SCALE, RETENTION, histogram_code
-from .store import Store
+from .store import Store, SCHEMA_VERSION, writer_lock
 
 VERSION = 3
 CONTEXT = ("node_id", "changed_at", "name", "site", "added")
@@ -50,7 +51,10 @@ def export_backup(database, map_id, output, *, clock=time.time):
         staged = Path(scratch) / "map.sqlite"
         with closing(sqlite3.connect(staged)) as archive, archive:
             archive.execute("CREATE TABLE map_data (version, map_id, graph, captured_at)")
-            captured = clock()
+            latest = source.execute("""SELECT MAX(t) FROM (
+                SELECT max(coalesce(ended_at,last_at)) t FROM history WHERE map_id=?
+                UNION ALL SELECT max(last_at) FROM probe_statistics WHERE map_id=?)""", (map_id, map_id)).fetchone()[0]
+            captured = max(clock(), latest if latest is not None else -math.inf)
             archive.execute("INSERT INTO map_data VALUES (?,?,?,?)", (VERSION, map_id, graph.model_dump_json(), captured))
             for table, columns in (("node_context", CONTEXT), ("maintenance_windows", WORK)):
                 archive.execute(f"CREATE TABLE {table} ({','.join(columns)})")
@@ -86,16 +90,17 @@ def valid_target(value):
     return isinstance(value, str) and address(value) == value
 
 
-def restore_history(archive, conn, source_id, map_id):
+def restore_history(archive, conn, source_id, map_id, captured_at):
     identifiers = {}
     for row in archive.execute(f"SELECT {','.join(HISTORY)} FROM history ORDER BY id"):
         ident, source, node, name, target, status, start, last, end, initial, detail = tuple(row)
-        if (type(ident) is not int or ident <= 0 or ident in identifiers or source != source_id
+        if (type(ident) is not int or ident <= 0 or ident in identifiers or type(source) is not int or source != source_id
                 or not isinstance(node, str) or not node or not isinstance(name, str)
                 or (target != "" and not valid_target(target)) or status not in STATES
                 or not all(map(number, (start, last))) or last < start
                 or (end is not None and (not number(end) or end < last))
-                or initial not in (0, 1) or not isinstance(detail, str)):
+                or (captured_at is not None and (last if end is None else end) > captured_at)
+                or type(initial) is not int or initial not in (0, 1) or not isinstance(detail, str)):
             raise ValueError("Invalid history interval")
         dest = conn.execute("""INSERT INTO history
             (map_id,node_id,node_name,target,status,started_at,last_at,ended_at,initial,detail)
@@ -110,7 +115,7 @@ def restore_history(archive, conn, source_id, map_id):
     if overlap:
         raise ValueError("Overlapping history intervals")
     for ident, observed, detail in select(archive, "history_detail", DETAIL):
-        if ident not in identifiers or not number(observed) or not isinstance(detail, str):
+        if type(ident) is not int or ident not in identifiers or not number(observed) or not isinstance(detail, str):
             raise ValueError("Invalid history detail reference")
         dest, start, last = identifiers[ident]
         if not start <= observed <= last:
@@ -118,13 +123,14 @@ def restore_history(archive, conn, source_id, map_id):
         conn.execute("INSERT INTO history_detail VALUES (?,?,?)", (dest, observed, detail))
 
 
-def restore_statistics(archive, conn, source_id, map_id):
+def restore_statistics(archive, conn, source_id, map_id, captured_at):
     for row in select(archive, "probe_statistics", STATISTICS):
         source, target, step, bucket, sent, received, errors, lo, hi, total, squares, packed, first, last = tuple(row)
-        if (source != source_id or not valid_target(target) or step not in RETENTION
+        if (type(source) is not int or source != source_id or not valid_target(target) or type(step) is not int or step not in RETENTION
                 or type(bucket) is not int or bucket % step
                 or not all(type(count) is int and count >= 0 for count in (sent, received, errors))
-                or received > sent or not all(map(number, (first, last, total, squares)))
+                or sent + errors == 0 or received > sent or not all(map(number, (first, last, total, squares)))
+                or (captured_at is not None and last > captured_at)
                 or not bucket <= first <= last < bucket + step or min(total, squares) < 0
                 or not isinstance(packed, str)):
             raise ValueError("Invalid ICMP statistics bucket")
@@ -172,9 +178,12 @@ def restore_statistics(archive, conn, source_id, map_id):
 
 def destination_owner(conn, username):
     tables = {row["name"] for row in conn.execute("PRAGMA main.table_list") if row["type"] == "table"}
-    if ("map_data" in tables or conn.execute("PRAGMA user_version").fetchone()[0] != 0
+    if ("map_data" in tables or conn.execute("PRAGMA user_version").fetchone()[0] != SCHEMA_VERSION
             or not {"topology", "probes", "history", "history_detail", "probe_statistics", "probe_bindings",
-                    "users", "map_owners", "map_archives", "map_probe_policy", "personal_probe_defaults"} <= tables):
+                    "users", "admin_audit", "personal_usage", "node_context", "maintenance_windows",
+                    "sessions", "map_users", "map_groups", "group_members", "user_groups", "map_owners",
+                    "map_archives", "map_probe_policy", "personal_probe_defaults", "probe_memberships",
+                    "topology_backups", "released_bindings"} <= tables):
         raise ValueError("Destination must be an initialized Netmap database with the current schema")
     owner = Accounts(conn, initialize=False).user(username)
     if owner is None or owner["disabled"]:
@@ -188,8 +197,10 @@ def restore_archive(database, archive, username):
         raise ValueError("Not a map backup")
     header, = select(archive, "map_data", ("version", "map_id", "graph")).fetchmany(2)
     version, source_id, raw_graph = tuple(header)
-    if version not in (1, 2, VERSION) or type(source_id) is not int or source_id <= 0:
+    if type(version) is not int or version not in (1, 2, VERSION) or type(source_id) is not int or source_id <= 0:
         raise ValueError("Unsupported map backup version")
+    if version >= 3 and not {"node_context", "maintenance_windows"} <= tables:
+        raise ValueError("Incomplete map backup")
     captured_at = archive.execute("SELECT captured_at FROM map_data").fetchone()[0] if version >= 2 else None
     if version >= 2 and not number(captured_at):
         raise ValueError("Invalid map backup snapshot time")
@@ -202,16 +213,20 @@ def restore_archive(database, archive, username):
     destination = Path(database).resolve(strict=True).as_uri() + "?mode=rw"
     with closing(sqlite3.connect(destination, uri=True)) as conn:
         conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA trusted_schema=OFF")
         conn.execute("PRAGMA foreign_keys=ON")
         with conn:
             conn.execute("BEGIN IMMEDIATE")
             owner = destination_owner(conn, username)
-            map_id = Accounts(conn, initialize=False).insert_map(graph, owner["id"])
+            accounts = Accounts(conn, initialize=False)
+            map_id = accounts.insert_map(graph, owner["id"])
             conn.execute("INSERT INTO map_archives VALUES (?)", (map_id,))
-            restore_history(archive, conn, source_id, map_id)
+            accounts.check_storage(owner["id"])
+            accounts.audit({"username": "cli"}, "restore_map_backup", map_id=map_id)
+            restore_history(archive, conn, source_id, map_id, captured_at)
             if version >= 3:
                 for node, ts, name, site, added in select(archive, "node_context", CONTEXT):
-                    if (not isinstance(node, str) or not node or not number(ts) or added not in (0, 1)
+                    if (not isinstance(node, str) or not node or not number(ts) or type(added) is not int or added not in (0, 1)
                             or not ((name is None and site is None) or (isinstance(name, str) and isinstance(site, str)))):
                         raise ValueError("Invalid node context")
                     conn.execute("INSERT INTO node_context VALUES (?,?,?,?,?,?)", (map_id, node, ts, name, site, added))
@@ -222,7 +237,7 @@ def restore_archive(database, archive, username):
                         raise ValueError("Invalid completed maintenance")
                     conn.execute("""INSERT INTO maintenance_windows (map_id,node_id,site,since,until,reason,suppress_mail)
                                     VALUES (?,?,?,?,?,?,0)""", (map_id, node, site, start, end, reason))
-            restore_statistics(archive, conn, source_id, map_id)
+            restore_statistics(archive, conn, source_id, map_id, captured_at)
             if "probe_bindings" in tables:
                 addresses = {(node.id, target) for node in graph.nodes for target in node.addresses}
                 for node_id, target, bound_at in select(archive, "probe_bindings", ("node_id", "target", "bound_at")):
@@ -234,16 +249,20 @@ def restore_archive(database, archive, username):
                 pause_at = max(last, captured_at) if captured_at is not None else last
                 history = History(conn, map_id)
                 for row in conn.execute("SELECT * FROM history WHERE map_id=? AND ended_at IS NULL", (map_id,)).fetchall():
-                    if row["status"] in {"paused", "unmonitored"}:
+                    if row["status"] == "unmonitored" or (row["status"] == "paused" and row["detail"] in MAP_PAUSES.values()):
                         continue
-                    conn.execute("UPDATE history SET ended_at=last_at WHERE id=?", (row["id"],))
-                    history._insert(row["node_id"], row["node_name"], row["target"], "paused",
-                                    pause_at, pause_at, None, False, MAP_PAUSES["archived"])
+                    history.record(row["node_id"], row["node_name"], row["target"], "paused",
+                                   pause_at, graph.settings.interval * 3, MAP_PAUSES["archived"])
     return map_id, source_id, revision
 
 
-def restore_backup(database, input_file, username):
-    with closing(read_only(input_file)) as archive:
+def restore_backup(database, input_file, username, *, allow_owner_mismatch=False):
+    database = Path(database).resolve(strict=True)
+    if os.name == "posix" and not allow_owner_mismatch and database.stat().st_uid != os.geteuid():
+        raise PermissionError("Run as the database owner or use --allow-owner-mismatch")
+    with writer_lock(database), closing(read_only(input_file)) as archive:
+        if Path(str(database) + ".deploying").exists():
+            raise ValueError("Deployment in progress")
         archive.execute("BEGIN")
         map_id, _, _ = restore_archive(database, archive, username)
         return map_id
@@ -255,18 +274,19 @@ def verify_backup(input_file):
         with closing(Store(database)) as store:
             Accounts(store.conn).create_initial_admin("verification", "verification")
         archive.execute("BEGIN")
-        history = archive.execute("SELECT count(*), min(started_at), max(last_at) FROM history").fetchone()
         map_id, source_id, revision = restore_archive(database, archive, "verification")
+        history = archive.execute("SELECT count(*), min(started_at), max(last_at) FROM history").fetchone()
+        pauses = archive.execute("SELECT count(*) FROM history WHERE status='paused'").fetchone()[0]
         with closing(read_only(database)) as verified:
             graph = Graph.model_validate_json(verified.execute(
                 "SELECT body FROM topology WHERE id=?", (map_id,)).fetchone()[0])
-            restored = verified.execute("SELECT count(*) FROM history WHERE map_id=?", (map_id,)).fetchone()[0]
+            restored = verified.execute("SELECT count(*) FROM history WHERE status='paused' AND map_id=?", (map_id,)).fetchone()[0]
             work = verified.execute("SELECT count(*) FROM maintenance_windows WHERE map_id=?", (map_id,)).fetchone()[0]
             statistics = verified.execute("""SELECT count(*), min(first_at), max(last_at)
                 FROM probe_statistics WHERE map_id=?""", (map_id,)).fetchone()
             return {"verified": True, "name": graph.name, "source_map_id": source_id,
                     "source_revision": revision, "nodes": len(graph.nodes),
-                    "added_pauses": restored - history[0], "completed_maintenance": work,
+                    "added_pauses": restored - pauses, "completed_maintenance": work,
                     "excluded": ["accounts", "permissions", "policies", "live_probes", "topology_versions",
                                  "mail_recipient", "mail_queue", "mail_pauses", "ongoing_and_future_maintenance"],
                     "history": dict(zip(("intervals", "first_at", "last_at"), history)),
@@ -275,7 +295,7 @@ def verify_backup(input_file):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--db", type=Path)
+    parser.add_argument("--db", type=Path, default=os.environ.get("NETMAP_DB"), help="Database (default NETMAP_DB)")
     subcommands = parser.add_subparsers(dest="action", required=True)
     export = subcommands.add_parser("export")
     export.add_argument("--map-id", type=int, required=True)
@@ -283,6 +303,7 @@ def main():
     restore = subcommands.add_parser("restore")
     restore.add_argument("--input", type=Path, required=True)
     restore.add_argument("--owner", required=True)
+    restore.add_argument("--allow-owner-mismatch", action="store_true")
     verify = subcommands.add_parser("verify")
     verify.add_argument("--input", type=Path, required=True)
     args = parser.parse_args()
@@ -298,8 +319,9 @@ def main():
         else:
             if database.samefile(args.input):
                 raise ValueError("The backup and destination database must be separate files")
-            print(f"Restored archived map {restore_backup(database, args.input, args.owner)}")
-    except (OSError, sqlite3.Error, ValueError, OverflowError) as exc:
+            restored = restore_backup(database, args.input, args.owner, allow_owner_mismatch=args.allow_owner_mismatch)
+            print(f"Restored archived map {restored}")
+    except (OSError, sqlite3.Error, ValueError, OverflowError, RuntimeError) as exc:
         parser.error(str(exc))
 
 

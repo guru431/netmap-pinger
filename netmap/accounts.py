@@ -11,13 +11,15 @@ import os
 from pathlib import Path
 import re
 import secrets
+import sqlite3
+import tempfile
 import time
 
 import bcrypt
 
 from .history import History, MAP_PAUSES
-from .model import Graph
-from .store import Conflict, Store
+from .model import Graph, stored_graph
+from .store import Conflict, SCHEMA_VERSION, Store
 
 SESSION_AGE = 12 * 60 * 60
 LOGIN_PATTERN = r"^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$"
@@ -26,6 +28,8 @@ HASH_ROUNDS = 600_000
 FAKE_HASH = f"{HASH_ROUNDS}$" + "00" * 48
 PERSONAL_MAPS = 5
 PERSONAL_TARGETS = 500
+ARCHIVE_LIMIT = 20
+STORAGE_MIB = 128
 
 
 class QuotaExceeded(ValueError):
@@ -71,7 +75,7 @@ def token_digest(token: str) -> str:
 
 def read_htpasswd_hash(path: Path, username: str) -> str:
     matches = []
-    for line in path.read_text(encoding="utf-8").splitlines():
+    for line in path.read_text(encoding="utf-8-sig").splitlines():
         name, separator, digest = line.partition(":")
         if separator and name == username:
             matches.append(digest)
@@ -85,7 +89,8 @@ class Accounts:
         self.conn = conn
         if not initialize:
             return
-        conn.executescript("""
+        with conn:
+            conn.executescript("""BEGIN IMMEDIATE;
             CREATE TABLE IF NOT EXISTS users (
                 id INTEGER PRIMARY KEY, username TEXT NOT NULL COLLATE NOCASE UNIQUE,
                 password_hash TEXT NOT NULL, admin INTEGER NOT NULL CHECK(admin IN (0, 1)),
@@ -130,10 +135,27 @@ class Accounts:
                 action TEXT NOT NULL, map_id INTEGER, subject_id INTEGER, related_id INTEGER,
                 from_revision INTEGER, to_revision INTEGER, outcome TEXT NOT NULL
             );
-        """)
-        if "disabled" not in {row[1] for row in conn.execute("PRAGMA table_info(users)")}:
-            with conn:
+            CREATE INDEX IF NOT EXISTS audit_action_map ON admin_audit(action,map_id,id);
+            CREATE INDEX IF NOT EXISTS audit_age ON admin_audit(occurred_at);
+            CREATE TABLE IF NOT EXISTS personal_usage (
+                map_id INTEGER PRIMARY KEY REFERENCES map_owners(map_id), targets INTEGER NOT NULL,
+                bytes INTEGER NOT NULL, name TEXT NOT NULL, guard_local INTEGER NOT NULL DEFAULT 1
+            );
+            """)
+            for column in ("created_at", "last_seen_at"):
+                if column not in {row[1] for row in conn.execute("PRAGMA table_info(sessions)")}:
+                    conn.execute(f"ALTER TABLE sessions ADD COLUMN {column} REAL")
+                    conn.execute(f"UPDATE sessions SET {column}=expires_at-?", (SESSION_AGE,))
+            if "source" not in {row[1] for row in conn.execute("PRAGMA table_info(admin_audit)")}:
+                conn.execute("ALTER TABLE admin_audit ADD COLUMN source TEXT")
+            for row in conn.execute("""SELECT t.id,t.body FROM topology t JOIN map_owners o ON o.map_id=t.id
+                    LEFT JOIN personal_usage p ON p.map_id=t.id WHERE p.map_id IS NULL"""):
+                self.update_usage(row["id"], stored_graph(row["body"]), new=False)
+            if "disabled" not in {row[1] for row in conn.execute("PRAGMA table_info(users)")}:
                 conn.execute("ALTER TABLE users ADD COLUMN disabled INTEGER NOT NULL DEFAULT 0 CHECK(disabled IN (0, 1))")
+
+            if conn.execute("PRAGMA user_version").fetchone()[0] == 1:
+                conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
 
     def enabled(self) -> bool:
         return self.conn.execute("SELECT EXISTS(SELECT 1 FROM users WHERE admin=1)").fetchone()[0] == 1
@@ -160,15 +182,27 @@ class Accounts:
         with self.conn:
             self.conn.execute("DELETE FROM sessions WHERE expires_at<=?", (now,))
             created = self.conn.execute("""INSERT INTO sessions
-                SELECT ?, id, ? FROM users WHERE id=? AND password_hash=? AND disabled=0""",
-                (token_digest(token), now + SESSION_AGE, user["id"], user["password_hash"])).rowcount
+                SELECT ?, id, ?, ?, ? FROM users WHERE id=? AND password_hash=? AND disabled=0""",
+                (token_digest(token), now + SESSION_AGE, now, now, user["id"], user["password_hash"])).rowcount
+            # Insertion order survives a backwards wall clock without evicting the new session.
+            self.conn.execute("""DELETE FROM sessions WHERE rowid IN (SELECT rowid FROM sessions
+                WHERE user_id=? ORDER BY rowid DESC LIMIT -1 OFFSET 20)""", (user["id"],))
         return token if created else None
 
     def session_user(self, token, now):
         if token and len(token) == 43:
-            return self.conn.execute("""SELECT u.* FROM users u JOIN sessions s ON s.user_id=u.id
+            user = self.conn.execute("""SELECT u.*, s.last_seen_at FROM users u JOIN sessions s ON s.user_id=u.id
                 WHERE s.token_hash=? AND s.expires_at>? AND u.disabled=0""", (token_digest(token), now)).fetchone()
+            if user and now - user["last_seen_at"] >= 600:
+                with self.conn:
+                    self.conn.execute("UPDATE sessions SET last_seen_at=? WHERE token_hash=?", (now, token_digest(token)))
+            return user
         return None
+
+    def revoke(self, actor, user_id, keep=""):
+        with self.conn:
+            self.conn.execute("DELETE FROM sessions WHERE user_id=? AND token_hash<>?", (user_id, token_digest(keep)))
+            self.audit(actor, "revoke_sessions", subject_id=user_id)
 
     def end_session(self, token):
         if token and len(token) == 43:
@@ -184,7 +218,7 @@ class Accounts:
         return changed
 
     def personal_maps(self, owner_id, *, include_archived=False):
-        return self.conn.execute("""SELECT t.id, t.body FROM topology t
+        return self.conn.execute("""SELECT t.id,p.targets FROM topology t JOIN personal_usage p ON p.map_id=t.id
             JOIN map_owners o ON o.map_id=t.id LEFT JOIN map_archives a ON a.map_id=t.id
             WHERE o.owner_id=? AND (? OR a.map_id IS NULL)""", (owner_id, include_archived)).fetchall()
 
@@ -192,9 +226,25 @@ class Accounts:
     def target_count(graph):
         return len({a for node in graph.nodes if node.enabled for a in node.addresses})
 
+    def update_usage(self, map_id, graph, *, new=True):
+        self.conn.execute("""INSERT INTO personal_usage(map_id,targets,bytes,name,guard_local)
+            SELECT id,?,length(CAST(body AS BLOB)) + (SELECT coalesce(sum(length(CAST(body AS BLOB))),0)
+                FROM topology_backups WHERE map_id=?),?,? FROM topology WHERE id=?
+            ON CONFLICT(map_id) DO UPDATE SET targets=excluded.targets,bytes=excluded.bytes,name=excluded.name""",
+                          (self.target_count(graph), map_id, graph.name, new, map_id))
+
+    def check_storage(self, owner, *, previous=0):
+        archived, size = self.conn.execute("""SELECT count(a.map_id), coalesce(sum(p.bytes),0)
+            FROM map_owners o JOIN personal_usage p USING(map_id) LEFT JOIN map_archives a USING(map_id)
+            WHERE o.owner_id=?""", (owner,)).fetchone()
+        if archived > ARCHIVE_LIMIT:
+            raise QuotaExceeded("Допускается до {0} архивных карт", ARCHIVE_LIMIT)
+        if size > max(previous, STORAGE_MIB * 1024 * 1024):
+            raise QuotaExceeded("Объём личных карт и версий ограничен {0} МиБ", STORAGE_MIB)
+
     def quota(self, owner_id, *, graph=None, map_id=None, extra=()):
         maps = [*self.personal_maps(owner_id), *extra]
-        counts = {row["id"]: self.target_count(Graph.model_validate_json(row["body"])) for row in maps}
+        counts = {row["id"]: row["targets"] for row in maps}
         before = sum(counts.values())
         archived = map_id is not None and self.archived(map_id)
         planned = self.target_count(graph) if graph is not None else 0
@@ -221,28 +271,28 @@ class Accounts:
                 raise LookupError("Карта не найдена")
             if self.archived(map_id) == archived:
                 return
+            before = self.monitor_maps()
             if archived:
                 self.conn.execute("INSERT INTO map_archives VALUES (?)", (map_id,))
+                self.check_storage(actor["id"])
             else:
                 self.conn.execute("DELETE FROM map_archives WHERE map_id=?", (map_id,))
                 self.check_quota(actor["id"])
-            History(self.conn, map_id).archive_changed(archived, time.time() if observed_at is None else observed_at, gap_after)
-            self.conn.execute("DELETE FROM probes WHERE map_id=?", (map_id,))
+            self.sync_pauses(before, lambda mid: (observed_at, gap_after) if observed_at is not None else None)
             self.audit(actor, "archive_private_map" if archived else "restore_private_map", map_id=map_id)
 
     def monitor_maps(self):
-        rows = self.conn.execute("""SELECT t.id, o.owner_id, a.map_id IS NOT NULL AS archived
+        rows = self.conn.execute("""WITH excess AS (
+            SELECT owner_id FROM map_owners JOIN personal_usage USING(map_id)
+            LEFT JOIN map_archives a USING(map_id) WHERE a.map_id IS NULL
+            GROUP BY owner_id HAVING COUNT(*)>? OR SUM(targets)>?
+        ) SELECT t.id, u.disabled, a.map_id IS NOT NULL AS archived, e.owner_id IS NOT NULL AS over_quota
             FROM topology t LEFT JOIN map_owners o ON o.map_id=t.id
             LEFT JOIN users u ON u.id=o.owner_id LEFT JOIN map_archives a ON a.map_id=t.id
-            WHERE t.id<>1 AND coalesce(u.disabled, 0)=0 ORDER BY t.id""").fetchall()
-        over_quota = set()
-        for owner in {row["owner_id"] for row in rows if row["owner_id"] is not None}:
-            try:
-                self.check_quota(owner)
-            except QuotaExceeded:
-                over_quota.add(owner)
+            LEFT JOIN excess e ON e.owner_id=o.owner_id
+            WHERE t.id<>1 ORDER BY t.id""", (PERSONAL_MAPS, PERSONAL_TARGETS))
         return {row["id"]: ("archived" if row["archived"] else
-                            "quota" if row["owner_id"] in over_quota else None) for row in rows}
+                            "owner" if row["disabled"] else "quota" if row["over_quota"] else None) for row in rows}
 
     def active_map_ids(self):
         return [map_id for map_id, reason in self.monitor_maps().items() if reason is None]
@@ -267,41 +317,57 @@ class Accounts:
                 if active and self.personal_maps(transfer_to):
                     self.check_quota(transfer_to, extra=active)
                 self.conn.execute("UPDATE map_owners SET owner_id=? WHERE owner_id=?", (transfer_to, user_id))
+                self.check_storage(transfer_to)
                 for row in transferred:
                     self.audit(actor, "transfer_private_map", map_id=row["id"],
                                subject_id=transfer_to, related_id=user_id)
             self.conn.execute("UPDATE users SET disabled=? WHERE id=?", (disabled, user_id))
             if disabled:
                 self.conn.execute("DELETE FROM sessions WHERE user_id=?", (user_id,))
-            after = self.monitor_maps()
-            for map_id in before.keys() | after.keys():
-                previous, current = before.get(map_id, "owner"), after.get(map_id, "owner")
-                if (previous is None) == (current is None):
-                    continue
-                stamp = observation(map_id) if observation else None
-                if stamp is None:
-                    graph = self.conn.execute("SELECT body FROM topology WHERE id=?", (map_id,)).fetchone()
-                    settings = Graph.model_validate_json(graph[0]).settings
-                    stamp = time.time(), settings.interval * 3
-                now, gap_after = stamp
-                History(self.conn, map_id).pause_changed(current is not None, now, gap_after,
-                                                         MAP_PAUSES[current or previous])
-                self.conn.execute("DELETE FROM probes WHERE map_id=?", (map_id,))
+            self.sync_pauses(before, observation)
             self.audit(actor, "disable_user" if disabled else "enable_user", subject_id=user_id)
 
-    def audit(self, actor, action, *, map_id=None, subject_id=None, related_id=None, revisions=(None, None)):
-        self.conn.execute("""INSERT INTO admin_audit
-            (actor, occurred_at, action, map_id, subject_id, related_id, from_revision, to_revision, outcome)
-            VALUES (?,?,?,?,?,?,?,?,'applied')""",
-                          (actor["username"], time.time(), action, map_id, subject_id, related_id, *revisions))
+    def sync_pauses(self, before, observation=None):
+        for map_id, current in self.monitor_maps().items():
+            if before is None:
+                rows = self.conn.execute("""SELECT DISTINCT detail FROM history
+                    WHERE map_id=? AND ended_at IS NULL AND status='paused'""", (map_id,))
+                previous = next((key for (detail,) in rows for key, text in MAP_PAUSES.items() if detail == text), None)
+            else:
+                previous = before.get(map_id)
+            if previous == current:
+                continue
+            stamp = observation(map_id) if observation else None
+            if stamp is None:
+                interval = self.conn.execute("""SELECT coalesce(json_extract(body,'$.settings.interval'),15)
+                    FROM topology WHERE id=?""", (map_id,)).fetchone()[0]
+                stamp = time.time(), interval * 3
+            History(self.conn, map_id).pause_changed(current is not None, *stamp, MAP_PAUSES[current or previous])
+            self.conn.execute("DELETE FROM probes WHERE map_id=?", (map_id,))
 
-    def audit_entries(self, before=None):
+    def audit(self, actor, action, *, map_id=None, subject_id=None, related_id=None, revisions=(None, None),
+              outcome="applied", source=None):
+        self.conn.execute("""INSERT INTO admin_audit
+            (actor, occurred_at, action, map_id, subject_id, related_id, from_revision, to_revision, outcome, source)
+            VALUES (?,?,?,?,?,?,?,?,?,?)""",
+                          (actor["username"], time.time(), action, map_id, subject_id, related_id, *revisions, outcome, source))
+
+    def prune(self, before):
+        with self.conn:
+            self.conn.execute("""DELETE FROM admin_audit WHERE id IN (SELECT id FROM admin_audit
+                WHERE occurred_at<? AND id NOT IN (SELECT max(id) FROM admin_audit
+                    WHERE action IN ('probe_policy','default_probe_policy') GROUP BY action,map_id)
+                ORDER BY occurred_at LIMIT 500)""", (before,))
+
+    def audit_entries(self, before=None, action=None, actor=None, map_id=None, security=False):
         rows = self.conn.execute("""SELECT a.*, u.username AS subject_user,
             g.name AS subject_group, r.username AS related_user, rg.name AS related_group
             FROM admin_audit a LEFT JOIN users u ON u.id=a.subject_id
             LEFT JOIN user_groups g ON g.id=a.subject_id LEFT JOIN users r ON r.id=a.related_id
             LEFT JOIN user_groups rg ON rg.id=a.related_id
-            WHERE (? IS NULL OR a.id<?) ORDER BY a.id DESC LIMIT 100""", (before, before))
+            WHERE (? IS NULL OR a.id<?) AND (? IS NULL OR a.action=?) AND (? IS NULL OR a.actor=?)
+              AND (? IS NULL OR a.map_id=?) AND (NOT ? OR a.action<>'edit_map')
+            ORDER BY a.id DESC LIMIT 100""", (before, before, action, action, actor, actor, map_id, map_id, security))
         results = []
         for raw in rows:
             row = dict(raw)
@@ -333,6 +399,8 @@ class Accounts:
                                    (graph.model_dump_json(),)).lastrowid
         if owner_id is not None:
             self.conn.execute("INSERT INTO map_owners VALUES (?,?)", (map_id, owner_id))
+            self.update_usage(map_id, graph)
+            self.check_storage(owner_id)
             defaults = self.default_probe_policy()
             if defaults is not None:
                 self.conn.execute("INSERT INTO map_probe_policy VALUES (?,?)", (map_id, json.dumps(defaults)))
@@ -340,7 +408,7 @@ class Accounts:
 
     def default_probe_policy(self):
         row = self.conn.execute("SELECT networks FROM personal_probe_defaults WHERE id=1").fetchone()
-        return json.loads(row["networks"]) if row else None
+        return json.loads(row["networks"]) if row else []
 
     def probe_policy_revision(self, map_id):
         action = "default_probe_policy" if map_id is None else "probe_policy"
@@ -357,10 +425,7 @@ class Accounts:
             if revision != self.probe_policy_revision(map_id):
                 raise Conflict("Политика опроса изменилась. Проверьте актуальные сети.")
             if map_id is None:
-                if networks is None:
-                    self.conn.execute("DELETE FROM personal_probe_defaults WHERE id=1")
-                else:
-                    self.conn.execute("""INSERT INTO personal_probe_defaults VALUES (1,?)
+                self.conn.execute("""INSERT INTO personal_probe_defaults VALUES (1,?)
                         ON CONFLICT(id) DO UPDATE SET networks=excluded.networks""", (json.dumps(networks),))
             elif networks is None:
                 self.conn.execute("DELETE FROM map_probe_policy WHERE map_id=?", (map_id,))
@@ -377,7 +442,7 @@ class Accounts:
     def map_access(self, user, map_id=None, *, names=False):
         # An owner is the only principal eligible for a personal map. On a shared
         # map, the strongest direct or inherited grant wins.
-        name_column = ", json_extract(t.body, '$.name') AS name" if names else ""
+        name_column = ", coalesce(p.name, json_extract(t.body, '$.name')) AS name" if names else ""
         restrict_map = "WHERE t.id=:map" if map_id is not None else ""
         return self.conn.execute(f"""
             WITH available AS (
@@ -388,6 +453,7 @@ class Accounts:
                         WHERE g.map_id=t.id AND m.user_id=:user),0)) END AS access
                     {name_column}
                 FROM topology t LEFT JOIN map_owners o ON o.map_id=t.id
+                LEFT JOIN personal_usage p ON p.map_id=t.id
                 LEFT JOIN map_archives a ON a.map_id=t.id
                 LEFT JOIN map_users u ON u.map_id=t.id AND u.user_id=:user
                 {restrict_map}
@@ -449,30 +515,44 @@ class Accounts:
 def main():
     parser = argparse.ArgumentParser(description="Create the initial Netmap Pinger administrator")
     default_db = Path(__file__).resolve().parent.parent / "var" / "netmap.sqlite"
-    parser.add_argument("--db", type=Path, default=Path(os.environ.get("NETMAP_DB", default_db)))
+    parser.add_argument("--db", type=Path, help="SQLite path (NETMAP_DB or var/netmap.sqlite)", default=Path(os.environ.get("NETMAP_DB", default_db)))
     parser.add_argument("--username", default="admin")
     parser.add_argument("--from-htpasswd", type=Path, help="Import the existing bcrypt password for this username")
     args = parser.parse_args()
     if not re.fullmatch(LOGIN_PATTERN, args.username):
         parser.error("Use 1–64 ASCII letters, digits, dots, underscores or hyphens for the username")
-    with closing(Store(args.db)) as store:
-        accounts = Accounts(store.conn)
-        if accounts.enabled():
-            parser.error("An administrator already exists")
-        try:
-            if args.from_htpasswd:
-                digest = read_htpasswd_hash(args.from_htpasswd, args.username)
-            else:
-                password = getpass("Password: ")
-                if password != getpass("Repeat password: "):
-                    parser.error("Passwords do not match")
-                digest = hash_password(password_bytes(password, new=True))
-        except (OSError, UnicodeError):
-            parser.error("Could not read the htpasswd file")
-        except ValueError as exc:
-            parser.error(str(exc))
-        if not accounts.create_initial_admin(args.username, digest):
-            parser.error("An administrator already exists")
+    try:
+        if args.db.exists():
+            with closing(sqlite3.connect(args.db.resolve().as_uri() + "?mode=ro", uri=True)) as conn:
+                if (conn.execute("SELECT 1 FROM sqlite_schema WHERE name='users'").fetchone()
+                        and Accounts(conn, initialize=False).enabled()):
+                    parser.error("An administrator already exists")
+    except sqlite3.Error as exc:
+        parser.error(str(exc))
+    try:
+        if args.from_htpasswd:
+            digest = read_htpasswd_hash(args.from_htpasswd, args.username)
+        else:
+            password = getpass("Password: ")
+            if password != getpass("Repeat password: "):
+                parser.error("Passwords do not match")
+            digest = hash_password(password_bytes(password, new=True))
+    except (OSError, EOFError, UnicodeError):
+        parser.error("Could not read the htpasswd file" if args.from_htpasswd else "Could not read the password")
+    except ValueError as exc:
+        parser.error(str(exc))
+    try:
+        args.db.parent.mkdir(mode=0o700, exist_ok=True, parents=True)
+        with tempfile.TemporaryDirectory(dir=args.db.parent) as scratch:
+            path = args.db if args.db.exists() else Path(scratch) / "new.sqlite"
+            with closing(Store(path)) as store:
+                accounts = Accounts(store.conn)
+                if not accounts.create_initial_admin(args.username, digest):
+                    parser.error("An administrator already exists")
+            if path != args.db:
+                args.db.hardlink_to(path)
+    except (OSError, sqlite3.Error) as exc:
+        parser.error(str(exc))
     print(f"Administrator {args.username.lower()} created. Restart Netmap Pinger to enable accounts.")
 
 

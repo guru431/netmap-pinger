@@ -7,3 +7,6 @@ SocketUser=netmap-pinger
 SocketGroup=www-data
 SocketMode=0660
 RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

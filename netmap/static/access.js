@@ -1,7 +1,7 @@
 'use strict';
 
 const requestedMap = new URLSearchParams(location.search).get('map');
-let activeMapId = Number.isSafeInteger(Number(requestedMap)) && Number(requestedMap)>0 ? Number(requestedMap) : null;
+let activeMapId = /^[1-9]\d*$/.test(requestedMap)&&Number.isSafeInteger(Number(requestedMap)) && Number(requestedMap)>0 ? Number(requestedMap) : null;
 const mapAPIs = /^api\/(state|history(?:\/(?:objects|sites))?|statistics(?:\/compare)?|map(?:\/(?:addresses|preview|target-check|versions(?:\/\d+)?))?|maintenance(?:\/\d+(?:\/mail)?)?|poll|diagnostics|export|watch)(?:\?|$)/;
 
 function mapEndpoint(path){
@@ -15,7 +15,13 @@ function mapLabel(map){
 }
 function mapLink(map){
   const button=html('button','text-button',mapLabel(map));
-  button.onclick=()=>openMap(map.id);
+  button.onclick=()=>{
+    if($('settings-dialog').open){
+      if(!mayDiscard($('settings-dialog')))return;
+      $('settings-dialog').close();
+    }
+    openMap(map.id);
+  };
   return button;
 }
 function quotaText(q){
@@ -31,8 +37,10 @@ function openMap(id,replace=false){
 }
 
 function applyAccountState(data){
+  document.querySelector(".brand").href=data.map_id?`?map=${data.map_id}`:"./";
   const account=data.account;
   if(!account)return;
+  if(state?.account&&!data.graph)clearDrafts(account.username);
   activeMapId=data.map_id;
   $('maps-button').hidden=false;
   const mapName=data.graph?mapLabel({name:data.graph.name,personal:data.personal,id:data.map_id}):tr('Карты');
@@ -48,7 +56,7 @@ function applyAccountState(data){
   if(!data.watch_navigation&&watchQuery.has('canonical'))
     notice('incident-context',tr("Не удалось сопоставить объекты инцидента: индекс watch недоступен."));
   $('detail-netwatch').hidden=data.map_id!==1;
-  if(data.monitoring_paused||requestedRound!==null)$('poll-now').disabled=true;
+  if(data.monitoring_paused||requestedRound!==null||pollPending)$('poll-now').disabled=true;
   else if($('poll-now').textContent===tr("Опросить сейчас"))$('poll-now').disabled=false;
   document.body.classList.toggle('map-unavailable',!data.graph);
   document.body.classList.toggle('map-readonly',!canEditMap());
@@ -65,26 +73,33 @@ function applyAccountState(data){
 }
 
 $('unavailable-map').oncancel=event=>event.preventDefault();
-$('choose-map').onclick=async()=>{
+$('choose-map').onclick=async event=>{
+  const button=event.currentTarget;
+  if(button.disabled)return;
+  button.disabled=true;
   try{
     const {maps}=await api('api/maps');
     const options=maps.map(mapLink);
     if(!options.length){
       const home=html('button','',tr("Карты"));home.onclick=()=>openMap(null);options.push(home);
     }
-    $('choose-map').replaceWith(...options);
+    button.replaceWith(...options);
   }catch(error){
-    if(error.status===401)openMap(null);
-    else $('choose-map').textContent=error.message;
+    if(!state?.account||[401,404].includes(error.status))openMap(null);
+    else{button.textContent=error.message;button.disabled=false;}
   }
 };
 function handleSessionError(error){
   if(error.status===404&&activeMapId){
+    if($('unavailable-map').open)return true;
+    cancelMapGesture();
     state=graph=null;online=false;
     for(const dialog of document.querySelectorAll('dialog[open]'))dialog.close();
     $('unavailable-map').showModal();return true;
   }
   if(error.status!==401)return false;
+  if($('login-dialog').open)return true;
+  storeDrafts();cancelMapGesture();
   state=graph=null;
   online=false;
   document.body.classList.add('signed-out');
@@ -111,10 +126,14 @@ function bindAccessForm(id,errorId,action){
     notice(errorId);
     try{await action();}
     catch(error){notice(errorId,error.message);}
-    finally{button.disabled=false;}
+    finally{button.disabled=id==='probe-policy-form'&&policyOn.disabled;}
   });
 }
 
+for(const field of document.querySelectorAll('input[type=password]')){
+  field.addEventListener('input',()=>field.setCustomValidity(new TextEncoder().encode(field.value).length>72?
+    tr("Пароль должен занимать до 72 байт и не содержать переносов строк"):''));
+}
 $('login-dialog').addEventListener('cancel',event=>event.preventDefault());
 bindAccessForm('login-form','login-error',async()=>{
   const password=$('login-password').value;
@@ -127,8 +146,12 @@ bindAccessForm('login-form','login-error',async()=>{
 
 const accessLabel=level=>level==='edit'?tr('Редактирование'):tr('Просмотр');
 
+const mapsLoader=createDialogLoader($('maps-dialog'));
 async function loadMaps(){
-  const {maps,quota}=await api('api/maps');
+  const {signal,isCurrent}=mapsLoader();
+  const data=await api('api/maps',{signal}).catch(error=>{if(isCurrent())throw error;});
+  if(!isCurrent())return;
+  const {maps,quota}=data;
   $('quota-usage').textContent=quota?quotaText(quota):'';
   $('available-maps').replaceChildren(...maps.map(map=>{
     const row=html('div','access-row');
@@ -180,18 +203,26 @@ async function openMaps(){
 
 $('maps-button').addEventListener('click',openMaps);
 $('first-map').addEventListener('click',()=>{openMaps();$('new-map-name').focus();});
-$('account-password').addEventListener('click',()=>{$('settings-dialog').close();openPasswordDialog();});
+$('account-password').addEventListener('click',()=>{if(mayDiscard($('settings-dialog'))){$('settings-dialog').close();openPasswordDialog();}});
 $('logout-button').addEventListener('click',async()=>{
+  if(!mayDiscard($('settings-dialog')))return;
   $('logout-button').disabled=true;
-  try{await api('api/logout',{method:'POST'});openMap(null,true);}
+  try{await api('api/logout',{method:'POST'});$('settings-dialog').close();clearDrafts();openMap(null,true);}
   catch(error){notice('account-error',error.message);$('logout-button').disabled=false;}
 });
+$('revoke-others').onclick=async()=>{
+  try{
+    await api('api/account/revoke',{method:'POST'});
+    notice('account-error',tr("Остальные сеансы завершены"));
+  }catch(error){notice('account-error',error.message);}
+};
 bindAccessForm('create-map-form','maps-error',async()=>{
   const personal=!state.account.admin||$('new-map-type').value==='personal';
   const map=await api('api/maps',jsonOptions('POST',{name:$('new-map-name').value,personal}));
   openMap(map.id);
 });
 
+const directoryLoader=createDialogLoader($('settings-dialog'));
 let directoryData=null,directoryLoad=0;
 
 function setOptions(id,options,value=$(id).value){
@@ -209,9 +240,11 @@ function accessRow(label,action){
 }
 
 async function loadDirectory(groupId){
-  const generation=++directoryLoad;
-  const directory=await api('api/admin/directory');
-  if(generation!==directoryLoad)return;
+  const generation=++directoryLoad,{signal,isCurrent}=directoryLoader();
+  const directory=await api('api/admin/directory',{signal}).catch(error=>{
+    if(isCurrent())throw error;
+  });
+  if(!isCurrent())return;
   directoryData=directory;
   $('account-list').replaceChildren(...directory.users.map(user=>{
     if(user.admin)return accessRow(`${user.username} · ${tr('Администратор')}`);
@@ -233,7 +266,17 @@ async function loadDirectory(groupId){
       }catch(error){notice('directory-error',error.message);}
       finally{action.disabled=false;}
     });
-    return accessRow(user.username+(user.disabled?` · ${tr('Отключён')}`:''),action);
+    const row=accessRow(user.username+(user.disabled?` · ${tr('Отключён')}`:''),action);
+    const revoke=html('button','text-button',tr('Завершить сеансы'));revoke.type='button';
+    revoke.onclick=async()=>{
+      if(!confirm(tr('Завершить все сеансы пользователя {0}?',user.username)))return;
+      try{
+        await api(`api/admin/users/${user.id}/revoke`,{method:'POST'});
+        if(generation===directoryLoad)notice('directory-status',tr("Сеансы завершены"));
+      }catch(error){if(generation===directoryLoad)notice('directory-error',error.message);}
+    };
+    if(!user.disabled)row.append(revoke);
+    return row;
   }));
   setOptions('group-picker',directory.groups.map(group=>new Option(group.name,group.id)),groupId);
   drawMembers();
@@ -243,6 +286,7 @@ for(const id of ['settings-users-tab','settings-groups-tab'])$(id).addEventListe
   if(!directoryData)loadDirectory().catch(error=>notice('directory-error',error.message));
 });
 $('settings-dialog').addEventListener('close',()=>{
+  if($('settings-dialog').open)return;
   $('new-user-password').value='';
   directoryData=null;
   directoryLoad++;
@@ -276,17 +320,20 @@ const operationStatus={
   waiting_for_recipient:tr('Ожидает адрес получателя')
 };
 
+const operationsLoader=createDialogLoader($('operations-dialog'));
 async function loadOperations(){
+  const {signal,isCurrent}=operationsLoader();
   const refresh=$('operations-refresh'),body=$('operations-results');
   refresh.disabled=true;notice('operations-status');
   try{
-    const {maps,mail}=await api('api/operations');
+    const {maps,mail,storage}=await api('api/operations',{signal});
+    if(!isCurrent()||!state)return;
     const rows=maps.map(map=>{
       const {collector}=map;
       const {status,completed,targets,last_completed}=collector;
       const paused={archived:tr('Карта в архиве. Опрос приостановлен.'),
         quota:tr('Опрос приостановлен. Уменьшите число активных карт или целей.')};
-      const parts=[paused[collector.paused_reason]||operationStatus[status]||status,tr("{0}/{1} адресов",completed,targets)];
+      const parts=[paused[collector.paused_reason]||operationStatus[status]||status,tr("{0}/{1} адресов",completed??0,targets??0)];
       if(collector.interval!==undefined)parts.push(tr('Период опроса — {0} с',collector.interval));
       if(collector.round_durations?.length)parts.push(tr('Последние раунды, с: {0}',collector.round_durations.map(sec=>sec.toFixed(1)).join(' / ')));
       let timing;
@@ -305,12 +352,27 @@ async function loadOperations(){
         }
       }
       if(collector.exceeds_interval)parts.push(tr('Три последних раунда превысили период опроса'));
-      if(last_completed!==null)parts.push(tr("Последний цикл — {0} МСК",historyTime(last_completed)));
+      if(last_completed!=null)parts.push(tr("Последний цикл — {0} МСК",historyTime(last_completed)));
       const row=html('div','access-row');row.append(state.account?mapLink(map):html('strong','',mapLabel(map)),html('p','',parts.join(' · ')));
       if(timing)row.append(timing);
       return row;
     });
+    if(storage)rows.unshift(html('p','muted',tr("База — {0} МиБ · WAL — {1} МиБ",
+      (storage.database/1048576).toFixed(1),(storage.wal/1048576).toFixed(1))));
     if(mail){
+      if(mail.head&&mail.status!=='sending'){
+        const button=html('button','text-button',tr('Пропустить первое письмо'));
+        button.onclick=async()=>{
+          if(!confirm(tr('Пропустить письмо без повторной отправки?')))return;
+          button.disabled=true;
+          try{
+            await api('api/netwatch/skip',jsonOptions('POST',{message_id:mail.head}));
+            if(isCurrent())await loadOperations();
+          }catch(error){if(isCurrent())notice('operations-status',error.message);}
+          finally{button.disabled=false;}
+        };
+        rows.push(button);
+      }
       const parts=[operationStatus[mail.status]||mail.status];
       if(mail.queued!==null)parts.push(tr("Писем в очереди — {0}",mail.queued));
       if(mail.oldest_age!==null)parts.push(tr("Возраст старейшего — {0}",historyDuration(mail.oldest_age)));
@@ -322,6 +384,7 @@ async function loadOperations(){
           const details=[row.node_name,
             row.event==='recovery'?tr('Восстановление'):tr('Обрыв'),
             tr('В очереди с {0} МСК',historyTime(row.queued_at)),tr('Попыток: {0}',row.attempts)];
+          if(row.failure)details.push(tr("Не доставлено · {0}",row.failure));
           if(row.delivered_at!==null)details.push(tr('Принято SMTP — {0} МСК',historyTime(row.delivered_at)));
           events.append(html('li','',details.join(' · ')));
         }
@@ -332,8 +395,8 @@ async function loadOperations(){
     }
     body.replaceChildren(...rows);
     if(!rows.length)notice('operations-status',tr('Нет доступных карт'));
-  }catch(error){notice('operations-status',error.message);}
-  finally{refresh.disabled=false;}
+  }catch(error){if(isCurrent())notice('operations-status',error.message);}
+  finally{if(isCurrent())refresh.disabled=false;}
 }
 for(const id of ['operations-button','account-operations','mail-log'])$(id).addEventListener('click',()=>{
   $('operations-results').replaceChildren();$('operations-dialog').showModal();loadOperations();
@@ -382,7 +445,10 @@ $('netwatch-test').addEventListener('click',async()=>{
 });
 
 let auditBefore=null;
+const auditLoader=createDialogLoader($('audit-dialog'));
 const auditActions={
+  login:tr("Вход"),logout:tr("Выход"),password:tr("Смена пароля"),rate_limit:tr("Ограничение попыток"),
+  revoke_sessions:tr("Отзыв сеансов"),restore_map_backup:tr("Восстановлена копия карты"),
   create_user:tr('Создан аккаунт'),disable_user:tr('Аккаунт отключён'),enable_user:tr('Аккаунт включён'),
   transfer_private_map:tr('Передана личная карта'),create_map:tr('Создана карта'),edit_map:tr('Изменена карта'),
   import:tr('Импорт карты'),create_group:tr('Создана группа'),group_member_added:tr('Добавлен участник группы'),
@@ -393,13 +459,27 @@ const auditActions={
   grant_user_edit:tr('Пользователю выдано редактирование'),grant_group_edit:tr('Группе выдано редактирование'),
   grant_user_revoke:tr('Доступ пользователя отозван'),grant_group_revoke:tr('Доступ группы отозван')
 };
+for(const [action,label] of Object.entries(auditActions))$('audit-action').add(new Option(label,action));
+$('audit-filters').onsubmit=event=>{
+  event.preventDefault();auditBefore=null;$('audit-items').replaceChildren();loadAudit();
+};
 async function loadAudit(){
+  const {signal,isCurrent}=auditLoader();
+  const params=new URLSearchParams();
+  if(auditBefore!==null)params.set('before',auditBefore);
+  if($('audit-security').checked)params.set('security','true');
+  for(const [key,id] of [['action','audit-action'],['actor','audit-actor'],['map_id','audit-map']]){
+    if($(id).value.trim())params.set(key,$(id).value.trim());
+  }
   const more=$('audit-more');more.disabled=true;
   try{
     const [{entries},{maps}]=await Promise.all([
-      api('api/admin/audit'+(auditBefore===null?'':`?before=${auditBefore}`)),api('api/maps')]);
+      api('api/admin/audit?'+params,{signal}),api('api/maps',{signal})]);
+    if(!isCurrent())return;
     $('audit-items').append(...entries.map(row=>{
-      const parts=[historyTime(row.occurred_at),row.actor,auditActions[row.action]||row.action,tr('Применено')];
+      const parts=[historyTime(row.occurred_at),row.actor,auditActions[row.action]||row.action,
+        row.outcome==='denied'?tr('Отклонено'):tr('Применено')];
+      if(row.source)parts.push(row.source);
       const map=maps.find(item=>item.id===row.map_id);
       if(!map&&row.map_id!==null)parts.push(tr('Карта {0}',row.map_id));
       if(row.subject_id!==null){
@@ -419,8 +499,8 @@ async function loadAudit(){
     }));
     auditBefore=entries.at(-1)?.id??auditBefore;more.hidden=entries.length<100;
     notice('audit-status',auditBefore===null?tr('Записей не найдено'):'');
-  }catch(error){notice('audit-status',error.message);}
-  finally{more.disabled=false;}
+  }catch(error){if(isCurrent())notice('audit-status',error.message);}
+  finally{if(isCurrent())more.disabled=false;}
 }
 $('audit-button').addEventListener('click',()=>{
   auditBefore=null;$('audit-items').replaceChildren();$('audit-more').hidden=true;notice('audit-status');
@@ -428,35 +508,71 @@ $('audit-button').addEventListener('click',()=>{
 });
 $('audit-more').addEventListener('click',loadAudit);
 
-let policyLoad=0, policyRevision=0, policyMaps=[];
+let policyLoad=0, policyRevision=0, policyMaps=[],policyGeneration,loadedPolicy='';
+const policyDialog=$('probe-policy-dialog'),policyLoader=createDialogLoader(policyDialog);
+policyDialog.addEventListener('close',()=>{
+  if(policyDialog.open)return;
+  policyLoad++;loadedPolicy='';delete policyDialog.dataset.original;
+});
+function policyOptions(method,body){
+  const options=jsonOptions(method,body);
+  if(policyGeneration)options.headers['X-Netmap-Generation']=policyGeneration;
+  return options;
+}
 const policyPreview=$('probe-policy-preview');
 const policyMap=$('probe-policy-map'), policyOn=$('probe-policy-on'), policyNetworks=$('probe-policy-networks');
 const probePolicyPath=value=>value==='default'?'api/admin/personal-probe-policy':`api/admin/maps/${value}/probe-policy`;
 const sharedPolicyMap=()=>policyMaps.find(map=>String(map.id)===policyMap.value&&!map.owner);
 async function loadProbePolicy(){
+  const mapId=policyMap.value,{signal,isCurrent}=policyLoader();
+  loadedPolicy='';delete policyDialog.dataset.original;
   const generation=++policyLoad, save=$('probe-policy-form').querySelector('[type=submit]');
   save.disabled=true;policyOn.disabled=policyNetworks.disabled=true;policyPreview.hidden=true;notice('probe-policy-status');
   if(!policyMap.value)return;
   try{
-    const {networks,revision}=await api(probePolicyPath(policyMap.value));
-    if(generation!==policyLoad)return;
+    const {networks,revision,generation:epoch}=await api(probePolicyPath(mapId),{signal});
+    if(!isCurrent()||generation!==policyLoad||policyMap.value!==mapId)return false;
+    loadedPolicy=mapId;policyGeneration=epoch;
+    policyPreview.disabled=false;
     policyRevision=revision;
     policyPreview.hidden=!sharedPolicyMap();
     policyOn.checked=networks!==null;
     policyNetworks.value=(networks||[]).join('\n');
     save.disabled=policyOn.disabled=false;policyNetworks.disabled=!policyOn.checked;
-  }catch(error){if(generation===policyLoad)notice('probe-policy-status',error.message);}
+    rememberForm($('probe-policy-form'));return true;
+  }catch(error){if(isCurrent())notice('probe-policy-status',error.message);return false;}
 }
 $('probe-policy-button').addEventListener('click',async()=>{
-  policyMap.replaceChildren();await loadProbePolicy();$('probe-policy-dialog').showModal();
+  policyLoad++;
+  policyMap.replaceChildren();policyDialog.showModal();
+  const {signal,isCurrent}=policyLoader(),maps=[];
+  policyMap.disabled=true;
+  $('probe-policy-form').querySelector('[type=submit]').disabled=true;
+  policyOn.disabled=policyNetworks.disabled=true;policyPreview.hidden=true;
   try{
-    const {maps}=await api('api/admin/probe-maps');policyMaps=maps;
+    let after=0;
+    for(;;){
+      const page=await api('api/admin/probe-maps'+(after?'?after='+after:''),{signal});
+      if(!isCurrent())return;
+      maps.push(...page.maps);
+      if(page.maps.length<200||page.maps.at(-1).id<=after)break;
+      after=page.maps.at(-1).id;
+    }
+    policyMaps=maps;policyMap.disabled=false;
     setOptions('probe-policy-map',[new Option(tr('Новые личные карты'),'default'),
       ...maps.map(map=>new Option(map.name||tr('Личная карта {0} · {1}',map.id,map.owner),map.id))],activeMapId||'default');
     await loadProbePolicy();
-  }catch(error){notice('probe-policy-status',error.message);}
+  }catch(error){if(isCurrent())notice('probe-policy-status',error.message);}
 });
-policyMap.addEventListener('change',loadProbePolicy);
+policyMap.addEventListener('change',()=>{
+  const next=policyMap.value;
+  if(loadedPolicy){
+    policyMap.value=loadedPolicy;
+    if(!mayDiscard(policyDialog))return;
+    policyMap.value=next;
+  }
+  loadProbePolicy();
+});
 const probePolicyDraft=()=>({
   revision:policyRevision,networks:policyOn.checked?policyNetworks.value.split(/\s+/).filter(Boolean):null
 });
@@ -468,34 +584,42 @@ policyPreview.addEventListener('click',async()=>{
   const generation=policyLoad,body=probePolicyDraft();
   policyPreview.disabled=true;
   try{
-    const result=await api(probePolicyPath(map.id)+'/preview',jsonOptions('POST',body));
-    if(generation===policyLoad&&JSON.stringify(body)===JSON.stringify(probePolicyDraft())){
+    const result=await api(probePolicyPath(map.id)+'/preview',policyOptions('POST',body));
+    if(policyDialog.open&&generation===policyLoad&&JSON.stringify(body)===JSON.stringify(probePolicyDraft())){
       notice('probe-policy-status',tr('Разрешатся: {0} · запретятся: {1} · DNS без предварительной проверки: {2}',
         result.enabled,result.disabled,result.dns)+' · '+
         tr("После применения разрешено IP — {0} из {1}, запрещено — {2}",result.allowed,result.allowed+result.denied,result.denied));
     }
   }catch(error){
-    if(generation===policyLoad){
-      if(error.status===409)await loadProbePolicy();
+    if(policyDialog.open&&generation===policyLoad){
+      if(error.status===409&&mayDiscard(policyDialog)&&!await loadProbePolicy())return;
       notice('probe-policy-status',error.message);
     }
-  }finally{policyPreview.disabled=false;}
+  }finally{if(generation===policyLoad&&!policyDialog.hasAttribute('aria-busy'))policyPreview.disabled=false;}
 });
 bindAccessForm('probe-policy-form','probe-policy-status',async()=>{
-  const mapId=policyMap.value;
-  policyMap.disabled=true;
+  const mapId=policyMap.value,generation=++policyLoad;
+  policyPreview.disabled=false;
+  const current=()=>policyDialog.open&&policyLoad===generation&&mapId===policyMap.value;
+  const draft=probePolicyDraft();
+  const release=lockEditorForm($('probe-policy-form'));
   try{
-    const {networks,revision}=await api(probePolicyPath(mapId),jsonOptions('PUT',probePolicyDraft()));
-    policyRevision=revision;
-    policyNetworks.value=(networks||[]).join('\n');notice('probe-policy-status',tr('Настройки сохранены'));
+    const {networks,revision,generation:epoch}=await api(probePolicyPath(mapId),policyOptions('PUT',draft));
+    if(!current())return;
+    policyRevision=revision;policyGeneration=epoch;policyOn.checked=networks!==null;
+    policyNetworks.value=(networks||[]).join('\n');
+    rememberForm($('probe-policy-form'));notice('probe-policy-status',tr('Настройки сохранены'));
   }catch(error){
-    if(error.status===409)await loadProbePolicy();
-    throw error;
-  }finally{policyMap.disabled=false;}
+    if(!current())return;
+    release();
+    if(error.status===409&&mayDiscard(policyDialog)&&!await loadProbePolicy())return;
+    if(policyDialog.open)notice('probe-policy-status',error.message);
+  }finally{release();}
 });
 
 function drawMembers(){
   if(!directoryData)return;
+  const generation=directoryLoad,directory=directoryData;
   const groupId=Number($('group-picker').value);
   const members=new Set(directoryData.members.filter(entry=>entry.group_id===groupId).map(entry=>entry.user_id));
   $('group-members').replaceChildren(...(groupId?directoryData.users.map(user=>{
@@ -507,11 +631,11 @@ function drawMembers(){
       notice('directory-error');
       try{
         await api(`api/admin/groups/${groupId}/members/${user.id}`,jsonOptions('PUT',{member:checkbox.checked}));
-        if(!directoryData)return;
+        if(generation!==directoryLoad||directoryData!==directory)return;
         directoryData.members=directoryData.members.filter(entry=>entry.group_id!==groupId||entry.user_id!==user.id);
         if(checkbox.checked)directoryData.members.push({group_id:groupId,user_id:user.id});
         if(Number($('group-picker').value)===groupId&&!checkbox.isConnected)drawMembers();
-      }catch(error){checkbox.checked=!checkbox.checked;notice('directory-error',error.message);}
+      }catch(error){if(generation!==directoryLoad||directoryData!==directory)return;checkbox.checked=!checkbox.checked;notice('directory-error',error.message);}
       finally{checkbox.disabled=false;}
     });
     return label;
@@ -526,15 +650,17 @@ bindAccessForm('create-group-form','directory-error',async()=>{
   await loadDirectory(group.id);
 });
 
-let grantLoad=0,grantDirectory=null;
+let grantDirectory=null;
+const grantLoader=createDialogLoader($('access-dialog'));
 async function loadGrants(mapId){
-  const generation=++grantLoad;
+  const {signal,isCurrent}=grantLoader();
   const loadPrincipals=!grantDirectory;
-  const [{grants},directory]=await Promise.all([
-    api(`api/admin/maps/${mapId}/access`),
-    grantDirectory||api('api/admin/directory')
-  ]);
-  if(generation!==grantLoad)return;
+  const data=await Promise.all([
+    api(`api/admin/maps/${mapId}/access`,{signal}),
+    grantDirectory||api('api/admin/directory',{signal})
+  ]).catch(error=>{if(isCurrent())throw error;});
+  if(!isCurrent())return;
+  const [{grants},directory]=data;
   const preview=()=>{
     const [kind,ident]=$('grant-principal').value.split(':'),id=Number(ident);
     if(kind!=='user'){notice('grant-preview');return;}
@@ -587,7 +713,9 @@ $('access-button').addEventListener('click',async()=>{
 
 async function putGrant(mapId,kind,principalId,access){
   notice('access-error');
+  const directory=grantDirectory;
   const result=await api(`api/admin/maps/${mapId}/access`,jsonOptions('PUT',{kind,principal_id:Number(principalId),access}));
+  if(!$('access-dialog').open||grantDirectory!==directory)return;
   const remaining=result.effective_access
     ?tr('Действующее право: {0}. Группы: {1}',accessLabel(result.effective_access),result.groups.map(group=>group.name).join(', '))
     :kind==='user'?tr('У пользователя больше нет доступа.'): '';
@@ -601,4 +729,6 @@ bindAccessForm('grant-form','access-error',async()=>{
 });
 
 for(const id of ['edit-layout','group-select','edit-node','duplicate-node','import-button','poll-now'])$(id).dataset.mapEdit='';
-refreshLoop();
+$('map-export').href=$('import-export').href=mapEndpoint('api/export');
+if(requestedMap!==null&&!activeMapId)$('unavailable-map').showModal();
+else refreshLoop();

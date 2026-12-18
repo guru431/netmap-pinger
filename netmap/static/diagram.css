@@ -33,15 +33,31 @@
 .map-views select {
   width: auto;
   max-width: 150px;
-  height: 20px;
-  min-height: 0;
+  height: auto;
+  min-height: 20px;
   margin: 0 0 0 6px;
   padding: 0 4px;
   font-size: calc(10px * var(--font-scale, 1));
 }
 @media (max-width: 850px) {
   .topbar .map-toolbar button { padding-inline: 5px; }
-  .map-views select { height: 32px; }
+  .map-views select { min-height: 32px; }
+}
+.status-symbol{font:bold 14px sans-serif;fill:var(--ink);stroke:var(--map-surface);paint-order:stroke;stroke-width:3px;pointer-events:none}
+#map .edge-hit{vector-effect:non-scaling-stroke}
+@media(pointer:coarse){
+  #map .edge-hit,.diagram-site-link path[stroke="transparent"]{stroke-width:16}
+}
+@media(forced-colors:active){
+  .map-node .node-box,.diagram-site rect,.diagram-symbol-hit{stroke:CanvasText}
+  .edge-path,.diagram-site-link-path,.diagram-site-bar{stroke:LinkText!important}
+  .status-symbol{fill:CanvasText;stroke:Canvas}
+}
+@media print{
+  :root[data-theme],:root{color-scheme:light;--surface:white;--ink:black;--muted:#333;--map-surface:white;zoom:1!important}
+  .topbar,.sidebar,.map-footer,.detail-panel,.map-toolbar,.layout-help{display:none!important}
+  .workspace,.map-panel,#map,#site-overview{width:100%;height:95vh;overflow:visible}
+  .map-panel{background:white!important}
 }
 .map-panel.diagram {
   background-image: linear-gradient(light-dark(#e5ecf2,#273640) 1px,transparent 1px),

@@ -110,7 +110,7 @@ function applyWatchIncident(){
   const wanted=[...new Set(watchQuery.getAll('canonical'))];if(!wanted.length)return;
   const since=Number(watchQuery.get('since')),until=Number(watchQuery.get('until'));
   const banner=$('incident-context');banner.hidden=false;
-  if(!watchQuery.has('since')||!watchQuery.has('until')||!Number.isFinite(since)||!Number.isFinite(until)||since>=until||Math.max(Math.abs(since),Math.abs(until))>8.63e12||wanted.length>200){banner.textContent=tr("Ссылка инцидента содержит некорректный период или список объектов.");return;}
+  if(!watchQuery.get('since')?.trim()||!watchQuery.get('until')?.trim()||!Number.isFinite(since)||!Number.isFinite(until)||since>=until||Math.max(Math.abs(since),Math.abs(until))>8.63e12||wanted.length>200){banner.textContent=tr("Ссылка инцидента содержит некорректный период или список объектов.");return;}
   const requested=new Set(wanted),nodes=[],ambiguous=[],matched=new Set();
   for(const node of graph.nodes){
     const identity=watchIdentity(node);

@@ -123,15 +123,31 @@ class ProbeStatistics:
             bound_at REAL NOT NULL, PRIMARY KEY(map_id, node_id, target)
         ) WITHOUT ROWID""")
 
+        conn.execute("""CREATE TABLE IF NOT EXISTS released_bindings (
+            map_id INTEGER NOT NULL, target TEXT NOT NULL, node_id TEXT NOT NULL, bound_at REAL NOT NULL,
+            PRIMARY KEY(map_id, target, node_id)
+        ) WITHOUT ROWID""")
+        conn.execute("CREATE INDEX IF NOT EXISTS statistics_last ON probe_statistics(map_id,last_at) WHERE resolution=86400")
+
     def topology_changed(self, previous, current, now):
         before, after = address_bindings(previous), address_bindings(current)
+        for node, target in before - after:
+            bound = self.binding_boundary(node, target)
+            self.conn.execute("INSERT OR REPLACE INTO released_bindings VALUES (?,?,?,?)",
+                              (self.map_id, target, node, bound or 0))
         self.conn.executemany("DELETE FROM probe_bindings WHERE map_id=? AND node_id=? AND target=?",
                               ((self.map_id, node, target) for node, target in before - after))
-        for node, target in after - before:
+        added = after - before
+        for node, target in added:
+            self.conn.execute("DELETE FROM released_bindings WHERE map_id=? AND target=? AND node_id<>?",
+                              (self.map_id, target, node))
+        for node, target in added:
+            prior = self.conn.execute("DELETE FROM released_bindings WHERE map_id=? AND target=? AND node_id=? "
+                                      "RETURNING bound_at", (self.map_id, target, node)).fetchone()
             # Empty targets have no earlier buckets to omit. Keep the start of a reassigned address.
             existing = self.has_statistics(target)
             self.conn.execute("INSERT INTO probe_bindings VALUES (?,?,?,?)",
-                              (self.map_id, node, target, now if existing else 0))
+                              (self.map_id, node, target, prior[0] if prior else now if existing else 0))
 
     def has_statistics(self, target):
         return self.conn.execute("SELECT 1 FROM probe_statistics WHERE map_id=? AND target=? LIMIT 1",
@@ -160,6 +176,7 @@ class ProbeStatistics:
         """, {"map_id": self.map_id, "node_id": node_id, "target": target}).fetchone()[0]
 
     def record(self, target: str, status: str, ts: float, rtt: float | None):
+        self.conn.execute("DELETE FROM released_bindings WHERE map_id=? AND target=?", (self.map_id, target))
         sent = int(status in ("up", "down"))
         received = int(status == "up")
         if not received or rtt is None or not math.isfinite(rtt) or rtt < 0:

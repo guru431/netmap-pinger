@@ -59,18 +59,34 @@ def color(value: str) -> str:
 
 
 def convert(bundle: dict) -> Graph:
+    if not isinstance(bundle, dict) or not all(isinstance(bundle.get(k), str) for k in ("map", "config")):
+        raise ValueError("Expected map and config strings in the Friendly Pinger bundle")
     raw = base64.b64decode(bundle["map"], validate=True).decode("cp1251")
     source = sections(raw)
     if not any(re.fullmatch(r"(Device|Line)\d+", key) for key in source):
         raise ValueError("Нет секций устройств или линий Friendly Pinger")
     config = sections(bundle["config"])
+    for data in (source, config):
+        for key, fields in data.items():
+            for field, value in fields.items():
+                if isinstance(value, dict) and (field in {"ID", "Group", "Address", "Addresses", "MainImage",
+                                                          "Left", "Top", "Color", "Nodes", "PingPeriod", "PingTimeOut"}
+                                               or field == "Name" and data is config):
+                    raise ValueError(f"{key}/{field}: expected text")
     types = {value.get("ID"): value for key, value in config.items()
              if re.fullmatch(r"Device\d+", key)}
     sizes = bundle.get("image_sizes", {})
+    if not isinstance(sizes, dict) or any(
+        not isinstance(pair, list) or len(pair) != 2 or not all(type(n) in (float, int) for n in pair)
+        for pair in sizes.values()
+    ):
+        raise ValueError("Invalid image_sizes")
     nodes, rectangles, notes = [], {}, []
     for key, value in source.items():
         if not re.fullmatch(r"Device\d+", key):
             continue
+        if not value.get("ID"):
+            raise ValueError(f"{key}: отсутствует ID")
         device_type = types.get(value.get("Group"), {})
         width, height = sizes.get(device_type.get("MainImage", ""), [32, 32])
         left, top = float(value.get("Left", 0)), float(value.get("Top", 0))
@@ -141,19 +157,28 @@ def convert(bundle: dict) -> Graph:
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("bundle", type=Path, help="Sanitized Friendly Pinger export JSON")
-    parser.add_argument("--db", type=Path, required=True)
+    destination = parser.add_mutually_exclusive_group(required=True)
+    destination.add_argument("--db", type=Path)
+    destination.add_argument("--output-json", type=Path, help="New map for web preview or enrichment")
     args = parser.parse_args()
     try:
+        target = args.db or args.output_json
+        if target.exists() or target.is_symlink():
+            raise FileExistsError(target)
         graph = convert(json.loads(args.bundle.read_text(encoding="utf-8-sig")))
-        args.db.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory(dir=args.db.parent) as scratch:
-            staged = Path(scratch) / "netmap.sqlite"
-            with closing(Store(staged)) as store:
-                store.save(graph)
-            args.db.hardlink_to(staged)
+        target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=target.parent) as scratch:
+            staged = Path(scratch) / "map"
+            if args.db:
+                with closing(Store(staged)) as store:
+                    store.save(graph)
+            else:
+                staged.write_text(graph.model_dump_json(indent=2), encoding="utf-8")
+                staged.chmod(0o600)
+            target.hardlink_to(staged)
     except FileExistsError:
-        parser.error("Импорт разрешён только в новый файл БД; существующая БД не изменена")
-    except (OSError, ValueError, KeyError) as exc:
+        parser.error("Импорт разрешён только в новый файл. Существующий файл не изменён")
+    except (OSError, ValueError, KeyError, RecursionError, OverflowError) as exc:
         parser.error(str(exc))
     print(json.dumps({"nodes": len(graph.nodes), "edges": len(graph.edges),
                       "addresses": sum(len(n.addresses) for n in graph.nodes),

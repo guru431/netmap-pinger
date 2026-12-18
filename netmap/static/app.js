@@ -1,6 +1,9 @@
 'use strict';
 
 const $ = id => document.getElementById(id);
+const own=(obj,key)=>obj&&Object.hasOwn(obj,key)?obj[key]:undefined;
+const displayTarget=target=>own(state?.idna,target)||target;
+let nodesById=new Map(),pollPending=false;
 const NS = 'http://www.w3.org/2000/svg';
 const newId = () => Array.from(crypto.getRandomValues(new Uint8Array(16)), b=>b.toString(16).padStart(2,'0')).join('');
 const labels = {up:tr("Доступен"), partial:tr("Частично доступен"), down:tr("Недоступен"), unknown:tr("Ещё не проверен"), stale:tr("Данные устарели"), error:tr("Ошибка проверки"), paused:tr("Мониторинг приостановлен"), unmonitored:tr("Без мониторинга"), gap:tr("Нет измерений"), optional:tr("Недоступность допускается")};
@@ -49,8 +52,30 @@ function toast(message) {
   $('toast').textContent = message; $('toast').hidden = false;
   clearTimeout(toastTimer); toastTimer = setTimeout(() => $('toast').hidden = true, 7000);
 }
+function createDialogLoader(dialog,{beforeOpen=false}={}){
+  let current;
+  function cancel(){current?.abort();current=null;}
+  dialog.addEventListener('close',()=>{if(!dialog.open)cancel();});
+  return ()=>{
+    cancel();
+    const controller=current=new AbortController();
+    return {signal:controller.signal,isCurrent:()=>controller===current&&(beforeOpen||dialog.open)};
+  };
+}
+
 async function api(path, options = {}) {
-  const response = await fetch(mapEndpoint(path), {signal:AbortSignal.timeout(8000), ...options, headers:{'X-Netmap-Request':'1', ...options.headers}});
+  const timeout=AbortSignal.timeout(path.startsWith('api/map')||path.startsWith('api/netwatch')?65000:12000);
+  const signal=options.signal?AbortSignal.any([options.signal,timeout]):timeout;
+  let response;
+  try{
+    response=await fetch(mapEndpoint(path),{...options,signal,headers:{'X-Netmap-Request':'1',...options.headers}});
+    if(response.ok)return response.status===204?null:await response.json();
+  }catch(error){
+    if(signal.reason?.name==='TimeoutError')throw new Error(tr("Превышено время ожидания ответа сервера"));
+    if(error instanceof TypeError)throw new Error(tr("Нет связи с сервером"));
+    throw error;
+  }
+  if(signal.aborted)signal.throwIfAborted();
   if (!response.ok) {
     let message = tr("Ошибка сервера ({0})", response.status);
     let field;
@@ -62,9 +87,10 @@ async function api(path, options = {}) {
         message=path+' — '+serverMessage(detail[0].msg.replace(/^Value error, /,''));
       }else message=apiMessage(detail);
     }catch (_) { /* HTTP errors without JSON */ }
-    throw Object.assign(new Error(message),{field,status:response.status,code:response.headers.get("X-Netmap-Error")});
+    const error=Object.assign(new Error(message),{field,status:response.status,code:response.headers.get("X-Netmap-Error")});
+    if(!signal.aborted&&!path.startsWith('api/login')&&(error.status===401||error.code==='map-unavailable'))handleSessionError(error);
+    throw error;
   }
-  return response.status===204?null:response.json();
 }
 function resetEditor(dialog, form) {
   dialog.dataset.instance=String(++editorInstance);
@@ -93,7 +119,10 @@ function rebaseForm(dialog,current,fields,errorId){
     const input=$(id),base=fields[id],local=input.value,remote=String(value??'');
     if(remote===base)continue;
     if(local===base)input.value=remote;
-    else if(local!==remote)changed.push(tr("На карте «{0}», в форме «{1}»",remote,local));
+    else if(local!==remote){
+      const label=value=>input.tagName==='SELECT'&&nodesById.has(value)?nodeChoice(nodesById.get(value)):value;
+      changed.push(tr("На карте «{0}», в форме «{1}»",label(remote),label(local)));
+    }
     fields[id]=remote;
   }
   dialog.dataset.revision=graph.revision;dialog.dataset.generation=topologyEpoch;
@@ -101,10 +130,36 @@ function rebaseForm(dialog,current,fields,errorId){
   return false;
 }
 
+function refreshEdgeChoices(required=false){
+  for(const select of [$('edge-from'),$('edge-to')]){
+    const value=select.value;
+    select.required||=required;
+    select.replaceChildren(required?new Option(tr("Выберите узел"),''):select.options[0],
+      ...graph.nodes.map(n=>new Option(nodeChoice(n),n.id)));
+    select.value=value;
+  }
+}
+function resetRemovedEdge(dialog){
+  dialog.dataset.id='';
+  dialog.dataset.revision=graph.revision;dialog.dataset.generation=topologyEpoch;
+  edgeFields=edgeValues();$('delete-edge').hidden=true;refreshEdgeChoices(true);
+  $('edge-edit-error').textContent=tr("Связь удалена. Можно сохранить её как новую.");
+}
 function reviewConflict(submission){
-  submission.onConflict=()=>{
-    refreshAfterWrite=true;
-    if(submission.isCurrent())$(submission.errorId).textContent=tr("Карта изменилась. Проверьте изменения и подтвердите сохранение черновика.");
+  submission.onConflict=async()=>{
+    const refreshed=await refreshConflict();
+    if(!submission.isCurrent())return;
+    if(!refreshed||!graph){$(submission.errorId).textContent=tr("Не удалось обновить карту. Повторите попытку.");return;}
+    const dialog=submission.form.closest('dialog');
+    if(dialog.id==='edge-dialog'){
+      const edge=graph.edges.find(e=>e.id===dialog.dataset.id);
+      if(dialog.dataset.id&&!edge){resetRemovedEdge(dialog);return;}
+      refreshEdgeChoices();
+      rebaseForm(dialog,edgeValues(edge),edgeFields,submission.errorId);
+    }else{
+      rebaseForm(dialog,settingsValues(),settingsFields,submission.errorId);
+      syncTestMail();
+    }
   };
 }
 
@@ -135,9 +190,9 @@ function formSubmission(dialog, form, errorId) {
 function reconcileSavedStatus(previous, saved) {
   if(!state)return;
   const before=new Map(previous.nodes.map(node=>[node.id,node]));
-  const updated={};
+  const updated=Object.create(null);
   for(const node of saved.nodes){
-    const old=before.get(node.id), sample=state.nodes[node.id];
+    const old=before.get(node.id), sample=own(state?.nodes,node.id);
     const paused=!node.enabled||!!state.monitoring_paused;
     if(sample&&old?.enabled===node.enabled&&JSON.stringify(old.addresses)===JSON.stringify(node.addresses)&&
         old.allow_offline===node.allow_offline&&old.netwatch===node.netwatch){
@@ -163,7 +218,7 @@ async function change(mutator, revision = graph?.revision, importedBody = null, 
   if(!canEditMap())return false;
   if (saving || !graph || !online) { report(tr("Дождитесь подключения и завершения сохранения")); return false; }
   if (revision !== graph.revision || generation !== topologyEpoch) {
-    if(onConflict)onConflict();
+    if(onConflict)await onConflict();
     else report(tr("Карта изменилась. Закройте редактор и откройте его заново."));
     return false;
   }
@@ -177,6 +232,9 @@ async function change(mutator, revision = graph?.revision, importedBody = null, 
       path+=`?import_revision=${revision}`;
     }
     const saved = await api(path, {method:'PUT', headers:{'Content-Type':'application/json',...topologyHeaders()}, body});
+    if(form&&state?.account){
+      try{sessionStorage.removeItem(draftKey(form));}catch{}
+    }
     undoEdit=undoable?{nodes:graph.nodes,edges:graph.edges,revision:saved.revision,generation}:null;
     $('undo-map').hidden=!undoEdit;
     if(undoable&&$('edit-tools').hidden)$('edit-tools-toggle').click();
@@ -186,7 +244,7 @@ async function change(mutator, revision = graph?.revision, importedBody = null, 
     refreshAfterWrite=true;
     drawGraph(); updateState(); toast(tr("Карта сохранена")); return true;
   } catch (error) {
-    if(error.code==='revision-conflict'&&onConflict){if(isCurrent())onConflict();}
+    if(error.code==='revision-conflict'&&onConflict){saving=false;if(isCurrent())await onConflict();}
     else {
       report(error.message);
       if(form===$('node-form')&&error.field?.[2]==='addresses'){
@@ -209,14 +267,14 @@ $('undo-map').onclick=async()=>{
   await change(g=>{g.nodes=nodes;g.edges=edges;},revision,null,{generation,onConflict:conflict});
 };
 function rawStatusFor(id) {
-  const value = state?.nodes[id]?.status || 'unknown';
+  const value = own(state?.nodes,id)?.status || 'unknown';
   return !online && ['up','partial','down'].includes(value) ? 'stale' : value;
 }
 function displayStatus(node,status) {
   return node?.allow_offline&&status!=='up'?'optional':status;
 }
 function statusFor(id) {
-  return displayStatus(graph?.nodes.find(n=>n.id===id),rawStatusFor(id));
+  return displayStatus(nodesById.get(id),rawStatusFor(id));
 }
 function nodeStatusLabel(node) {
   return labels[rawStatusFor(node.id)]+(node.allow_offline?tr(" · недоступность допускается"):'');
@@ -226,7 +284,7 @@ function nodeChoice(node){
   return [node.name,node.site,node.addresses[0],node.id].filter(Boolean).join(' · ');
 }
 function addressText(target){
-  const decoded=state?.idna?.[target];
+  const decoded=own(state?.idna,target);
   return decoded&&typeof decoded==='string'?decoded+' · '+target:target;
 }
 let summaryFilter=false;
@@ -249,7 +307,10 @@ function iconFor(kind) {
   if (/server|mainframe/.test(k)) return 'server';
   return 'computer';
 }
-function viewChanged() { svg.setAttribute('viewBox', `${view.x} ${view.y} ${view.w} ${view.h}`); }
+function viewChanged() {
+  $('diagram-export').hidden=!diagramView||!graph?.nodes.length;
+  $('site-share').hidden=!diagramView||selectedSite===null;
+  svg.setAttribute('viewBox', `${view.x} ${view.y} ${view.w} ${view.h}`); }
 function fit() {
   if (!graph || diagramOverview) return;
   autoFit = true;
@@ -293,12 +354,18 @@ function focusDiagramSite(site) {
   autoFit=false; view=diagramViewport([],[],{sites:[site]}); viewChanged();
 }
 function showDiagramOverview(show){
+  const wasOpen=diagramOverview;
+  if(show)cancelMapGesture();
   diagramOverview=show;
   $('diagram-overview').setAttribute('aria-pressed',String(show));
   $('site-overview').hidden=!show;
   svg.toggleAttribute('hidden',show);
   for(const id of ['fit','zoom-in','zoom-out'])$(id).disabled=show;
   if(show)updateSiteOverview();
+  else if(wasOpen&&graph){
+    const site=diagramView&&followSite&&diagramSites.find(s=>s.name===selectedSite);
+    if(site)focusDiagramSite(site);else if(autoFit)fit();
+  }
 }
 function updateSiteOverview(){
   if(!diagramOverview||!graph)return;
@@ -358,7 +425,10 @@ function refitDiagram(){
   if(!diagramView||!graph)return;
   cancelMapGesture();redrawMapView();
 }
-document.documentElement.addEventListener('netmap-font-size-change',refitDiagram);
+let fontTimer;
+document.documentElement.addEventListener('netmap-font-size-change',()=>{
+  clearTimeout(fontTimer);fontTimer=setTimeout(refitDiagram,180);
+});
 diagramOrientation.addEventListener('change',refitDiagram);
 
 function edgePoints(edge, overrides = new Map(), from = graph.nodes.find(n=>n.id===edge.from_id), to = graph.nodes.find(n=>n.id===edge.to_id)) {
@@ -394,7 +464,7 @@ function drawClassicNode(group, node) {
   const icon = elem('use',{class:'node-icon',href:`#icon-${iconFor(node.kind)}`,x:-11,y:-11,width:22,height:22});
   const dot = elem('circle',{cx:15,cy:-15,r:4,stroke:'#fff','stroke-width':1.4});
   const name = elem('text',{class:'node-name',y:30,'text-anchor':'middle'},node.name.length>24?node.name.slice(0,23)+'…':node.name);
-  const address = elem('text',{class:'node-address',y:41,'text-anchor':'middle'},node.addresses[0]||'');
+  const address = elem('text',{class:'node-address',y:41,'text-anchor':'middle'},displayTarget(node.addresses[0])||'');
   const title = elem('title'); group.append(box,icon,dot,name,address,title);
   return {content:group,icon,dot,title};
 }
@@ -408,6 +478,8 @@ function drawClassicAddress(node, index) {
 }
 function drawGraph() {
   if (!graph) return;
+  nodesById=new Map(graph.nodes.map(node=>[node.id,node]));
+  $('diagram-export').hidden=!diagramView||!graph.nodes.length;
   const first = renderedRevision < 0;
   const focus=document.activeElement;
   const mapFocus=focus?.closest?.('.map-node')?.dataset.id;
@@ -494,13 +566,18 @@ function drawList(rebuild = false) {
     if (!refs) {
       const button = html('button','node-button'), dot = html('i','dot'), text = html('span','node-text');
       button.dataset.id=node.id;
-      const name = html('span','name',node.name), address = html('small','',(node.addresses[0] || tr("Без адресов"))+(node.addresses.length>1?tr(" · ещё {0}", node.addresses.length-1):''));
+      const name = html('span','name',node.name), address = html('small','',(displayTarget(node.addresses[0]) || tr("Без адресов"))+(node.addresses.length>1?tr(" · ещё {0}", node.addresses.length-1):''));
       text.append(name,address); button.append(dot,text); button.addEventListener('click',event=>selectNode(node.id,editLayout&&(groupSelect||event.ctrlKey||event.metaKey||event.shiftKey)));
       $('node-list').append(button); refs = {button,dot}; listElements.set(node.id,refs);
     }
-    const status = statusFor(node.id); refs.button.hidden = !visibleIds.has(node.id);
-    refs.button.classList.toggle('active',editLayout?layoutSelection.has(node.id):node.id===selected); refs.dot.className = `dot ${status}`;
-    refs.button.setAttribute('aria-pressed',String(editLayout?layoutSelection.has(node.id):node.id===selected));
+    const status = statusFor(node.id);
+    const visible=visibleIds.has(node.id),active=editLayout?layoutSelection.has(node.id):node.id===selected;
+    const raw=rawStatusFor(node.id);
+    if(refs.visible===visible&&refs.active===active&&refs.raw===raw)continue;
+    refs.visible=visible;refs.active=active;refs.raw=raw;
+    refs.button.hidden=!visible;
+    refs.button.classList.toggle('active',active);refs.dot.className='dot '+status;
+    refs.button.setAttribute('aria-pressed',String(active));
     refs.button.setAttribute('aria-label',`${node.name}: ${nodeStatusLabel(node)}`);
     refs.button.title = `${node.name}\n${node.addresses.join('\n')}\n${nodeStatusLabel(node)}`;
     const mapNode = nodeElements.get(node.id); mapNode?.group.classList.toggle('dimmed',!visibleIds.has(node.id));
@@ -521,7 +598,7 @@ function drawDetails() {
   const status = statusFor(node.id); $('detail-status').textContent = labels[rawStatusFor(node.id)]; $('detail-status').dataset.state = status;
   $('detail-offline-policy').hidden=!node.allow_offline;
   const netwatchActive=node.netwatch!==false&&node.enabled&&!node.allow_offline&&node.addresses.length>0;
-  const watch=state?.nodes[node.id]?.netwatch, event=watch?.delivery;
+  const watch=own(state?.nodes,node.id)?.netwatch, event=watch?.delivery;
   const watchParts=[!netwatchActive?tr("Netwatch выключен"):
     state?.netwatch_ready?tr("Netwatch включён"):tr("Netwatch: почта не настроена")];
   if(netwatchActive&&watch){
@@ -531,18 +608,19 @@ function drawDetails() {
     if(event){
       const label=event.event==='outage'?tr('Обрыв'):tr('Восстановление');
       if(event.delivered_at!==null)watchParts.push(tr("{0}: принято SMTP в {1} МСК",label,historyTime(event.delivered_at)));
+      else if(event.failure)watchParts.push(tr('Не доставлено · {0}',event.failure));
       else if(event.pending)watchParts.push(tr("{0}: в очереди · попыток {1}",label,event.attempts));
     }
   }
   $('detail-netwatch').textContent=watchParts.join(' · ');
   $('address-count').textContent = `(${node.addresses.length})`;
-  const samples = new Map((state?.nodes[node.id]?.addresses || []).map(a=>[a.target,a]));
+  const samples = new Map((own(state?.nodes,node.id)?.addresses || []).map(a=>[a.target,a]));
   const addressSignature=`${serverGeneration}:${graph.revision}:${selected}:${node.addresses.map(addressText).join(',')}`;
   if($('address-results').dataset.signature!==addressSignature){
     addressElements.clear();
     $('address-results').replaceChildren(...node.addresses.map(target=>{
       const row=html('div','address-row'),dot=html('i','dot'),body=html('div'),statusText=html('small');
-      const metadata=[channelLabels[node.address_channels?.[target]],node.address_comments?.[target]].filter(Boolean);
+      const metadata=[channelLabels[own(node.address_channels,target)],own(node.address_comments,target)].filter(Boolean);
       body.append(html('strong','',addressText(target)),html('span','address-comment',metadata.join(' · ')||tr("Без комментария")),statusText);
       const historyButton=html('button','address-history',tr("История"));
       historyButton.setAttribute('aria-label',tr("История {0}", target));historyButton.addEventListener('click',()=>openHistory(node.id,target));
@@ -562,7 +640,7 @@ function drawDetails() {
     const sample = samples.get(target) || {status:'unknown'};
     const s = !online && ['up','partial','down'].includes(sample.status)?'stale':sample.status;
     const refs=addressElements.get(target);refs.dot.className=`dot ${displayStatus(node,s)}`;
-    const time = sample.checked_at ? new Date(sample.checked_at*1000).toLocaleTimeString(uiLocale,{timeZone:'Europe/Moscow'})+tr(" МСК") : '';
+    const time = sample.checked_at ? new Date(sample.checked_at*1000).toLocaleTimeString(uiLocale,{timeZone:displayZone()})+tr(" МСК") : '';
     for(const button of refs.diagnosticButtons)button.disabled=!!state?.monitoring_paused;
     refs.statusText.textContent=[labels[s],sample.rtt_ms!=null?tr("{0} мс", Number(sample.rtt_ms.toFixed(2))):'',time,serverMessage(sample.detail)].filter(Boolean).join(' · ');
   }
@@ -596,7 +674,7 @@ function drawDetails() {
     const neighbor=graph.nodes.find(item=>item.id===sample.dataset.node);
     if(neighbor)sample.textContent=[node,neighbor].map(item=>{
       let last=0;
-      for(const check of state?.nodes[item.id]?.addresses||[])last=Math.max(last,check.checked_at||0);
+      for(const check of own(state?.nodes,item.id)?.addresses||[])last=Math.max(last,check.checked_at||0);
       return item.name+' · '+nodeStatusLabel(item)+(last?' · '+historyTime(last):'');
     }).join(' / ');
   }
@@ -657,19 +735,27 @@ function updateState() {
   for (const node of graph.nodes) {
     const refs = nodeElements.get(node.id); if (!refs) continue;
     const status = statusFor(node.id);
-    if (diagramView) refs.group.style.setProperty('--device',colors[status]);
-    else { refs.dot.setAttribute('fill',colors[status]); refs.icon.style.color = colors[status]; }
-    refs.group.classList.toggle('allows-offline',!!node.allow_offline);
-    refs.group.setAttribute('aria-label',`${node.name}: ${nodeStatusLabel(node)}`);
-    refs.title.textContent = `${node.name}\n${nodeStatusLabel(node)}\n${node.addresses.join('\n')}`;
-    const samples=new Map((state.nodes[node.id]?.addresses||[]).map(a=>[a.target,a]));
+    const raw=rawStatusFor(node.id);
+    if(refs.status!==raw){
+      refs.status=raw;
+      refs.symbol??=refs.group.appendChild(elem('text',{class:'status-symbol',x:diagramView?26:18,y:diagramView?-15:-10,'aria-hidden':'true'}));
+      refs.symbol.textContent=({down:'×',partial:'!',error:'?',stale:'?'})[raw]||'';
+      if (diagramView) refs.group.style.setProperty('--device',colors[status]);
+      else { refs.dot.setAttribute('fill',colors[status]); refs.icon.style.color = colors[status]; }
+      refs.group.classList.toggle('allows-offline',!!node.allow_offline);
+      refs.group.setAttribute('aria-label',`${node.name}: ${nodeStatusLabel(node)}`);
+      refs.title.textContent = `${node.name}\n${nodeStatusLabel(node)}\n${node.addresses.join('\n')}`;
+    }
+    const samples=new Map((own(state?.nodes,node.id)?.addresses||[]).map(a=>[a.target,a]));
     for(const [target,endpoint] of refs.endpoints){
       const sample=samples.get(target);let endpointStatus=node.enabled?(sample?.status||'unknown'):'paused';
       if(!online&&['up','partial','down'].includes(endpointStatus))endpointStatus='stale';
+      if(endpoint.status===endpointStatus&&endpoint.rtt===sample?.rtt_ms)continue;
+      endpoint.status=endpointStatus;endpoint.rtt=sample?.rtt_ms;
       endpoint.circle.setAttribute('fill',colors[displayStatus(node,endpointStatus)]);
       endpoint.point.setAttribute('aria-label',tr("{0}: {1}. Открыть историю", target, labels[endpointStatus]));
-      const comment=node.address_comments?.[target];
-      const metadata=diagramView?[channelLabels[node.address_channels?.[target]],comment].filter(Boolean).join(' · '):comment||'';
+      const comment=own(node.address_comments,target);
+      const metadata=diagramView?[channelLabels[own(node.address_channels,target)],comment].filter(Boolean).join(' · '):comment||'';
       endpoint.title.textContent=tr("{0}\n{1}\n{2}{3}\nНажмите для истории", target, metadata, labels[endpointStatus], sample?.rtt_ms!=null?' · '+Number(sample.rtt_ms.toFixed(2))+tr(" мс"):'');
     }
   }
@@ -685,10 +771,12 @@ function updateDiagramLinks() {
 function drawLayoutSelection() {
   for(const [id,refs] of nodeElements){
     const active=editLayout?layoutSelection.has(id):id===selected;
+    if(refs.active===active)continue;
+    refs.active=active;
     refs.group.classList.toggle('active',active);refs.group.setAttribute('aria-pressed',String(active));
   }
   updateDiagramLinks();
-  updateSelectionHint(new Set(filteredNodes().map(node=>node.id)));
+  updateSelectionHint(editLayout?new Set(filteredNodes().map(node=>node.id)):null);
 }
 let hintCollapsed=false;
 function updateSelectionHint(visible){
@@ -718,18 +806,33 @@ function selectNode(id, toggle=false, preserve=false) {
   else if(state?.netwatch_ready)void refresh();
 }
 async function refresh() {
-  if (loading || saving) return;
-  loading=true;
+  if(loading||saving)return loading;
+  loading=readState();
+  try{return await loading;}
+  finally{
+    loading=false;
+    if(refreshAfterWrite&&!saving&&graph)void refresh();
+  }
+}
+async function refreshConflict(){
+  if(loading)await loading;
+  if(!graph)return false;
+  refreshAfterWrite=true;
+  return refresh();
+}
+async function readState(){
   const afterWrite=refreshAfterWrite;
   refreshAfterWrite=false;
   const writes=localWrites;
   try {
     const query=new URLSearchParams();
     if(graph&&serverGeneration&&!afterWrite){query.set('revision',graph.revision);query.set('generation',serverGeneration);}
+    if(state?.state_version&&!afterWrite&&online)query.set('state_version',state.state_version);
     if(selected&&detailsOpen)query.set('selected_node',selected);
     const data=await api('api/state'+(query.size?'?'+query:''));
     if(saving||writes!==localWrites)return;
     const generationChanged=!!serverGeneration&&!!data.generation&&data.generation!==serverGeneration;
+    const labelsChanged=data.idna&&JSON.stringify(data.idna)!==JSON.stringify(state?.idna);
     if(!Object.hasOwn(data,'graph')){
       if(data.revision!==graph?.revision||generationChanged)return;
       data.graph=graph;
@@ -738,12 +841,15 @@ async function refresh() {
     if(data.graph&&(generationChanged||data.graph.revision!==renderedRevision)&&(drag||touchPointers.size))cancelMapGesture();
     if(generationChanged||graph&&data.graph?.revision<graph.revision){topologyEpoch++;draftReview=null;}
     serverGeneration=data.generation??serverGeneration;
-    state=data;online=true;
+    const unchanged=!data.nodes&&data.graph&&state?.nodes;
+    if(unchanged)Object.assign(data,{nodes:state.nodes,counts:state.counts,history_since:state.history_since});
+    state=data;online=true;updateZoneLabels();
     applyAccountState(data);
     if(!data.graph)return;
+    $('map-export').hidden=$('import-export').hidden=false;
     if (!drag&&!touchPointers.size) {
       graph=data.graph;
-      if(generationChanged||graph.revision!==renderedRevision)drawGraph();
+      if(labelsChanged||generationChanged||graph.revision!==renderedRevision)drawGraph();
     }
     const info=data.monitor, age=info.last_completed?Math.max(0,Math.round(data.server_time-info.last_completed)):null;
     if(requestedRound!==null){
@@ -761,28 +867,30 @@ async function refresh() {
     }
     const stale=age!==null&&age>data.stale_after;
     $('connection').classList.toggle('error',!!info.last_error||info.clock_error||info.ping_error||stale||!info.running);
-    $('connection').textContent=(data.monitoring_paused==='archived'?tr("Карта в архиве. Опрос приостановлен."):
+    $('connection').textContent=data.probe_blocked?tr("Опрос заблокирован. Администратор может разрешить сети в настройках."):(data.monitoring_paused==='archived'?tr("Карта в архиве. Опрос приостановлен."):
       data.monitoring_paused==='quota'?tr("Опрос приостановлен. Уменьшите число активных карт или целей."):'') || (info.clock_error?tr("Часы сервера переведены назад"):info.ping_error?tr("Сервер не может выполнить ping"):'') ||
       serverMessage(info.last_error) || (!info.running?tr("Сборщик остановлен"):
       tr("{0} · {1}/{2} адресов · период {3} с{4}", info.last_completed?tr("Последний цикл: {0} с назад · {1} с", age, info.duration.toFixed(1)):tr("Первый опрос"), info.completed, info.targets, data.graph.settings.interval, stale?tr(" · данные устарели"):''));
-    updateState();
+    if(!unchanged)updateState();
+    restoreDrafts();
     if(!$('watch-section').hidden){loadWatchNavigation();applyWatchIncident();}
     if(!$('history-dialog').open)openSharedLink();
+    return true;
   } catch(error) {
     if(handleSessionError(error))return;
     online=false;$('connection').classList.add('error');$('connection').textContent=tr("Нет связи с сервером. Статусы не обновляются.");updateState();
   }
-  finally {loading=false;if(refreshAfterWrite&&!saving)void refresh();}
+  return false;
 }
 async function refreshLoop() {
   if(passwordChanged)return;
-  if(!$('login-dialog').open&&!$('unavailable-map').open)await refresh();
+  if(!document.hidden&&!$('login-dialog').open&&!$('unavailable-map').open)await refresh();
   if(!passwordChanged)setTimeout(refreshLoop,2000);
 }
 
 function updateEditorAddressStates() {
   const dialog=$('node-dialog');if(!dialog.open)return;
-  const samples=new Map((state?.nodes[dialog.dataset.id]?.addresses||[]).map(sample=>[sample.target,sample]));
+  const samples=new Map((own(state?.nodes,dialog.dataset.id)?.addresses||[]).map(sample=>[sample.target,sample]));
   const shortLabels={unknown:tr("Нет данных"),stale:tr("Устарело"),paused:tr("Пауза"),error:tr("Ошибка")};
   for(const row of $('node-addresses').children){
     const target=row.querySelector('.address-input').value.trim().toLowerCase().replace(/\.$/,'');
@@ -792,7 +900,7 @@ function updateEditorAddressStates() {
     const badge=row.querySelector('.editor-address-state');badge.className=`editor-address-state ${visual}`;
     badge.querySelector('.dot').className=`dot ${visual}`;
     badge.querySelector('.editor-state-label').textContent=shortLabels[status]||labels[status];
-    const checked=sample.checked_at?new Date(sample.checked_at*1000).toLocaleTimeString(uiLocale,{timeZone:'Europe/Moscow'})+tr(" МСК"):'';
+    const checked=sample.checked_at?new Date(sample.checked_at*1000).toLocaleTimeString(uiLocale,{timeZone:displayZone()})+tr(" МСК"):'';
     badge.title=[labels[status],sample.rtt_ms!=null?tr("{0} мс", Number(sample.rtt_ms.toFixed(2))):'',checked,serverMessage(sample.detail)].filter(Boolean).join(' · ');
   }
 }
@@ -824,6 +932,9 @@ function addAddress(target='',comment='',channel='') {
   const inputLine=html('span','address-input-line'),badge=html('span','editor-address-state');
   badge.append(html('i','dot unknown'),html('span','editor-state-label',tr("Нет данных")));
   inputLine.append(input,badge);addressLabel.append(inputLine);input.addEventListener('input',updateEditorAddressStates);
+  const hint=html('small','muted');
+  const showIDNA=()=>{hint.textContent=own(state?.idna,input.value.trim())||'';hint.hidden=!hint.textContent;};
+  addressLabel.append(hint);showIDNA();input.addEventListener('input',showIDNA);
   if(state?.probe_restricted){
     const policyButton=html('button','text-button',tr("Проверить направление")),result=html('span','muted');
     policyButton.type='button';result.setAttribute('role','status');
@@ -900,7 +1011,7 @@ const nodeFields={name:tr("Название"),kind:tr("Тип устройств
   enabled:tr("Мониторить этот узел"),allow_offline:tr("Допускается недоступность"),netwatch:'Netwatch',
   addresses:tr("Адреса, комментарии и каналы")};
 const draftValue=(node,key)=>key==='addresses'?node?.addresses.map(target=>
-  [target,node.address_comments?.[target]||'',node.address_channels?.[target]||'']):node?.[key];
+  [target,own(node.address_comments,target)||'',own(node.address_channels,target)||'']):node?.[key];
 const different=(a,b)=>JSON.stringify(a)!==JSON.stringify(b);
 
 function clearDraftReview(){
@@ -943,7 +1054,7 @@ function openNode(id=null, duplicate=false) {
   const focusedSite=diagramView&&graph.nodes.some(node=>(node.site||'')===selectedSite)?selectedSite:'';
   $('site-options').replaceChildren(...siteNames().map(site=>new Option(site,site)));$('node-site').value=node?.site??focusedSite;
   $('node-addresses').replaceChildren();
-  for(const target of node?.addresses||[])addAddress(target,node.address_comments?.[target]||'',node.address_channels?.[target]||'');
+  for(const target of node?.addresses||[])addAddress(target,own(node.address_comments,target)||'',own(node.address_channels,target)||'');
   if(!node)addAddress();
   updateAddressOrder();
   $('node-notes').value=node?.notes||'';$('node-enabled').checked=node?.enabled??true;
@@ -1013,15 +1124,15 @@ async function runDiagnostic(node,target,kind) {
   const controller=new AbortController();diagnosticController=controller;
   const dialog=$('diagnostic-dialog'),output=$('diagnostic-output');
   $('diagnostic-title').textContent=kind==='ping'?'Ping':tr("Трассировка");
-  $('diagnostic-target').textContent=`${node.name} · ${target}${node.address_comments?.[target]?' · '+node.address_comments[target]:''}`;
+  $('diagnostic-target').textContent=`${node.name} · ${target}${own(node.address_comments,target)?' · '+node.address_comments[target]:''}`;
   output.textContent='';$('diagnostic-status').textContent=tr("Запуск…");$('diagnostic-stop').disabled=false;
   if(!dialog.open)dialog.showModal();
-  const timer=setTimeout(()=>{controller.abort();if(diagnosticController===controller)$('diagnostic-status').textContent=tr("Превышено время ожидания ответа сервера");},55000);
+  const timer=setTimeout(()=>{controller.abort();if(diagnosticController===controller)$('diagnostic-status').textContent=tr("Превышено время ожидания ответа сервера");},65000);
   let reader;
   try{
     const response=await fetch(mapEndpoint('api/diagnostics'),{method:'POST',headers:{'X-Netmap-Request':'1','Content-Type':'application/json'},
       body:JSON.stringify({node_id:node.id,target,command:kind}),signal:controller.signal});
-    if(!response.ok){let data;try{data=await response.json();}catch{}throw new Error(typeof data?.detail==='string'?serverMessage(data.detail):tr("Не удалось запустить команду (HTTP {0})", response.status));}
+    if(!response.ok){if(response.status===401)handleSessionError(response);let data;try{data=await response.json();}catch{}throw new Error(typeof data?.detail==='string'?serverMessage(data.detail):tr("Не удалось запустить команду (HTTP {0})", response.status));}
     reader=response.body.getReader();const decoder=new TextDecoder();let pending='',finished=false;
     function consume(line){
       if(controller.signal.aborted||diagnosticController!==controller)return;
@@ -1031,10 +1142,10 @@ async function runDiagnostic(node,target,kind) {
         output.textContent=(output.textContent+message.text+'\n').slice(-100000);
         if(follow)output.scrollTop=output.scrollHeight;
       }else if(message.type==='done'){finished=true;$('diagnostic-status').textContent=message.returncode===0?tr("Команда завершена"):tr("Команда завершена с кодом {0}", message.returncode);}
-      else if(message.type==='error'){finished=true;$('diagnostic-status').textContent=serverMessage(message.text);}
+      else if(message.type==='error'){finished=true;$('diagnostic-status').textContent=apiMessage(message.text);}
       else if(message.type==='start'){
         $('diagnostic-status').textContent=tr("Выполняется…");
-        const sample=state.nodes[node.id]?.addresses.find(item=>item.target===target);
+        const sample=own(state?.nodes,node.id)?.addresses.find(item=>item.target===target);
         const old=/^DNS → ([^;]+)/.exec(sample?.detail)?.[1];
         if(message.target&&target!==message.target)$('diagnostic-target').textContent+=' · '+
           (old&&old!==message.target?tr("Сейчас {0}, в последнем опросе {1} в {2} МСК",message.target,old,historyTime(sample.checked_at)):message.target);
@@ -1059,7 +1170,7 @@ for(const dialog of document.querySelectorAll('dialog'))dialog.addEventListener(
 });
 for(const close of document.querySelectorAll('[data-close]'))close.addEventListener('click',()=>{
   const dialog=close.closest('dialog');
-  if(dialog.hasAttribute('aria-busy')||close.closest('.dialog-title')&&!mayDiscard(dialog))return;
+  if(dialog.hasAttribute('aria-busy')||(close.closest('.dialog-title')||dialog.id==='probe-policy-dialog')&&!mayDiscard(dialog))return;
   dialog.close();
 });
 
@@ -1072,8 +1183,9 @@ function placeNode(node){
   const {width,height}=extent(node);
   const fits=(x,y)=>Math.abs(x)<=1e7&&Math.abs(y)<=1e7&&occupied.every(other=>
     Math.abs(other.x-x)>=(width+other.width)/2||y>=other.y+other.height||other.y>=y+height);
+  for(const key of ['x','y'])node[key]=Number.isFinite(node[key])?Math.max(-1e7,Math.min(1e7,node[key])):0;
   if(fits(node.x,node.y))return;
-  for(let radius=1;;radius++){
+  for(let radius=1;radius<=Math.min(64,Math.ceil(Math.sqrt(occupied.length))+4);radius++){
     for(let i=0;i<=radius;i++){
       for(const [dx,dy] of [[i,radius],[i,-radius],[radius,i],[-radius,i],[-i,radius],[-i,-radius],[radius,-i],[-radius,-i]]){
         const x=node.x+dx*width,y=node.y+dy*height;
@@ -1114,7 +1226,10 @@ $('node-form').addEventListener('submit',async event=>{
   const node={id,name:$('node-name').value.trim(),kind:$('node-kind').value.trim(),addresses,address_comments:comments,site,address_channels:channels,notes:$('node-notes').value,enabled:$('node-enabled').checked,allow_offline:$('node-allow-offline').checked,
     x:old?.x??(anchor?offset(anchor.x):view.x+view.w/2),y:old?.y??(anchor?offset(anchor.y):view.y+view.h/2)};
   node.netwatch=$('node-netwatch').checked;
-  if(!old)placeNode(node);
+  if(!old){
+    if(draftBase){node.x=draftBase.x;node.y=draftBase.y;}
+    placeNode(node);
+  }
   const revision=Number(dialog.dataset.revision);
   const merge=current=>{
     if(!current||!draftBase)return node;
@@ -1147,7 +1262,10 @@ $('node-form').addEventListener('submit',async event=>{
   if(!isCurrent())return;
   if(saved){dialog.close();selectNode(next.id);}
   else if(conflict){
-    await refresh();
+    const refreshed=await refreshConflict();
+    if(isCurrent()&&(!refreshed||!graph||(graph.revision===revision&&generation===topologyEpoch))){
+      $('node-edit-error').textContent=tr("Не удалось обновить карту. Повторите попытку.");return;
+    }
     if(isCurrent()&&graph){
       const current=graph.nodes.find(n=>n.id===id);
       reviewNodeDraft(node,current,merge(current));
@@ -1169,7 +1287,7 @@ $('delete-node').addEventListener('click',async()=>{
 });
 $('edge-form').addEventListener('submit',async event=>{
   event.preventDefault();const dialog=$('edge-dialog'),id=dialog.dataset.id||newId(),old=graph.edges.find(e=>e.id===id);
-  if(dialog.dataset.id&&!old){$('edge-edit-error').textContent=tr("Связь удалена. Можно сохранить её как новую.");dialog.dataset.id='';return;}
+  if(dialog.dataset.id&&!old){resetRemovedEdge(dialog);return;}
   const updated=edgeValues(old);
   if(Number(dialog.dataset.revision)!==graph.revision||Number(dialog.dataset.generation)!==topologyEpoch){
     for(const select of [$('edge-from'),$('edge-to')]){
@@ -1315,6 +1433,16 @@ $('collapse-list').onclick=()=>{
 $('clear-filters').onclick=()=>{$('search').value='';setStatusFilter('all');$('search').focus();};
 $('search').addEventListener('input',()=>drawList());$('filter').addEventListener('change',()=>{summaryFilter=false;drawList();updateSummaryFilter();});
 $('fit').addEventListener('click',fit);
+$('site-share').onclick=()=>{
+  if(diagramView&&selectedSite!==null)copyLink(shareURL([['view','diagram'],['site',selectedSite]]));
+};
+$('diagram-export').onclick=()=>{
+  if(!diagramView||!graph?.nodes.length)return;
+  const snapshot=exportDiagram(svg,diagramViewport(graph.nodes,[],{sites:[...diagramSites,...diagramLinkBounds]}));
+  const url=URL.createObjectURL(new Blob([snapshot],{type:'image/svg+xml;charset=utf-8'}));
+  const link=html('a');link.download='netmap-diagram.svg';link.href=url;link.click();
+  setTimeout(()=>URL.revokeObjectURL(url),1000);
+};
 $('view-classic').addEventListener('click',()=>switchMapView(false));
 $('view-diagram').addEventListener('click',()=>switchMapView(true));
 $('diagram-overview').addEventListener('click',()=>showDiagramOverview(!diagramOverview));
@@ -1323,8 +1451,13 @@ $('diagram-site').addEventListener('change',()=>{
   const site=diagramSites.find(item=>`site:${item.name}`===value);
   if(site)focusDiagramSite(site);else{showDiagramOverview(false);fit();}
 });
+function zoomFactor(base,factor){
+  const rect=svg.getBoundingClientRect(),span=Math.max(base.w,base.h*rect.width/Math.max(1,rect.height));
+  return factor<1?Math.max(factor,Math.min(1,80/span)):Math.min(factor,Math.max(1,1e7/span));
+}
 function zoom(factor,at={x:view.x+view.w/2,y:view.y+view.h/2}) {
-  if(view.w*factor<80||view.w*factor>1e7)return;
+  factor=zoomFactor(view,factor);
+  if(factor===1)return;
   followSite=false;
   autoFit=false;
   view={x:at.x-(at.x-view.x)*factor,y:at.y-(at.y-view.y)*factor,w:view.w*factor,h:view.h*factor};viewChanged();
@@ -1392,7 +1525,7 @@ document.addEventListener('keydown',event=>{
 });
 function cancelMapDrag() {
   const done=drag;drag=null;svg.classList.remove('dragging');
-  if(done?.id){
+  if(done?.id&&graph){
     for(const node of graph.nodes)if(done.ids.includes(node.id))nodeElements.get(node.id)?.group.setAttribute('transform',mapNodeTransform(node));
     for(const edge of graph.edges)if(done.ids.includes(edge.from_id)||done.ids.includes(edge.to_id))updateEdgeGeometry(edge,edgeElements.get(edge.id));
   }
@@ -1411,7 +1544,7 @@ function startPinch() {
 }
 function updatePinch() {
   const pair=touchGeometry(),base=pinch.view;
-  const width=Math.max(80,Math.min(1e7,base.w*pinch.distance/pair.distance)),factor=width/base.w;
+  const factor=zoomFactor(base,pinch.distance/pair.distance),width=base.w*factor;
   view={x:pinch.anchor.x-(pinch.anchor.x-base.x)*factor,y:pinch.anchor.y-(pinch.anchor.y-base.y)*factor,w:width,h:base.h*factor};
   viewChanged();
   const underCenter=world(pair.center);
@@ -1433,7 +1566,12 @@ svg.addEventListener('pointerdown',event=>{
     if(touchPointers.size)return;
     blockMapClick=false;
   }
-  if(drag||event.button!==0||event.target.closest('.edge-hit,.address-point,.diagram-site-title,.diagram-site-link'))return;
+  if(drag||event.button!==0)return;
+  if(!editLayout&&event.target.closest('.map-node,.edge-hit,.address-point,.diagram-site-title,.diagram-site-link')){
+    drag={deferred:true,pointerId:event.pointerId,clientX:event.clientX,clientY:event.clientY,view:{...view}};
+    return;
+  }
+  if(event.target.closest('.edge-hit,.address-point,.diagram-site-title,.diagram-site-link'))return;
   const node=event.target.closest('.map-node');if(node&&!editLayout)return;
   if(node&&(saving||movingWithKeyboard)){toast(tr("Дождитесь завершения сохранения"));return;}
   const additive=event.ctrlKey||event.metaKey||event.shiftKey;
@@ -1449,7 +1587,12 @@ svg.addEventListener('pointerdown',event=>{
 svg.addEventListener('pointermove',event=>{
   if(touchPointers.has(event.pointerId))touchPointers.set(event.pointerId,{clientX:event.clientX,clientY:event.clientY});
   if(pinch){event.preventDefault();updatePinch();return;}
-  if(!drag||drag.pointerId!==event.pointerId)return;const p=world(event);drag.moved ||= Math.hypot(event.clientX-drag.clientX,event.clientY-drag.clientY)>3;
+  if(!drag||drag.pointerId!==event.pointerId)return;
+  if(drag.deferred){
+    if(Math.hypot(event.clientX-drag.clientX,event.clientY-drag.clientY)<=5)return;
+    drag.deferred=false;blockMapClick=true;svg.setPointerCapture(event.pointerId);svg.classList.add('dragging');
+  }
+  const p=world(event);drag.moved ||= Math.hypot(event.clientX-drag.clientX,event.clientY-drag.clientY)>3;
   if(drag.moved&&touchPointers.has(event.pointerId))blockMapClick=true;
   if(drag.box){
     if(!drag.moved)return;
@@ -1493,6 +1636,7 @@ async function endMapPointer(event,cancelled=false) {
   if(!drag||drag.pointerId!==event.pointerId)return;
   if(cancelled){blockMapClick=true;cancelMapDrag();return;}
   const done=drag;drag=null;svg.classList.remove('dragging');
+  if(done.deferred)return;
   blockMapClick=true;
   if(svg.hasPointerCapture(event.pointerId))svg.releasePointerCapture(event.pointerId);
   if(done.box){
@@ -1522,15 +1666,22 @@ function cancelMapGesture() {
   for(const id of ids)if(svg.hasPointerCapture(id))svg.releasePointerCapture(id);
 }
 window.addEventListener('blur',cancelMapGesture);
-document.addEventListener('visibilitychange',()=>{if(document.hidden)cancelMapGesture();});
+document.addEventListener('visibilitychange',()=>{if(document.hidden)cancelMapGesture();else if(!$('login-dialog').open&&!$('unavailable-map').open)void refresh();});
 $('poll-now').addEventListener('click',async()=>{
-  $('poll-now').disabled=true;
+  if(pollPending)return;
+  pollPending=$('poll-now').disabled=true;
   try{
     const data=await api('api/poll',{method:'POST'});
     requestedRound=data.round_number;$('poll-now').textContent=tr("Запрошен раунд № {0}",requestedRound);
   }catch(e){$('poll-now').disabled=false;toast(e.message);}
+  finally{pollPending=false;}
 });
-let pendingImport=null;
+let pendingImport=null,previewing=false;
+const versionLoader=createDialogLoader($('settings-dialog'));
+function importBusy(value){
+  previewing=value;
+  for(const field of document.querySelectorAll('#topology-version-list button,#import-button,#import-file'))field.disabled=value;
+}
 function importFields(before,after,names,geometry=false){
   const rows=html('ul'), detail=html('details');
   for(const [key,label] of Object.entries(names)){
@@ -1599,7 +1750,7 @@ function drawImportPreview(preview){
     if(before.netwatch!==after.netwatch)changes.push(after.netwatch?tr("Netwatch включён"):tr("Netwatch выключен"));
     if(before.site!==after.site)changes.push(tr("площадка: {0} → {1}", before.site||tr("без метки"), after.site||tr("без метки")));
     for(const target of new Set([...Object.keys(before.address_channels||{}),...Object.keys(after.address_channels||{})])){
-      const from=before.address_channels?.[target],to=after.address_channels?.[target];
+      const from=own(before.address_channels,target),to=own(after.address_channels,target);
       if(from!==to)changes.push(`${target}: ${channelLabels[from]||tr("без метки")} → ${channelLabels[to]||tr("без метки")}`);
     }
     return [`${nodeLabel(after)} · ${changes.join(' · ')||tr("изменены свойства")}`,importFields(before,after,{
@@ -1643,66 +1794,77 @@ function drawImportPreview(preview){
 }
 $('import-button').addEventListener('click',()=>$('import-file').click());
 $('import-file').addEventListener('change',async event=>{
-  const file=event.target.files[0],current=graph,generation=topologyEpoch;if(!file||!current)return;
+  const file=event.target.files[0],current=graph,generation=topologyEpoch;if(!file||!current||previewing)return;
+  importBusy(true);
   try{
     if(file.size>16*1024*1024)throw new Error(tr("Размер файла превышает 16 МБ"));
     const source=await file.text();
     let data;
     try{data=JSON.parse(source);}catch{throw new Error(tr("Не удалось прочитать JSON-копию карты"));}
     if(typeof data?.map==='string'&&Object.hasOwn(data,'config'))
-      throw new Error(tr("Экспорт Friendly Pinger. См. инструкцию в README для python -m netmap.import_friendly. Нужен новый файл БД, даже если карта пуста."));
+      throw new Error(tr("Преобразуйте экспорт Friendly Pinger с помощью python -m netmap.import_friendly и --output-json."));
     if(!Array.isArray(data?.nodes)||!Array.isArray(data.edges))throw new Error(tr("Выберите JSON-копию карты"));
     const complete=['name','source','import_notes','settings'].every(key=>Object.hasOwn(data,key));
     const body=complete?source.replace(/^\uFEFF/,''):JSON.stringify({...current,...data,revision:current.revision});
     await previewImport(body,current.revision,generation);
-  }catch(e){toast(e.message);}finally{event.target.value='';}
+  }catch(e){toast(e.message);}finally{event.target.value='';importBusy(false);}
 });
 $('import-form').addEventListener('submit',async event=>{
   event.preventDefault();
   const proposed=pendingImport,button=$('apply-import');
-  if(!proposed||button.disabled)return;
+  if(!proposed||button.disabled||$('settings-dialog').open&&!mayDiscard($('settings-dialog')))return;
   button.disabled=true;
   if(await change(null,proposed.revision,proposed.body,{errorId:'import-error',generation:proposed.generation,form:event.currentTarget})){
     $('import-dialog').close();$('settings-dialog').close();fit();
   }else{
-    button.disabled=graph.revision!==proposed.revision||topologyEpoch!==proposed.generation;
+    button.disabled=!graph||graph.revision!==proposed.revision||topologyEpoch!==proposed.generation;
   }
 });
-$('import-dialog').addEventListener('close',()=>{pendingImport=null;});
+$('import-dialog').addEventListener('close',()=>{if(!$('import-dialog').open)pendingImport=null;});
 new ResizeObserver(()=>{if(autoFit&&!drag&&!touchPointers.size)fit();}).observe(svg);
 const mobileLayout=matchMedia('(max-width:850px)');
 function updateListToggle(){ $('toggle-list').setAttribute('aria-expanded',String(mobileLayout.matches?$('sidebar').classList.contains('open'):!$('sidebar').classList.contains('collapsed'))); }
 mobileLayout.addEventListener('change',updateListToggle);updateListToggle();
 viewChanged();
 
-async function previewImport(body,revision,generation){
+const previewLoader=createDialogLoader($('import-dialog'),{beforeOpen:true});
+async function previewImport(body,revision,generation,loader){
+  if(!graph||loader&&!loader.isCurrent())return;
+  const request=previewLoader();
+  const signal=loader?AbortSignal.any([loader.signal,request.signal]):request.signal;
   const preview=await api('api/map/preview?import_revision='+revision,
-    {method:'POST',headers:{'Content-Type':'application/json',...topologyHeaders()},body});
+    {method:'POST',headers:{'Content-Type':'application/json',...topologyHeaders()},body,signal})
+    .catch(error=>{if(!signal.aborted)throw error;});
+  if(!graph||!request.isCurrent()||loader&&!loader.isCurrent())return;
   if(preview.revision!==graph.revision||generation!==topologyEpoch)
     throw new Error(tr("Карта изменилась. Выберите JSON-копию заново."));
   pendingImport={revision,generation,body};drawImportPreview(preview);
   $('import-error').textContent='';$('apply-import').disabled=!!(preview.unchanged||preview.quota?.blocked);
-  $('import-dialog').showModal();
+  if(!$('import-dialog').open)$('import-dialog').showModal();
 }
 $('topology-versions').addEventListener('toggle',async()=>{
   const panel=$('topology-versions'),status=$('topology-version-status');
+  const loader=versionLoader();
   if(!panel.open)return;
   notice(status.id,'');$('topology-version-list').replaceChildren();
   try{
-    const {versions}=await api('api/map/versions');
-    if(!panel.open)return;
+    const {versions}=await api('api/map/versions',{signal:loader.signal});
+    if(!loader.isCurrent()||!panel.open)return;
     $('topology-version-list').replaceChildren(...versions.map(version=>{
       const button=html('button','text-button',tr("{0} · ревизия {1} · {2} МСК",version.name,version.revision,historyTime(version.created_at)));
       button.type='button';
       button.onclick=async()=>{
+        if(previewing||!loader.isCurrent())return;
         const generation=topologyEpoch;
+        importBusy(true);
         try{
-          const saved=await api('api/map/versions/'+version.id);
-          await previewImport(JSON.stringify(saved),saved.revision,generation);
-        }catch(error){notice(status.id,error.message);}
+          const saved=await api('api/map/versions/'+version.id,{signal:loader.signal});
+          await previewImport(JSON.stringify(saved),saved.revision,generation,loader);
+        }catch(error){if(loader.isCurrent())notice(status.id,error.message);}
+        finally{importBusy(false);}
       };
       return button;
     }));
     if(!versions.length)notice(status.id,tr("Предыдущих версий пока нет."));
-  }catch(error){notice(status.id,error.message);}
+  }catch(error){if(loader.isCurrent())notice(status.id,error.message);}
 });

@@ -249,18 +249,20 @@ def test_ping_preflight_uses_local_loopback_and_rejects_broken_binary():
 
 
 def test_windows_resolver_holds_slot_until_system_call_finishes(monkeypatch):
-    released = threading.Event()
+    released, entered = threading.Event(), threading.Event()
     calls = []
 
     def getaddrinfo(target, *args, **kwargs):
         calls.append(target)
-        assert released.wait(1)
+        entered.set()
+        assert released.wait(5)
         return [(socket.AF_INET, None, None, None, ("192.0.2.4", 0))]
 
     async def scenario():
         resolver = WindowsDNS(1)
         try:
             assert await resolver("one.example", 0.01) is None
+            assert await asyncio.to_thread(entered.wait, 3)
             assert await resolver("timed-out.example", 0.01) is None
             second = asyncio.create_task(resolver("two.example", 0.5))
             await asyncio.sleep(0)
@@ -336,7 +338,7 @@ def test_conflicting_address_rows_cannot_replace_metadata(tmp_path, first, secon
                                  address_channels={first: "wan", second: "lan"})
         response = client.put("/api/map", json=graph, headers=REQUEST)
         assert response.status_code == 422
-        assert first in response.json()["detail"] and second in response.json()["detail"]
+        assert response.json()["detail"]["params"] == [f"{first}, {second}"]
         assert client.get("/api/state").json()["graph"]["revision"] == graph["revision"]
 
 

@@ -13,6 +13,16 @@ __pycache__/
 .pytest_cache/
 .ruff_cache/
 node_modules/
+venv/
+netmap-*-r*-*.json
+netmap-history.json
+netmap-diagram.svg
+htpasswd
+*.pem
+*.key
+playwright-report/
+test-results/
+package-lock.json
 /FINDINGS.md
 /FINDINGS-archive.md
 /IDEAS.md

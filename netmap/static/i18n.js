@@ -5,7 +5,8 @@ const uiLocale = uiLanguage === 'en' ? 'en-GB' : 'ru-RU';
 
 function tr(source, ...values) {
   const message = uiLanguage === 'en' && Object.hasOwn(netmapEnglish, source) ? netmapEnglish[source] : source;
-  return values.length ? message.replace(/\{(\d+)\}/g, (slot, index) => values[index] ?? slot) : message;
+  const localized=message.replace(/МСК|MSK/g,label=>typeof displayZone==='function'&&displayZone()!=='Europe/Moscow'?displayZone():label);
+  return values.length ? localized.replace(/\{(\d+)\}/g, (slot, index) => values[index] ?? slot) : localized;
 }
 
 function apiMessage(detail) {
@@ -18,12 +19,10 @@ function serverMessage(value) {
   const source = String(value ?? '');
   const dns = /^DNS → ([^;]+)(?:; (.*))?$/.exec(source);
   if(dns)return 'DNS → '+dns[1]+(dns[2]?'; '+serverMessage(dns[2]):'');
-  const policy = /^Направление запрещено политикой опроса: (.+)$/.exec(source);
-  if(policy)return tr("Направление запрещено политикой опроса: {0}",policy[1]);
-  const duplicate = /^Эти строки адресов обозначают одну цель: (.+)$/.exec(source);
-  if(duplicate)return tr("Эти строки адресов обозначают одну цель: {0}",duplicate[1]);
-  const limit = /^Остановлено по лимиту (\d+) с$/.exec(source);
-  return limit ? tr("Остановлено по лимиту {0} с", limit[1]) : tr(source);
+  // Older history rows stored the denied address in plain text.
+  const legacy='Направление запрещено политикой опроса: ';
+  if(source.startsWith(legacy))return tr("Направление запрещено политикой опроса: {0}",source.slice(legacy.length));
+  return tr(source);
 }
 
 // Only translate the fixed labels in the HTML shell. Map data is rendered by app.js.

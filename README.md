@@ -81,7 +81,7 @@ Click any image to open it at full size. The [gallery](docs/screenshots/README.m
 | Component | Requirement |
 | --- | --- |
 | Server | Python 3.11 or later on Linux or Windows, with local disk space for SQLite. |
-| Monitoring and diagnostics | Linux uses `iputils-ping`, `traceroute` and `coreutils`. Windows uses the built-in `ping.exe` and `tracert.exe`. |
+| Monitoring and diagnostics | Linux uses `iputils-ping`, `traceroute`, `coreutils` and `getent`. Windows uses the built-in `ping.exe` and `tracert.exe`. |
 | Interface | A modern browser. No frontend build step is required. |
 
 Clone the [repository](https://github.com/guru431/netmap-pinger) and run the commands for your system from the repository root.
@@ -106,13 +106,13 @@ python -m venv .venv
 2. On the empty map, choose **Add a node**. Name it `Local server`, enter `127.0.0.1` and save. This checks the machine running Netmap Pinger.
 3. Choose **Poll now** or wait for the next round. Open the node and choose **Statistics** to see the first measurements.
 
-The database defaults to `var/netmap.sqlite`. Run **one Uvicorn worker per database**. Each worker starts its own collector.
+The default port is 8766. The database defaults to `var/netmap.sqlite`. Override it with `NETMAP_DB` or `--db`. Run **one Uvicorn worker per database**. A lock prevents two collectors from writing to the same database. Install `requirements-tools.txt` for offline YAML enrichment.
 
 ### Shared access
 
 The local launch listens on loopback. For a shared installation, create the first administrator with `python -m netmap.accounts --db var/netmap.sqlite` in the active virtual environment. Point the service at the same database, set `NETMAP_ACCOUNTS=1` and list the allowed hostnames in `NETMAP_HOSTS`.
 
-Serve the app over HTTPS, keep the backend socket private and grant access to each shared map. The [Linux examples](netmap/deploy/) include systemd units and an Apache virtual host. In legacy single-map mode, require Apache Basic Auth for both the page and the API.
+New personal maps start with all probes blocked unless the administrator sets a default policy. Serve the app over HTTPS, keep the backend socket private and grant access to each shared map. The [Linux examples](netmap/deploy/) include systemd units and an Apache virtual host. In legacy single-map mode, require Apache Basic Auth for both the page and the API.
 
 ### Development
 

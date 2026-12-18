@@ -192,7 +192,7 @@ def test_diagnostics_disconnect_timeout_and_missing_binary_release_capacity():
             processes.append(process)
             return process
 
-        runner = Diagnostics(spawn=spawn, duration=.01)
+        runner = Diagnostics(spawn=spawn)
         assert runner.reserve()
         stream = runner.stream("ping", "10.0.0.10")
         assert json.loads(await anext(stream))["type"] == "start"
@@ -200,12 +200,14 @@ def test_diagnostics_disconnect_timeout_and_missing_binary_release_capacity():
         await stream.aclose()
         assert processes[-1].killed and runner.active == 0
         assert runner.reserve()
+        runner.duration = 0
         events = [json.loads(e) async for e in runner.stream("trace", "10.0.0.10")]
         assert events[-1]["type"] == "error" and processes[-1].killed and runner.active == 0
 
         async def missing(*args, **kwargs):
             raise FileNotFoundError()
 
+        runner.duration = 45
         runner.spawn = missing
         assert runner.reserve()
         events = [json.loads(e) async for e in runner.stream("ping", "10.0.0.10")]

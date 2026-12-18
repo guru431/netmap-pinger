@@ -14,6 +14,8 @@ For the running services and their connections, see the [deployment diagram](../
 3. [model.py](../netmap/model.py) validates the graph. [MapStore.save](../netmap/store.py) matches the map ID and revision in the update itself.
    A stale revision or mismatched `X-Netmap-Generation` on preview or save returns HTTP 409 with `X-Netmap-Error: revision-conflict`.
    Reload the map and review the edit. A restart can change the generation even when the revision matches.
+   Maintenance and policy forms send the generation from their own read. Polling can pass the previous
+   `state_version`, revision and generation to reuse unchanged nodes until their freshness changes.
 
 For a new database, use [import_friendly.py](../netmap/import_friendly.py) with a [prepared Friendly Pinger bundle](guide.ru.md#импорт-friendly-pinger).
 For an existing map, [preview a Netmap JSON import](guide.ru.md#импорт-json) against its current revision.
@@ -24,9 +26,13 @@ To transfer history and statistics too, use [map_backup.py](../netmap/map_backup
 [monitor.py](../netmap/monitor.py) checks that the node still owns the address before attributing an in-flight result.
 [MapStore.result](../netmap/store.py) records the probe, [ICMP aggregates](../netmap/statistics.py) and [history intervals](../netmap/history.py) together.
 Manual [diagnostics](../netmap/diagnostics.py) operate on a saved address and leave those measurements unchanged.
-For both paths, an empty network allowlist blocks all targets. A null policy leaves targets unrestricted.
+An empty allowlist blocks all targets before DNS lookup. It is the default for new personal maps.
+A null policy removes the network list. New personal maps still need an explicit allowance for loopback,
+link-local, unspecified and multicast addresses. The collector batches up to 50 probes per transaction.
+A database lock excludes a second collector and offline restore. The schema version is in SQLite `user_version`.
 
 [Netwatch](../netmap/netwatch.py) queues mail for the initial map only. In account mode only administrators configure it.
+The [SMTP child](../netmap/smtp_send.py) accepts a bounded batch on stdin and acknowledges individual messages on stdout.
 [Watch navigation](../netmap/static/navigation.js) links to incident reports. See [Watch integration](guide.ru.md#интеграция-со-сводкой-watch) for index access in each authentication mode.
 
 ## Changing the interface

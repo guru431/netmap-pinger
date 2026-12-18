@@ -1,0 +1,31 @@
+name: Netmap checks
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - name: Check whitespace
+        run: git diff-tree --root --check HEAD
+      - run: python -m pip install -r requirements-dev.txt
+      - run: python -m pytest -q --durations=5
+      - name: Test release and restore on Linux
+        run: python -m pytest -q -m integration --timeout=300
+      - run: npm install --no-save --no-package-lock playwright@1.65.2
+      - run: node node_modules/playwright/cli.js install --with-deps chromium firefox webkit
+      - run: node tests/layout.browser.cjs

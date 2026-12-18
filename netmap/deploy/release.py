@@ -2,12 +2,14 @@
 
 import argparse
 import hashlib
+import http.client
 import io
 import json
 import os
 import re
 import shlex
 import shutil
+import socket
 import stat
 import sqlite3
 import subprocess
@@ -15,7 +17,7 @@ import sys
 import tarfile
 import tempfile
 import time
-from contextlib import closing
+from contextlib import closing, contextmanager
 from pathlib import Path
 
 
@@ -23,10 +25,11 @@ def command(*args):
     return subprocess.check_output(args, timeout=90).strip()
 
 
-def stage_release(root, sha):
+def stage_release(root, sha, offline=False):
     git = ("git", "--git-dir", str(root / "repository.git"))
-    subprocess.run((*git, "fetch", "origin", "refs/heads/main:refs/remotes/origin/main"),
-                   check=True, timeout=90)
+    if not offline:
+        subprocess.run((*git, "fetch", "origin", "refs/heads/main:refs/remotes/origin/main"),
+                       check=True, timeout=90)
     if command(*git, "cat-file", "-t", sha) != b"commit":
         raise RuntimeError("SHA does not identify a commit")
     command(*git, "merge-base", "--is-ancestor", sha, "refs/remotes/origin/main")
@@ -59,10 +62,60 @@ def check_foreign_keys(connection):
         raise RuntimeError(f"SQLite foreign_key_check failed in table {violation[0]}")
 
 
+def check_files(database):
+    if any(parent.is_symlink() for parent in database.parents):
+        raise RuntimeError(f"SQLite directory cannot be a symlink: {database.parent}")
+    for path in database_files(database):
+        if path.is_symlink() or path.exists() and not path.is_file():
+            raise RuntimeError(f"Expected a regular SQLite file: {path}")
+
+
+def check_backup_dir(database, directory):
+    if any(p.is_symlink() for p in (directory, *directory.parents)):
+        raise RuntimeError("Backup directory cannot be a symlink")
+    if directory.resolve().is_relative_to(database.parent.resolve()):
+        raise RuntimeError("Backups must be outside the service data directory")
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    metadata = directory.stat()
+    if os.name == "posix" and (metadata.st_uid != os.geteuid() or stat.S_IMODE(metadata.st_mode) != 0o700):
+        raise RuntimeError("Expected private backup directory owned by the release user (0700)")
+
+
+@contextmanager
+def read_database(database):
+    check_files(database)
+    permissions = database.stat()
+    try:
+        with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=10)) as conn:
+            conn.execute("PRAGMA trusted_schema=OFF")
+            yield conn
+    finally:
+        # Even mode=ro can create WAL files. Fix them before any start, including rollback.
+        if os.name == "posix":
+            for path in database_files(database)[1:]:
+                try:
+                    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                except FileNotFoundError:
+                    continue
+                try:
+                    metadata = os.fstat(descriptor)
+                    if not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1:
+                        raise RuntimeError(f"Invalid SQLite sidecar: {path}")
+                    if (metadata.st_uid, metadata.st_gid) != (permissions.st_uid, permissions.st_gid):
+                        os.fchown(descriptor, permissions.st_uid, permissions.st_gid)
+                    if stat.S_IMODE(metadata.st_mode) != stat.S_IMODE(permissions.st_mode):
+                        os.fchmod(descriptor, stat.S_IMODE(permissions.st_mode))
+                finally:
+                    os.close(descriptor)
+
+
 def copy_database(database, destination):
-    with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=10)) as source:
+    check_files(destination)
+    with read_database(database) as source:
         with closing(sqlite3.connect(destination, timeout=10)) as copy:
+            copy.execute("PRAGMA trusted_schema=OFF")
             source.backup(copy)
+            copy.execute("PRAGMA journal_mode=DELETE")
             if copy.execute("PRAGMA quick_check").fetchall() != [("ok",)]:
                 raise RuntimeError("SQLite copy failed quick_check")
             check_foreign_keys(copy)
@@ -85,6 +138,7 @@ def database_files(database):
 
 
 def preserve_unreadable(database, backup_dir):
+    check_files(database)
     with tempfile.TemporaryDirectory(dir=backup_dir) as scratch:
         staging = Path(scratch) / "candidate"
         staging.mkdir(mode=0o700)
@@ -99,6 +153,7 @@ def preserve_unreadable(database, backup_dir):
 
 
 def restore_database(backup, database, permissions):
+    check_files(database)
     with tempfile.TemporaryDirectory(dir=database.parent) as scratch:
         restored = Path(scratch) / database.name
         copy_database(backup, restored)
@@ -111,7 +166,7 @@ def restore_database(backup, database, permissions):
 
 
 def database_contents(database):
-    with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as conn:
+    with read_database(database) as conn:
         conn.execute("BEGIN")
         tables = {name for (name,) in conn.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
         if "map_data" in tables or not {"topology", "probes"} <= tables:
@@ -149,7 +204,7 @@ def database_contents(database):
 
 
 def database_schema(database):
-    with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as conn:
+    with read_database(database) as conn:
         rows = conn.execute("""SELECT type,name,tbl_name,sql FROM sqlite_schema
             WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%' ORDER BY type,name""").fetchall()
         version = conn.execute("PRAGMA user_version").fetchone()[0]
@@ -175,6 +230,7 @@ for line in (root / "netmap/requirements.txt").read_text().splitlines():
 from netmap import app
 from netmap.store import Store
 with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as source:
+    source.execute("PRAGMA trusted_schema=OFF")
     names = {row[0] for row in source.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
     if "map_data" in names or not {"topology", "probes"} <= names or not source.execute(
             "SELECT 1 FROM topology WHERE id=1").fetchone():
@@ -204,6 +260,33 @@ def service_python(args, *, check_database=True):
     return Path(match[1])
 
 
+def check_environment(args, gid):
+    for name in ("git", "runuser", "ping", "stdbuf", "traceroute", "getent"):
+        if not shutil.which(name):
+            raise RuntimeError(f"Missing executable: {name}")
+    low, high = map(int, Path("/proc/sys/net/ipv4/ping_group_range").read_text().split())
+    if not low <= gid <= high:
+        raise RuntimeError("Service GID outside ping_group_range")
+    env = {}
+    if args.env_file.exists():
+        for line in args.env_file.read_text().splitlines():
+            key, _, value = line.partition("=")
+            if key.strip().startswith("NETMAP_"):
+                env[key.strip()] = value.strip().strip("'").strip('"')
+    if not 1 <= int(env.get("NETMAP_SMTP_PORT", "587")) <= 65535:
+        raise RuntimeError("Invalid NETMAP_SMTP_PORT")
+    if env.get("NETMAP_SMTP_TLS", "starttls") not in {"ssl", "starttls"}:
+        raise RuntimeError("Invalid NETMAP_SMTP_TLS")
+    if env.get("NETMAP_SMTP_LOCAL") == "1" and env.get("NETMAP_SMTP_HOST") not in {"localhost", "::1", "127.0.0.1"}:
+        raise RuntimeError("Invalid local relay")
+    for key in ("NETMAP_HISTORY_RETENTION_DAYS", "NETMAP_AUDIT_RETENTION_DAYS"):
+        if int(env.get(key, 0)) < 0:
+            raise RuntimeError(f"Invalid {key}")
+    if env.get("NETMAP_TIMEZONE"):
+        from zoneinfo import ZoneInfo
+        ZoneInfo(env["NETMAP_TIMEZONE"])
+
+
 def preflight(args, release, python, database):
     import grp
     import pwd
@@ -212,9 +295,17 @@ def preflight(args, release, python, database):
     group = command("systemctl", "show", args.service, "--property=Group", "--value").decode()
     account = pwd.getpwnam(user or "root")
     gid = grp.getgrnam(group).gr_gid if group else account.pw_gid
+    check_environment(args, gid)
     with tempfile.TemporaryDirectory() as scratch:
         directory = Path(scratch)
         copy = directory / "verify.sqlite"
+        if args.rehearse:
+            staged = directory / "archive.sqlite"
+            check_files(database)
+            for original, dest in zip(database_files(database)[:2], database_files(staged)):
+                if original.exists():
+                    shutil.copyfile(original, dest)
+            database = staged
         copy_database(database, copy)
         before = database_schema(copy)
         contents_before = database_contents(copy)
@@ -223,9 +314,17 @@ def preflight(args, release, python, database):
             if file.exists():
                 os.chown(file, account.pw_uid, gid)
         os.chown(directory, account.pw_uid, gid)
+        if args.wheels:
+            lock = release / "netmap/deploy/linux-cp312.lock"
+            prefix = ("runuser", "-u", account.pw_name, "-g", grp.getgrgid(gid).gr_name, "--", str(python), "-I")
+            command(*prefix, "-m", "pip", "install", "--dry-run", "--ignore-installed", "--no-index",
+                    "--find-links", str(args.wheels), "--only-binary=:all:", "--require-hashes", "-r", str(lock))
+            command(*prefix, "-c", "import importlib.metadata as m,sys; "
+                    "sys.exit(any(m.version(n)!=v for n,v in (p.split('==') for p in sys.argv[1:])))",
+                    *(line.split()[0] for line in lock.read_text().splitlines() if line and not line.startswith("#")))
         suffix = command("runuser", "-u", account.pw_name, "-g", grp.getgrgid(gid).gr_name,
                          "--", str(python), "-I", "-B", "-c", PREFLIGHT, str(release), str(copy))
-        with closing(sqlite3.connect(copy.as_uri() + "?mode=ro", uri=True)) as checked:
+        with read_database(copy) as checked:
             check_foreign_keys(checked)
         after = database_schema(copy)
         contents_after = database_contents(copy)
@@ -241,9 +340,20 @@ def activate(current, release):
         link.replace(current)
 
 
+def request_socket(args, path):
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+        sock.settimeout(5)
+        sock.connect(str(args.socket))
+        with closing(http.client.HTTPConnection(args.host, timeout=5)) as client:
+            client.sock = sock
+            client.request("GET", path, headers={"Host": args.host})
+            response = client.getresponse()
+            if response.status != 200 and not (path == "/api/health" and response.status == 503):
+                raise RuntimeError(f"Unexpected response {response.status} for {path}")
+            return response.read(2 * 1024 * 1024).strip()
+
+
 def verify(args, release):
-    curl = ("curl", "-fsS", "--max-time", "5", "--unix-socket", str(args.socket),
-            "-H", f"Host: {args.host}")
     started = time.monotonic()
     startup_deadline = started + args.startup_timeout
     cycle_deadline = started + args.first_cycle_timeout
@@ -253,7 +363,7 @@ def verify(args, release):
     last = "no health response"
     while time.monotonic() < cycle_deadline:
         try:
-            health = json.loads(command(curl[0], "-sS", *curl[2:], "http://localhost/api/health"))
+            health = json.loads(request_socket(args, "/api/health"))
             if not isinstance(health, dict):
                 raise ValueError("Invalid health response")
             last = health.get("status", "invalid health response")
@@ -267,7 +377,7 @@ def verify(args, release):
                     last_progress = time.monotonic()
             elif last in {"ping_error", "clock_error", "stalled"} and (progress_seen or last != "stalled"):
                 raise RuntimeError(f"Collector failed first cycle: {last}")
-        except (subprocess.CalledProcessError, ValueError):
+        except (OSError, http.client.HTTPException, ValueError):
             last = "no valid health response"
         if not progress_seen and time.monotonic() >= startup_deadline:
             raise RuntimeError(f"Collector did not start within {args.startup_timeout}s: {last}")
@@ -279,7 +389,7 @@ def verify(args, release):
     pid = command("systemctl", "show", args.service, "--property=MainPID", "--value").decode()
     if (Path("/proc") / pid / "cwd").resolve(strict=True) != release:
         raise RuntimeError("Service is running from a different directory")
-    index = command(*curl, "http://localhost/")
+    index = request_socket(args, "/")
     if index != (release / "netmap/static/index.html").read_bytes().strip():
         raise RuntimeError("Served page differs from the Git release")
 
@@ -295,13 +405,32 @@ def save_report(args, release, report):
     print(f"Release report: {target}", flush=True)
 
 
+def rotate(args, release, previous):
+    if args.keep_backups:
+        files = sorted((p for p in args.backup_dir.glob("netmap-before-*.sqlite")
+                        if re.fullmatch(r"netmap-before-[0-9]+\.sqlite", p.name) and not p.is_symlink()),
+                       key=lambda p: p.stat().st_mtime_ns, reverse=True)
+        for old in files[args.keep_backups:]:
+            old.unlink()
+    if args.keep_releases:
+        releases = args.root / "releases"
+        directories = sorted((p for p in releases.iterdir() if re.fullmatch("[0-9a-f]{40}", p.name)
+                              and p.is_dir() and not p.is_symlink()), key=lambda p: p.stat().st_mtime_ns, reverse=True)
+        protected = {release, previous, (args.root / "current").resolve(strict=True)}
+        for old in directories[args.keep_releases:]:
+            if old.resolve(strict=True).parent == releases.resolve(strict=True) and old.resolve() not in protected:
+                shutil.rmtree(old)
+
+
 def deploy(args):
+    check_files(args.database)
+    check_backup_dir(args.database, args.backup_dir)
     current = args.root / "current"
     python = service_python(args)
     guard = Path(str(args.database) + ".deploying")
     if guard.exists():
         raise RuntimeError(f"Previous deployment is still guarded: {guard}. Check its report and recover the service.")
-    release = stage_release(args.root, args.sha)
+    release = stage_release(args.root, args.sha, args.offline)
     previous = current.resolve(strict=True) if current.is_symlink() else None
     if previous == release and args.venv is None:
         verify(args, release)
@@ -407,6 +536,7 @@ def deploy(args):
     else:
         guard.unlink()
         save_report(args, release, report)
+        rotate(args, release, previous)
 
 
 def main():
@@ -423,6 +553,11 @@ def main():
     parser.add_argument("--startup-timeout", type=int, default=60)
     parser.add_argument("--first-cycle-timeout", type=int, default=900)
     parser.add_argument("--rehearse", type=Path, metavar="BACKUP", help="Check a backup on a disposable copy")
+    parser.add_argument("--offline", action="store_true", help="Use the local origin/main ref")
+    parser.add_argument("--env-file", type=Path, default=Path("/etc/netmap-pinger/netmap-pinger.env"))
+    parser.add_argument("--wheels", type=Path, help="Verify Linux CPython 3.12 wheels against the hashed lockfile")
+    parser.add_argument("--keep-backups", type=int, default=0)
+    parser.add_argument("--keep-releases", type=int, default=0)
     args = parser.parse_args()
     if sys.platform != "linux":
         parser.error("Release installation and recovery rehearsal require Linux and systemd")
@@ -433,13 +568,19 @@ def main():
     args.root = args.root.resolve(strict=True)
     if not 0 < args.startup_timeout <= args.first_cycle_timeout:
         parser.error("timeouts must be positive and first-cycle timeout must cover startup")
+    if min(args.keep_backups, args.keep_releases) < 0:
+        parser.error("Retention counts must be non-negative")
+    check_files(args.database)
+    if args.rehearse:
+        check_files(args.rehearse)
+    check_backup_dir(args.database, args.backup_dir)
     if args.venv is not None:
         args.venv = args.venv.resolve(strict=True)
     with (args.root / ".release.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         if args.rehearse:
             started = time.monotonic()
-            release = stage_release(args.root, args.sha)
+            release = stage_release(args.root, args.sha, args.offline)
             python = args.venv / "bin/python" if args.venv else service_python(args, check_database=False)
             report = {"backup": args.rehearse.name, "result": "rehearsal_failed"}
             try:

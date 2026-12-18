@@ -23,14 +23,17 @@ def deployment(tmp_path, monkeypatch):
     monkeypatch.setattr(Path, "resolve", lambda path, **kwargs: installed[0] if path == current
                         else original_resolve(path, **kwargs))
     monkeypatch.setattr(release, "activate", lambda path, target: installed.__setitem__(0, target))
-    monkeypatch.setattr(release, "stage_release", lambda root, sha: candidate)
+    monkeypatch.setattr(release, "stage_release", lambda root, sha, offline: candidate)
     monkeypatch.setattr(release, "service_python", lambda args: tmp_path / "venv/bin/python")
 
-    database = tmp_path / "live.sqlite"
+    monkeypatch.setattr(release, "check_environment", lambda *_: None)
+    (tmp_path / "data").mkdir()
+    database = tmp_path / "data/live.sqlite"
     with closing(sqlite3.connect(database)) as conn, conn:
         conn.execute("CREATE TABLE state (revision INTEGER)")
         conn.execute("INSERT INTO state VALUES (42)")
-    args = SimpleNamespace(root=tmp_path, sha="example", database=database, venv=None,
+    args = SimpleNamespace(root=tmp_path, sha="example", database=database, venv=None, offline=True,
+                           rehearse=None, wheels=None, keep_backups=0, keep_releases=0,
                            backup_dir=tmp_path / "backups", service="netmap-pinger.service",
                            socket_unit="netmap-pinger.socket")
     return args, current, previous, candidate
@@ -59,7 +62,7 @@ def test_failed_release_checks_rollback_and_preserves_writes(deployment, monkeyp
         verified.append(path)
         assert current.resolve() == path
         if path == candidate:
-            raise subprocess.CalledProcessError(1, "curl")
+            raise subprocess.CalledProcessError(1, "verification")
         with closing(sqlite3.connect(args.database)) as conn:
             assert conn.execute("SELECT * FROM state").fetchone() == (42 if migrates else 43,)
 
@@ -138,7 +141,8 @@ def test_release_guard_must_match_the_service_database(tmp_path, monkeypatch):
         release.service_python(args)
 
 
-def test_verify_waits_for_progress_and_checks_first_completed_cycle(tmp_path, monkeypatch):
+@pytest.mark.parametrize("progress_field", ["progress", "last_progress"])
+def test_verify_waits_for_progress_and_checks_first_completed_cycle(tmp_path, monkeypatch, progress_field):
     view = tmp_path / "netmap/static"
     view.mkdir(parents=True)
     (view / "index.html").write_bytes(b"fixture")
@@ -154,18 +158,20 @@ def test_verify_waits_for_progress_and_checks_first_completed_cycle(tmp_path, mo
     def command(*args):
         if args[-1].endswith("/api/health"):
             return json.dumps({"ready": tick[0] > 0, "last_completed": 1 if tick[0] >= 90 else None,
-                               "status": "ready" if tick[0] > 0 else "starting", "progress": tick[0]}).encode()
-        return b"fixture" if args[0] == "curl" else b"123"
+                               "status": "ready" if tick[0] > 0 else "starting", progress_field: tick[0]}).encode()
+        return b"fixture"
 
-    monkeypatch.setattr(release, "command", command)
+    monkeypatch.setattr(release, "command", lambda *args: b"123")
+    monkeypatch.setattr(release, "request_socket", command)
     release.verify(args, tmp_path)
     assert tick[0] == 90
     tick[0] = 0
-    monkeypatch.setattr(release, "command", lambda *args: b'{"ready":true,"status":"ready","progress":1}')
+    monkeypatch.setattr(release, "request_socket", lambda *_: json.dumps(
+        {"ready": True, "status": "ready", progress_field: 1}).encode())
     with pytest.raises(RuntimeError, match="stopped reporting progress"):
         release.verify(args, tmp_path)
     assert tick[0] == 60
-    monkeypatch.setattr(release, "command", lambda *args: b'{"ready":false,"status":"ping_error"}')
+    monkeypatch.setattr(release, "request_socket", lambda *args: b'{"ready":false,"status":"ping_error"}')
     with pytest.raises(RuntimeError, match="ping_error"):
         release.verify(args, tmp_path)
 

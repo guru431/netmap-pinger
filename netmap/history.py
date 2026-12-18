@@ -5,10 +5,13 @@ import base64
 import json
 import math
 import sqlite3
-import tempfile
-from contextlib import closing
+from .timezones import zone_name
 from collections import Counter, deque
 from pathlib import Path
+
+MAX_ROWS = 10000
+MAX_BYTES = 16 * 1024 * 1024
+TOO_MANY = "Слишком много событий. Сократите период."
 
 STATES = {"up", "down", "partial", "error", "unknown", "stale", "gap", "paused", "unmonitored"}
 INACTIVE = {"paused", "unmonitored", "unknown"}
@@ -20,38 +23,70 @@ class History:
         self.conn, self.map_id = conn, map_id
 
     @classmethod
-    def read_database(cls, database, map_id, operation="query", **query):
+    def read_database(cls, database, map_id, operation="query", *, resources=None, **query):
         uri = Path(database).resolve().as_uri() + "?mode=ro"
-        with closing(sqlite3.connect(uri, uri=True)) as conn:
+        conn = sqlite3.connect(uri, uri=True, check_same_thread=False)
+        try:
             conn.row_factory = sqlite3.Row
             conn.execute("BEGIN")
             conn.create_function("casefold", 1, str.casefold, deterministic=True)
-            return getattr(cls(conn, map_id), operation)(**query)
+            history = cls(conn, map_id)
+            if "now" in query:
+                from .store import MapStore
+                store = MapStore(conn, None, map_id)
+                latest = store.latest_observation()
+                if latest is not None and latest >= query["now"]:
+                    query["now"] = math.nextafter(latest, math.inf)
+                if query.pop("open_end", False):
+                    query["until"] = query["now"]
+                if operation == "coincident":
+                    query["sites"] = {node.id: node.site for node in store.graph().nodes}
+            result = getattr(history, operation)(**query)
+            if operation == "download":
+                # The response may disconnect even before the generator's first iteration.
+                resources.callback(conn.close)
+                conn = None
+            return result
+        finally:
+            if conn is not None:
+                conn.close()
 
     def download(self, **query):
-        output = tempfile.TemporaryFile(mode="w+b")
-        try:
-            rows = self._rows(**query)
-            metadata = self._metadata(query["since"], query["until"], query["now"])
-            metadata["timezone"] = "Europe/Moscow"
-            output.write(json.dumps(metadata, ensure_ascii=False).encode()[:-1] + b',"items":[')
-            first = True
-            for item in self._items(rows, query["since"], query["until"], query["now"]):
-                if not first:
-                    output.write(b",")
-                output.write(json.dumps(item, ensure_ascii=False).encode())
-                first = False
-            output.write(b"]}")
-            output.seek(0)
-            return output
-        except BaseException:
-            output.close()
-            raise
+        rows = self._rows(**query)
+        metadata = self._metadata(query["since"], query["until"], query["now"])
+        metadata["timezone"] = zone_name()
+
+        def stream():
+            chunk = bytearray(json.dumps(metadata, ensure_ascii=False).encode()[:-1] + b',"items":[')
+            total = count = 0
+            try:
+                for item in self._items(rows, query["since"], query["until"], query["now"]):
+                    encoded = json.dumps(item, ensure_ascii=False).encode()
+                    if total + len(chunk) + len(encoded) + 32 > MAX_BYTES or count >= MAX_ROWS:
+                        raise ValueError(TOO_MANY)
+                    if count:
+                        chunk.extend(b",")
+                    chunk.extend(encoded)
+                    count += 1
+                    if len(chunk) >= 65536:
+                        yield bytes(chunk)
+                        total += len(chunk)
+                        chunk.clear()
+            except ValueError as exc:
+                if str(exc) != TOO_MANY:
+                    raise
+                yield bytes(chunk) + b'],"truncated":true}'
+            else:
+                yield bytes(chunk) + b"]}"
+
+        return stream()
 
     def coincident(self, sites, **query):
         groups = {}
         rows = self._rows(**query)
-        for item in rows:
+        for index, item in enumerate(rows):
+            if index >= MAX_ROWS:
+                raise ValueError(TOO_MANY)
             site = sites.get(item["node_id"])
             if not site or item["status"] not in ("down", "error", "gap"):
                 continue
@@ -126,6 +161,7 @@ class History:
         conn.execute("CREATE INDEX IF NOT EXISTS history_target_time ON history(map_id, target, started_at, node_id)")
         conn.execute("CREATE INDEX IF NOT EXISTS history_time ON history(map_id, started_at, id)")
         conn.execute("CREATE INDEX IF NOT EXISTS history_end ON history(map_id, ended_at)")
+        conn.execute("CREATE INDEX IF NOT EXISTS history_node_end ON history(map_id,node_id,target,ended_at,started_at)")
         conn.execute("""
             CREATE TABLE IF NOT EXISTS history_detail (
                 history_id INTEGER NOT NULL REFERENCES history(id) ON DELETE CASCADE,
@@ -220,20 +256,31 @@ class History:
         self.pause_changed(archived, ts, gap_after, "Карта в архиве")
 
     def pause_changed(self, paused, ts, gap_after, reason):
-        from .model import Graph
-        graph = self.conn.execute("SELECT body FROM topology WHERE id=?", (self.map_id,)).fetchone()
-        nodes = {node.id: node for node in Graph.model_validate_json(graph[0]).nodes}
+        from .model import stored_graph
+        if not paused:
+            graph = self.conn.execute("SELECT body FROM topology WHERE id=?", (self.map_id,)).fetchone()
+            nodes = {node.id: node for node in stored_graph(graph[0]).nodes}
         for row in self.conn.execute("SELECT * FROM history WHERE map_id=? AND ended_at IS NULL",
                                      (self.map_id,)).fetchall():
             if row["status"] == "unmonitored" or (paused and row["detail"] == reason):
                 continue
             if not paused and row["detail"] not in MAP_PAUSES.values():
                 continue
-            node = nodes.get(row["node_id"])
-            resumed = self.topology_state(node, row["target"], set()) or "unknown"
+            status = "paused" if paused else self.topology_state(nodes.get(row["node_id"]), row["target"], set()) or "unknown"
             self.record(row["node_id"], row["node_name"], row["target"],
-                        "paused" if paused else resumed, max(ts, row["last_at"]), gap_after,
+                        status, max(ts, row["last_at"]), gap_after,
                         reason if paused else "")
+
+    def prune(self, before):
+        # Keep the last site/name at the boundary, even if it is older than the retention window.
+        self.conn.execute("""DELETE FROM history WHERE id IN (SELECT id FROM history
+            WHERE map_id=? AND ended_at<? LIMIT 500)""", (self.map_id, before))
+        self.conn.execute("""DELETE FROM maintenance_windows WHERE id IN (SELECT id FROM maintenance_windows
+            WHERE map_id=? AND until<? LIMIT 500)""", (self.map_id, before))
+        self.conn.execute("""DELETE FROM node_context WHERE rowid IN (SELECT c.rowid FROM node_context c
+            WHERE c.map_id=? AND c.changed_at<? AND c.rowid<>(SELECT b.rowid FROM node_context b
+            WHERE b.map_id=c.map_id AND b.node_id=c.node_id AND b.changed_at<=?
+            ORDER BY b.changed_at DESC,b.rowid DESC LIMIT 1) LIMIT 500)""", (self.map_id, before, before))
 
     def since(self) -> float | None:
         return self.conn.execute("SELECT MIN(started_at) FROM history WHERE map_id=?", (self.map_id,)).fetchone()[0]
@@ -265,10 +312,11 @@ class History:
     def _cursor(value):
         try:
             ts, ident = json.loads(base64.urlsafe_b64decode(value + "=" * (-len(value) % 4)))
-            if not isinstance(ts, (int, float)) or not math.isfinite(ts) or not isinstance(ident, int) or ident == 0:
+            if (type(ts) not in (int, float) or not math.isfinite(ts) or abs(ts) >= 2**63
+                    or type(ident) is not int or not -(2**63) <= ident < 2**63 or ident == 0):
                 raise ValueError
             return ts, ident
-        except (ValueError, TypeError, UnicodeError) as exc:
+        except (ValueError, TypeError, UnicodeError, OverflowError) as exc:
             raise ValueError("Некорректная страница истории") from exc
 
     def _rows(self, *, since: float, until: float, now: float, stale_after: float,
@@ -304,13 +352,25 @@ class History:
             params.extend([before_ts, before_ts, before_id])
         # A stopped collector cannot append rows. Project its unobserved tail as a gap,
         # without mutating the database or claiming that the last observed state continued.
-        return self.conn.execute("""
+        index = "history_end"
+        restrict = ""
+        selected = []
+        if node_id or node_ids:
+            index = "history_node_end" if target or level == "node" else "history_node_time"
+            selected = [node_id] if node_id else node_ids
+            restrict = " AND node_id IN (" + ",".join("?" for _ in selected) + ")"
+        if target is not None or level == "node":
+            if target and not selected:
+                index = "history_target_time"
+            restrict += " AND target=?"
+            selected = [*selected, target if target is not None else ""]
+        return self.conn.execute(f"""
             WITH observations AS (
-                SELECT *, 0 AS interrupted FROM history INDEXED BY history_end
-                WHERE map_id=? AND ended_at>=? AND started_at<=?
+                SELECT *, 0 AS interrupted FROM history INDEXED BY {index}
+                WHERE map_id=? AND ended_at>=? AND started_at<=?{restrict}
                 UNION ALL
                 SELECT *, (status NOT IN ('paused','unmonitored','unknown','gap') AND last_at<?) AS interrupted
-                FROM history INDEXED BY history_open WHERE map_id=? AND ended_at IS NULL AND started_at<=?
+                FROM history INDEXED BY history_open WHERE map_id=? AND ended_at IS NULL AND started_at<=?{restrict}
             ), intervals AS (
                 SELECT id,node_id,node_name,target,status,started_at,last_at,
                        CASE WHEN interrupted THEN last_at ELSE ended_at END AS ended_at,
@@ -326,9 +386,9 @@ class History:
                         AND h.id>intervals.id ORDER BY h.id LIMIT 1
                     ) END AS next_status
             FROM intervals WHERE """ + " AND ".join(where)
-            + " ORDER BY started_at DESC,id DESC" + (" LIMIT ?" if bounded else ""),
-            [self.map_id, since, min(until, now), now - stale_after, self.map_id,
-             min(until, now), now, self.map_id, *params, *([limit + 1] if bounded else [])],
+            + " ORDER BY started_at DESC,id DESC LIMIT ?",
+            [self.map_id, since, min(until, now), *selected, now - stale_after, self.map_id,
+             min(until, now), *selected, now, self.map_id, *params, (limit if bounded else MAX_ROWS) + 1],
         )
 
     @staticmethod
@@ -356,16 +416,19 @@ class History:
             by_id[row["id"]] = item
         if by_id:
             ids = ",".join("?" for _ in by_id)
-            for ident, item in by_id.items():
-                baseline = self.conn.execute("""SELECT detail FROM history_detail
-                    WHERE history_id=? AND observed_at<=? ORDER BY observed_at DESC LIMIT 1""",
-                                             (ident, item["display_start"])).fetchone()
-                if baseline is not None:
-                    item["detail"] = baseline["detail"]
+            baseline = self.conn.execute(f"""SELECT h.id,
+                (SELECT detail FROM history_detail d WHERE d.history_id=h.id
+                 AND d.observed_at<=max(h.started_at,?) ORDER BY observed_at DESC LIMIT 1)
+                FROM history h WHERE h.id IN ({ids})""", [since, *by_id])
+            for ident, detail in baseline:
+                if detail is not None:
+                    by_id[ident]["detail"] = detail
             changes = self.conn.execute(f"""SELECT history_id, observed_at, detail FROM history_detail
                 WHERE history_id IN ({ids}) AND observed_at>? AND observed_at<? AND observed_at<=?
-                ORDER BY history_id, observed_at""", [*by_id, since, until, now])
-            for change in changes:
+                ORDER BY history_id, observed_at LIMIT 5001""", [*by_id, since, until, now])
+            for index, change in enumerate(changes):
+                if index == 5000 or len(by_id[change["history_id"]]["detail_changes"]) >= 500:
+                    raise ValueError(TOO_MANY)
                 item = by_id[change["history_id"]]
                 ts, detail = change["observed_at"], change["detail"]
                 if ts <= item["display_start"]:
@@ -397,7 +460,9 @@ class History:
             json_each(topology.body, '$.nodes') node WHERE topology.id=? AND json_extract(node.value, '$.id')=?""",
                                      (self.map_id, node_id)).fetchone()
         changes = list(self.conn.execute("""SELECT changed_at,site,added FROM node_context
-            WHERE map_id=? AND node_id=? ORDER BY changed_at,rowid""", (self.map_id, node_id)))
+            WHERE map_id=? AND node_id=? ORDER BY changed_at,rowid LIMIT 10001""", (self.map_id, node_id)))
+        if len(changes) > MAX_ROWS:
+            raise ValueError(TOO_MANY)
         # A map migrated from a schema without membership history has only its current site.
         spans = []
         legacy = False
@@ -418,6 +483,8 @@ class History:
                 stop = changes[i+1][0] if i+1 < len(changes) else end
                 if name == site and stop > max(start, left):
                     spans.append((max(start, left), min(stop, right)))
+                    if len(spans) > MAX_ROWS:
+                        raise ValueError(TOO_MANY)
         windows = []
         for left, right in sorted(spans):
             if windows and left <= windows[-1][1]:
@@ -435,7 +502,10 @@ class History:
         durations = {}
         maintenance = sum(right - left for left, right in windows)
         during_work = {}
-        for row in self._rows(since=since, until=until, now=now, node_id=node_id, **query):
+        rows = self._rows(since=since, until=until, now=now, node_id=node_id, **query)
+        for index, row in enumerate(rows):
+            if index >= MAX_ROWS:
+                raise ValueError(TOO_MANY)
             left, right = self._visible_bounds(row, since, until, now)
             if left >= right:
                 continue

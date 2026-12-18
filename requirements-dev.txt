@@ -1,7 +1,5 @@
 -r netmap/requirements.txt
-anyio
-starlette>=1.2
-httpx2
-httpx
-pytest
-pytest-timeout
+-r requirements-tools.txt
+httpx2==2.18.0
+pytest==9.2.0
+pytest-timeout==2.4.0

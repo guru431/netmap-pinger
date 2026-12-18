@@ -10,6 +10,7 @@ from anyio import CancelScope
 from starlette.responses import JSONResponse, StreamingResponse
 
 from .model import address
+from .monitor import probe_env
 
 
 def command(kind: str, target: str) -> list[str]:
@@ -32,6 +33,23 @@ class Diagnostics:
         self.spawn = spawn or asyncio.create_subprocess_exec
         self.duration = duration
         self.active = 0
+        self.owners = set()
+        self.last = {}
+
+    def acquire(self, owner, initial):
+        now = asyncio.get_running_loop().time()
+        self.last = {key: at for key, at in self.last.items() if now - at < 1}
+        if (owner in self.last or any(key == owner for key, _ in self.owners)
+                or sum(not original for _, original in self.owners) >= 2 and not initial
+                or not self.reserve()):
+            return False
+        self.owners.add((owner, initial))
+        self.last[owner] = now
+        return True
+
+    def release(self, key):
+        self.owners.discard(key)
+        self.active -= 1
 
     def reserve(self) -> bool:
         # Called on the app's event loop, before returning a streaming response.
@@ -40,8 +58,8 @@ class Diagnostics:
         self.active += 1
         return True
 
-    def response(self, kind: str, target: str):
-        return DiagnosticResponse(self, kind, target)
+    def response(self, kind: str, target: str, reservation=None):
+        return DiagnosticResponse(self, kind, target, reservation)
 
     async def stream(self, kind: str, target: str, *, release=True):
         proc = None
@@ -50,7 +68,7 @@ class Diagnostics:
             async with asyncio.timeout(self.duration):
                 proc = await self.spawn(*command(kind, target), stdout=asyncio.subprocess.PIPE,
                                         stderr=asyncio.subprocess.STDOUT,
-                                        **({"env": {**os.environ, "LC_ALL": "C"}} if os.name != "nt" else {}))
+                                        env=probe_env())
                 # Output is streamed as it arrives; the browser renders it as plain text.
                 while line := await proc.stdout.readline():
                     yield event(type="line", text=line.decode(
@@ -58,8 +76,8 @@ class Diagnostics:
                 code = await proc.wait()
                 yield event(type="done", returncode=code)
         except TimeoutError:
-            yield event(type="error", text=f"Остановлено по лимиту {self.duration} с")
-        except OSError:
+            yield event(type="error", text={"message": "Остановлено по лимиту {0} с", "params": [self.duration]})
+        except (OSError, ValueError):
             yield event(type="error", text="Не удалось запустить команду на сервере. Проверьте установку ping/traceroute/coreutils.")
         finally:
             try:
@@ -76,14 +94,15 @@ class Diagnostics:
 
 
 class DiagnosticResponse(StreamingResponse):
-    def __init__(self, runner, kind, target):
+    def __init__(self, runner, kind, target, reservation):
+        self.reservation = reservation
         self.runner = runner
         self.events = runner.stream(kind, target, release=False)
         super().__init__(self.events, media_type="application/x-ndjson",
                          headers={"X-Accel-Buffering": "no"})
 
     async def __call__(self, scope, receive, send):
-        if not self.runner.reserve():
+        if self.reservation is None and not self.runner.reserve():
             return await JSONResponse({"detail": "Уже выполняются три команды. Дождитесь завершения."},
                                       status_code=429)(scope, receive, send)
         try:
@@ -93,4 +112,4 @@ class DiagnosticResponse(StreamingResponse):
                 with CancelScope(shield=True):
                     await self.events.aclose()
             finally:
-                self.runner.active -= 1
+                self.runner.release(self.reservation)

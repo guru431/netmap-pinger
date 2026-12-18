@@ -23,6 +23,7 @@
   <script src="static/history.js" defer></script>
   <script src="static/statistics.js" defer></script>
   <script src="static/navigation.js" defer></script>
+  <script src="static/drafts.js" defer></script>
   <script src="static/access.js" defer></script>
 </head>
 <body>
@@ -124,7 +125,7 @@
     <aside class="sidebar" id="sidebar" aria-label="Список узлов" data-i18n-attrs="aria-label">
       <div class="sidebar-head"><button id="collapse-list" type="button" class="text-button" data-i18n>Свернуть список</button><label for="search" data-i18n>Найти узел</label><input id="search" type="search" placeholder="Имя или любой IP…" autocomplete="off" data-i18n-attrs="placeholder"><select id="filter" aria-label="Фильтр статуса" data-i18n-attrs="aria-label"><option value="all" data-i18n>Все состояния</option><option value="problem" data-i18n>Требуют внимания</option><option value="optional" data-i18n>Непостоянные узлы</option><option value="up" data-i18n>Доступны</option><option value="partial" data-i18n>Частично доступны</option><option value="down" data-i18n>Недоступны</option><option value="error" data-i18n>Ошибки опроса</option><option value="stale" data-i18n>Данные устарели</option><option value="paused" data-i18n>Приостановлены</option><option value="unknown" data-i18n>Ещё не проверены</option><option value="unmonitored" data-i18n>Без адресов</option></select><p id="list-count" class="muted"></p><button id="clear-filters" class="text-button" hidden data-i18n>Сбросить все фильтры</button></div>
       <div class="node-list" id="node-list"></div>
-      <footer class="sidebar-footer"><small data-i18n>JSON содержит топологию и настройки. Для копии с историей и статистикой используйте netmap.map_backup.</small><a id="map-export" href="api/export" download data-i18n>Скачать карту</a><button id="import-button" class="text-button" data-i18n>Загрузить JSON Netmap</button><input id="import-file" type="file" accept="application/json,.json" hidden></footer>
+      <footer class="sidebar-footer"><small data-i18n>JSON содержит топологию и настройки. Для копии с историей и статистикой используйте netmap.map_backup.</small><a id="map-export" hidden download data-i18n>Скачать карту</a><button id="diagram-export" class="text-button" type="button" hidden data-i18n>Скачать SVG</button><button id="site-share" class="text-button" type="button" hidden data-i18n>Ссылка на площадку</button><button id="import-button" class="text-button" data-i18n>Загрузить JSON Netmap</button><input id="import-file" type="file" accept="application/json,.json" hidden></footer>
     </aside>
     <section class="map-panel" aria-label="Карта сети" data-i18n-attrs="aria-label">
       <svg id="map" xmlns="http://www.w3.org/2000/svg" aria-label="Узлы и связи сети" role="group" data-i18n-attrs="aria-label"><g id="site-layer"></g><g id="edge-layer"></g><g id="node-layer"></g></svg>
@@ -174,12 +175,14 @@
       <div><label for="statistics-period" data-i18n>Период</label><select id="statistics-period"><option value="3h" data-i18n>3 часа</option><option value="1d" data-i18n>Сутки</option><option value="1w" data-i18n>Неделя</option><option value="1m" data-i18n>Месяц</option><option value="1y" data-i18n>Год</option></select></div>
       <div><label for="statistics-site" data-i18n>Площадка</label><select id="statistics-site"></select></div>
       <div><label for="statistics-channel" data-i18n>Канал</label><select id="statistics-channel"></select></div>
+      <div><label for="statistics-scale" data-i18n>Шкала RTT</label><select id="statistics-scale"><option value="max" data-i18n>По максимуму</option><option value="p95">P95</option><option value="log" data-i18n>Логарифмическая</option></select></div>
       <div><label for="statistics-node" data-i18n>Узел</label><select id="statistics-node"></select></div>
       <div><label for="statistics-target" data-i18n>Адрес</label><select id="statistics-target"></select></div>
       <button type="submit" data-i18n>Обновить</button>
     </form>
     <p id="statistics-status" class="muted" role="status"></p>
-    <p class="statistics-legend muted"><span data-i18n>Медиана RTT</span><span data-i18n>Диапазон мин.–макс.</span><span data-i18n>Потери ICMP</span><span data-i18n>Ошибка опроса</span><span data-i18n>Нет измерений</span> <span data-i18n>Время — МСК</span></p>
+    <p class="statistics-legend muted"><span class="median" data-i18n>Медиана RTT</span><span class="range" data-i18n>Диапазон мин.–макс.</span><span class="loss" data-i18n>Потери ICMP</span><span class="received" data-i18n>0% потерь</span><span class="error" data-i18n>Ошибка опроса</span><span class="empty" data-i18n>Нет измерений</span><span data-zone-label="Время — МСК" data-i18n>Время — МСК</span></p>
+    <p class="muted" data-i18n>Выделите период перетаскиванием или клавишами Shift + ←/→. Щелчок снимает выделение.</p>
     <div class="history-actions">
       <button id="statistics-compare" type="button" disabled data-i18n>Сравнить адреса</button>
       <span id="comparison-limit" role="status"></span>
@@ -198,6 +201,13 @@
   </dialog>
   <dialog id="audit-dialog" aria-labelledby="audit-title">
     <div class="dialog-title"><h2 id="audit-title" data-i18n>Журнал действий</h2><button type="button" data-close aria-label="Закрыть" data-i18n-attrs="aria-label">×</button></div>
+    <form id="audit-filters" class="access-row">
+      <select id="audit-action" aria-label="Действие" data-i18n-attrs="aria-label"><option value="" data-i18n>Все действия</option></select>
+      <input id="audit-actor" type="search" placeholder="Логин" aria-label="Логин" data-i18n-attrs="placeholder aria-label">
+      <input id="audit-map" type="number" min="1" placeholder="ID карты" aria-label="ID карты" data-i18n-attrs="placeholder aria-label">
+      <label class="check"><input id="audit-security" type="checkbox" checked><span data-i18n>Скрыть правки карт</span></label>
+      <button type="submit" data-i18n>Применить</button>
+    </form>
     <p id="audit-status" role="status" hidden></p>
     <ol id="audit-items"></ol><button id="audit-more" type="button" hidden data-i18n>Ещё события</button>
   </dialog>
@@ -229,8 +239,8 @@
       <div><label for="history-level" data-i18n>Показывать</label><select id="history-level"><option value="address" data-i18n>IP и DNS-имена</option><option value="node" data-i18n>Узел целиком</option></select></div>
       <div id="history-target-field"><label for="history-target" data-i18n>Адрес или имя</label><select id="history-target"></select></div>
       <div><label for="history-period" data-i18n>Период</label><select id="history-period"><option value="3600" data-i18n>1 час</option><option value="86400" data-i18n>24 часа</option><option value="604800" data-i18n>7 дней</option><option value="2592000" data-i18n>30 дней</option><option value="custom" data-i18n>Другой период</option></select></div>
-      <div class="history-date"><label for="history-from" data-i18n>Начало, МСК</label><input id="history-from" type="datetime-local" step="1" required></div>
-      <div class="history-date"><label for="history-until" data-i18n>Конец, МСК</label><input id="history-until" type="datetime-local" step="1" required></div>
+      <div class="history-date"><label for="history-from" data-zone-label="Начало, МСК" data-i18n>Начало, МСК</label><input id="history-from" type="datetime-local" step="1" required></div>
+      <div class="history-date"><label for="history-until" data-zone-label="Конец, МСК" data-i18n>Конец, МСК</label><input id="history-until" type="datetime-local" step="1" required></div>
       <label class="check"><input id="history-problems" type="checkbox" checked> <span data-i18n>Обрывы, ошибки и пропуски измерений</span></label>
       <button type="submit" id="history-refresh" class="primary" data-i18n>Показать</button>
     </form>
@@ -251,6 +261,7 @@
     </div>
     <div id="history-share-row" class="history-actions" hidden>
       <input id="history-share-url" readonly aria-label="Ссылка на историю" data-i18n-attrs="aria-label">
+      <span id="history-copy-status" role="status" hidden></span>
       <button id="copy-history-link" type="button" data-i18n>Скопировать ссылку</button>
     </div>
     <div id="history-site-results" class="access-list" hidden></div>
@@ -259,9 +270,16 @@
       <div id="maintenance-items" class="access-list"></div>
       <div id="maintenance-upcoming" class="access-list"></div>
       <form id="maintenance-form">
+        <div class="history-actions">
+          <button type="button" class="text-button" data-work="1" data-i18n>Сейчас + 1 ч</button>
+          <button type="button" class="text-button" data-work="4" data-i18n>Сейчас + 4 ч</button>
+          <button type="button" class="text-button" data-work="night" data-i18n>Ночь 02:00–06:00</button>
+          <button type="button" class="text-button" data-work="range" data-i18n>Выбранный период</button>
+        </div>
+        <p id="maintenance-hint" class="muted" role="status" hidden></p>
         <label for="maintenance-target" data-i18n>Узел или площадка</label><select id="maintenance-target" required></select>
-        <label for="maintenance-from" data-i18n>Начало, МСК</label><input id="maintenance-from" type="datetime-local" step="1" required>
-        <label for="maintenance-until" data-i18n>Конец, МСК</label><input id="maintenance-until" type="datetime-local" step="1" required>
+        <label for="maintenance-from" data-zone-label="Начало, МСК" data-i18n>Начало, МСК</label><input id="maintenance-from" type="datetime-local" step="1" required>
+        <label for="maintenance-until" data-zone-label="Конец, МСК" data-i18n>Конец, МСК</label><input id="maintenance-until" type="datetime-local" step="1" required>
         <label for="maintenance-reason" data-i18n>Причина работ</label><input id="maintenance-reason" required maxlength="500">
         <label id="maintenance-mail-row" class="check"><input id="maintenance-mail" type="checkbox"> <span data-i18n>Приостановить новые уведомления Netwatch</span></label>
         <button type="submit" data-i18n>Добавить окно работ</button>
@@ -271,8 +289,9 @@
     <p id="history-summary" class="muted" role="status" tabindex="-1"></p>
     <div id="history-coverage"></div>
     <p class="muted history-help" data-i18n>Начало и смена состояния датируются первой соответствующей проверкой. Перед пропуском измерений указано время последнего замера. Серые промежутки показывают пробелы в наблюдении.</p>
-    <svg id="history-timeline" viewBox="0 0 1000 42" preserveAspectRatio="none" role="img" aria-label="Шкала доступности за выбранный период" hidden data-i18n-attrs="aria-label"></svg>
-    <div class="history-table-wrap"><table class="history-table"><thead><tr><th data-i18n>Узел</th><th data-i18n>IP / имя</th><th data-i18n>Состояние</th><th data-i18n>Начало, МСК</th><th data-i18n>Конец, МСК</th><th data-i18n>Полная длительность</th></tr></thead><tbody id="history-rows"></tbody></table></div>
+    <svg id="history-timeline" viewBox="0 0 1000 42" preserveAspectRatio="none" role="group" aria-label="Шкала доступности за выбранный период" hidden data-i18n-attrs="aria-label"></svg>
+    <div id="history-ticks" class="muted"></div><p id="timeline-status" role="status" hidden></p>
+    <div class="history-table-wrap"><table class="history-table"><thead><tr><th data-i18n>Узел</th><th data-i18n>IP / имя</th><th data-i18n>Состояние</th><th data-zone-label="Начало, МСК" data-i18n>Начало, МСК</th><th data-zone-label="Конец, МСК" data-i18n>Конец, МСК</th><th data-i18n>Полная длительность</th></tr></thead><tbody id="history-rows"></tbody></table></div>
     <p id="history-empty" class="muted" hidden></p><button id="history-more" hidden data-i18n>Ещё события</button>
   </dialog>
   <dialog id="node-dialog" aria-labelledby="node-dialog-title"><form id="node-form">
@@ -326,6 +345,8 @@
         </div>
       </fieldset>
       <h3 data-i18n>Вид на этом устройстве</h3>
+      <label for="interface-zone" data-i18n>Часовой пояс</label>
+      <select id="interface-zone"><option value="server" data-i18n>Как на сервере</option><option value="local" data-i18n>Как в браузере</option></select>
       <label for="interface-language" data-i18n>Язык интерфейса / Language</label>
       <select id="interface-language" autocomplete="off">
         <option value="ru" lang="ru">Русский</option><option value="en" lang="en">English</option>
@@ -346,7 +367,7 @@
       <p class="muted" data-i18n>Мониторинг работает постоянно, даже когда браузер закрыт. При большом количестве адресов цикл может длиться дольше заданного периода.</p>
       <div data-netwatch-settings><h3>Netwatch</h3>
       <label for="settings-netwatch-recipient" data-i18n>Почта для уведомлений</label><input id="settings-netwatch-recipient" type="email" maxlength="254">
-      <label for="settings-netwatch-minutes" data-i18n>Задержка уведомления об обрыве, минут</label><input id="settings-netwatch-minutes" type="number" min="1" step="1" required>
+      <label for="settings-netwatch-minutes" data-i18n>Задержка уведомления об обрыве, минут</label><input id="settings-netwatch-minutes" type="number" min="1" max="525600" step="1" required>
       <p id="mail-setup" class="muted" hidden></p><p id="mail-warning" role="status" hidden></p>
       <button id="mail-log" type="button" class="text-button" data-i18n>Журнал доставки</button>
       <button id="netwatch-test" type="button" data-i18n>Отправить пробное письмо</button><p id="netwatch-test-status" role="status" hidden></p></div>
@@ -360,6 +381,7 @@
       <div class="account-bar">
         <strong id="account-username"></strong>
         <button type="button" id="account-password" class="text-button" data-i18n>Сменить пароль</button>
+        <button type="button" id="revoke-others" class="text-button" data-i18n>Завершить остальные сеансы</button>
         <button type="button" id="logout-button" class="text-button" data-i18n>Выйти</button>
       </div>
       <p id="account-error" class="access-error" role="alert" hidden></p>
@@ -452,7 +474,7 @@
       <p id="import-quota" class="muted" hidden></p>
       <div id="import-changes"></div>
       <p id="import-error" class="access-error" role="alert"></p>
-      <div class="dialog-actions"><a id="import-export" href="api/export" download data-i18n>Скачать текущую карту</a><button type="button" data-close data-i18n>Отмена</button><button id="apply-import" type="submit" class="primary" data-i18n>Заменить карту</button></div>
+      <div class="dialog-actions"><a id="import-export" hidden download data-i18n>Скачать текущую карту</a><button type="button" data-close data-i18n>Отмена</button><button id="apply-import" type="submit" class="primary" data-i18n>Заменить карту</button></div>
     </form>
   </dialog>
 </body>

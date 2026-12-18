@@ -5,19 +5,51 @@ let historyIncidentNodes=[];
 let historySearch=0,searchPage=null,historyStatus=null,historyDisplay=null;
 let historyContext=0,maintenanceRequest=0,historyExactWindow=null;
 const allIncidentNodes=':incident';
-const historyDate=new Intl.DateTimeFormat(uiLocale,{timeZone:'Europe/Moscow',year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit'});
-function historyTime(ts){return historyDate.format(new Date(ts*1000));}
+const dateFormats=new Map();
+const localZone=Intl.DateTimeFormat().resolvedOptions().timeZone;
+function displayZone(){
+  return document.documentElement.dataset.zone==='local'?localZone:state?.timezone||'Europe/Moscow';
+}
+function dateFormat(options,zone=displayZone(),locale=uiLocale){
+  const key=JSON.stringify([zone,locale,options]);
+  if(!dateFormats.has(key))dateFormats.set(key,new Intl.DateTimeFormat(locale,{timeZone:zone,...options}));
+  return dateFormats.get(key);
+}
+const dateFields={year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit',hourCycle:'h23'};
+function historyTime(ts,zone=displayZone()){return dateFormat(dateFields,zone).format(new Date(ts*1000));}
+function zonedInput(ts,seconds=false){
+  const fields=Object.fromEntries(dateFormat(dateFields,displayZone(),'en-GB').formatToParts(ts*1000).map(p=>[p.type,p.value]));
+  return fields.year.padStart(4,'0')+'-'+fields.month+'-'+fields.day+'T'+fields.hour+':'+fields.minute+(seconds?':'+fields.second:'');
+}
+function inputTime(value){
+  if(!value)return NaN;
+  const wall=Date.parse(value+'Z')/1000;
+  if(!Number.isFinite(wall))return NaN;
+  // Try both sides of any DST change. Reject missing times and choose the first repeated time.
+  const possible=[];
+  for(const sample of [wall-86400,wall,wall+86400]){
+    const offset=Date.parse(zonedInput(sample,true)+'Z')/1000-Math.floor(sample);
+    const instant=wall-offset;
+    if(zonedInput(instant,true)===new Date(wall*1000).toISOString().slice(0,19))possible.push(instant);
+  }
+  return possible.length?Math.min(...possible):NaN;
+}
+let lastZone;
+function updateZoneLabels(){
+  if(lastZone===displayZone())return;
+  lastZone=displayZone();
+  for(const element of document.querySelectorAll('[data-zone-label]'))element.textContent=tr(element.dataset.zoneLabel);
+}
 function historyDuration(seconds){
   let s=Math.max(0,Math.floor(seconds));const days=Math.floor(s/86400);s%=86400;const hours=Math.floor(s/3600);s%=3600;const minutes=Math.floor(s/60);s%=60;
   return [days?tr("{0} д", days):'',hours?tr("{0} ч", hours):'',minutes?tr("{0} мин", minutes):'',s||(!days&&!hours&&!minutes)?tr("{0} с", s):''].filter(Boolean).join(' ');
 }
-function moscowInput(ts,seconds=false){return new Date((ts+10800)*1000).toISOString().slice(0,seconds?19:16);}
 function historyPeriod(){
   if($('history-period').value==='custom')return;
   const end=state?.server_time??Date.now()/1000;
   historyExactWindow={since:end-Number($('history-period').value),until:end};
-  $('history-from').value=moscowInput(historyExactWindow.since,true);
-  $('history-until').value=moscowInput(end,true);
+  $('history-from').value=zonedInput(historyExactWindow.since,true);
+  $('history-until').value=zonedInput(end,true);
 }
 function historyTargets(selectedTarget=''){
   const node=graph?.nodes.find(n=>n.id===$('history-node').value);
@@ -40,7 +72,7 @@ function openHistory(nodeId='',target=null,context=null){
   $('history-period').value=target?'3600':'86400';historyTargets(target||'');historyPeriod();
   if(context){
     historyExactWindow={since:context.since,until:context.until};
-    $('history-period').value='custom';$('history-from').value=moscowInput(context.since,true);$('history-until').value=moscowInput(context.until,true);
+    $('history-period').value='custom';$('history-from').value=zonedInput(context.since,true);$('history-until').value=zonedInput(context.until,true);
     if(historyIncidentNodes.length){
       const members=historyIncidentNodes.map(id=>{
         const node=graph.nodes.find(item=>item.id===id);
@@ -54,6 +86,7 @@ function openHistory(nodeId='',target=null,context=null){
     $('history-level').value=context.level??'address';historyTargets(target||'');
     $('history-problems').checked=!!context.problems;
   }
+  notice('history-copy-status');
   $('history-search-form').reset();$('history-search-results').replaceChildren();$('history-search-more').hidden=true;
   notice('history-search-status');
   if(!$('history-dialog').open)$('history-dialog').showModal();loadHistory();
@@ -81,22 +114,29 @@ function drawHistory(){
 function drawHistoryTimeline(){
   const timeline=$('history-timeline');
   const oneEntity=!!$('history-node').value&&$('history-node').value!==allIncidentNodes&&($('history-level').value==='node'||!!$('history-target').value);
+  const ticks=$('history-ticks');ticks.replaceChildren();
+  notice('timeline-status');
   timeline.toggleAttribute('hidden',!oneEntity||!historyWindow);timeline.replaceChildren();if(timeline.hasAttribute('hidden'))return;
   const [start,until]=historyWindow,end=Math.min(until,historyDisplay?.server_time??until);
   if(end<=start){timeline.setAttribute('hidden','');return;}
   const items=historyDisplay?.timeline?.map(([display_start,display_end,status,id])=>
     ({display_start,display_end,status,id,display_duration:display_end-display_start}))??historyItems;
-  for(const item of [...items].reverse()){
+  for(const ts of [start,(start+end)/2,end])ticks.append(html('span','',historyTime(ts)));
+  const priority={up:0,paused:1,unmonitored:1,unknown:1,gap:2,stale:3,partial:4,error:5,down:6};
+  function bounds(left,right){
+    const width=Math.min(1000,Math.max(1,1000*(right-left)/(end-start)));
+    return {width,x:Math.max(0,Math.min(1000-width,1000*(left-start)/(end-start)))};
+  }
+  for(const item of [...items].reverse().sort((a,b)=>(priority[a.status]??1)-(priority[b.status]??1))){
     const left=item.display_start,right=item.display_end;if(right<left)continue;
-    const rect=elem('rect',{x:1000*(left-start)/(end-start),y:0,width:Math.max(.7,1000*(right-left)/(end-start)),height:42,fill:colors[item.status]||colors.unknown,tabindex:0,role:'button','aria-label':`${labels[item.status]}, ${historyTime(left)}`});
+    const rect=elem('rect',{...bounds(left,right),y:0,height:42,fill:colors[item.status]||colors.unknown,tabindex:0,role:'button','aria-label':`${labels[item.status]}, ${historyTime(left)}`});
     rect.append(elem('title',{},tr("{0}\n{1} — {2}\nВ выбранном окне: {3}", labels[item.status], historyTime(left), historyTime(right), historyDuration(item.display_duration))));
-    const focus=()=>{const row=$(`history-event-${item.id}`);row?.scrollIntoView({block:'nearest'});row?.focus({preventScroll:true});};
-    rect.addEventListener('click',focus);rect.addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();focus();}});timeline.append(rect);
+    const focus=()=>{const row=$(`history-event-${item.id}`);notice('timeline-status',row?'':tr("Событие скрыто фильтром или находится на другой странице."));row?.scrollIntoView({block:'nearest'});row?.focus({preventScroll:true});};
+    rect.addEventListener('click',focus);rect.addEventListener('keydown',e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();focus();}});timeline.append(rect);
   }
   for(const [left,right] of historyDisplay?.work_spans||[]){
     if(left>=right)continue;
-    const rect=elem('rect',{x:1000*(left-start)/(end-start),y:34,
-      width:Math.max(.7,1000*(right-left)/(end-start)),height:8,fill:'var(--focus)',tabindex:0,
+    const rect=elem('rect',{...bounds(left,right),y:34,height:8,fill:'var(--focus)',role:'note',
       'aria-label':tr("Плановые работы")});
     rect.append(elem('title',{},historyTime(left)+' → '+historyTime(right)));timeline.append(rect);
   }
@@ -121,8 +161,8 @@ async function loadHistory(more=false){
       query=new URLSearchParams(historyPage);
       query.set('cursor',historyCursor);
     }else{
-      const since=historyExactWindow?.since??Date.parse($('history-from').value+'+03:00')/1000;
-      const until=historyExactWindow?.until??Date.parse($('history-until').value+'+03:00')/1000;
+      const since=historyExactWindow?.since??inputTime($('history-from').value);
+      const until=historyExactWindow?.until??inputTime($('history-until').value);
       if(!Number.isFinite(since)||!Number.isFinite(until)||since>=until)throw new Error(tr("Укажите корректный период истории"));
       query=new URLSearchParams({since:String(since),until:String(until),level:$('history-level').value,problems:String($('history-problems').checked)});
       if($('history-node').value===allIncidentNodes)for(const id of historyIncidentNodes)query.append('node_ids',id);
@@ -197,8 +237,8 @@ async function searchHistory(more=false){
         historyTargets(item.target);
         $('history-problems').checked=false;
         $('history-period').value='custom';
-        $('history-from').value=moscowInput(Math.floor(item.started_at)-1,true);
-        $('history-until').value=moscowInput(Math.ceil(item.ended_at??server_time)+1,true);
+        $('history-from').value=zonedInput(Math.floor(item.started_at)-1,true);
+        $('history-until').value=zonedInput(Math.ceil(item.ended_at??server_time)+1,true);
         loadHistory();$('history-summary').focus();
       });
       return button;
@@ -240,10 +280,15 @@ function shareURL(query){
   return url.href;
 }
 async function copyLink(link){
-  try{await navigator.clipboard.writeText(link);toast(tr("Ссылка скопирована"));}
+  try{
+    await navigator.clipboard.writeText(link);
+    if($('history-dialog').open)notice('history-copy-status',tr("Ссылка скопирована"));
+    else toast(tr("Ссылка скопирована"));
+  }
   catch{window.prompt(tr("Скопируйте ссылку"),link);}
 }
 $('history-share').addEventListener('click',()=>{
+  notice('history-copy-status');
   const data=new URLSearchParams(historyPage);
   data.set('history','1');
   $('history-share-url').value=shareURL(data);
@@ -258,7 +303,16 @@ function openSharedLink(){
   sharedLinkOpened=true;
   const query=new URLSearchParams(location.search),node=query.get('node_id')||'';
   if(node&&!/^[a-zA-Z0-9_-]{1,100}$/.test(node))return;
+  const viewMode=query.get('view'),site=query.get('site');
+  if(viewMode==='diagram'||viewMode==='classic'){
+    switchMapView(viewMode==='diagram');
+    if(diagramView&&site!==null&&site.length<=100){
+      const group=diagramSites.find(group=>group.name===site);
+      if(group)focusDiagramSite(group);
+    }
+  }
   if(query.get('history')==='1'){
+    if(!query.get('since')?.trim()||!query.get('until')?.trim())return;
     const since=Number(query.get('since')),until=Number(query.get('until'));
     if(!Number.isFinite(since)||!Number.isFinite(until)||since>=until||Math.max(Math.abs(since),Math.abs(until))>8.63e12)return;
     const level=query.get('level')==='node'?'node':'address';
@@ -301,10 +355,42 @@ $('history-sites').addEventListener('click',async()=>{
   }catch(error){if(context===historyContext)result.textContent=error.message;}
 });
 
-let workContext=null;
+let workContext=null,workItems=[],workGeneration;
+function maintenanceOptions(method,body,epoch=workGeneration){
+  const options=body?jsonOptions(method,body):{method,headers:{}};
+  if(epoch)options.headers['X-Netmap-Generation']=epoch;
+  return options;
+}
+function workHint(){
+  const target=$('maintenance-target').value;
+  const [since,until]=['from','until'].map(k=>inputTime($('maintenance-'+k).value));
+  const parts=[];
+  if(since<until){
+    if(displayZone()!==localZone)parts.push(localZone+' · '+historyTime(since,localZone)+' → '+historyTime(until,localZone));
+    if(workItems.some(w=>target===(w.node_id?'node:'+w.node_id:'site:'+w.site)&&since<w.until&&until>w.since))
+      parts.push(tr("Период пересекается с другими работами."));
+  }
+  notice('maintenance-hint',parts.join(' · '));
+}
+$('maintenance-form').addEventListener('input',workHint);
+for(const button of document.querySelectorAll('[data-work]'))button.onclick=()=>{
+  const preset=button.dataset.work,now=Math.floor(state.server_time);
+  let start=now,end=start+Number(preset)*3600;
+  if(preset==='range')[start,end]=historyWindow;
+  if(preset==='night'){
+    const day=zonedInput(now).slice(0,10);
+    for(let i=0;i<3;i++){
+      const label=new Date(Date.parse(day+'T00:00Z')+86400000*i).toISOString().slice(0,10);
+      start=inputTime(label+'T02:00');end=inputTime(label+'T06:00');
+      if(start>now&&end>start)break;
+    }
+  }
+  $('maintenance-from').value=zonedInput(start,true);$('maintenance-until').value=zonedInput(end,true);
+  workHint();
+};
 function workButton(){
   const form=$('maintenance-form'), option=$('maintenance-target').selectedOptions[0];
-  form.querySelector('button').textContent=$('maintenance-mail').checked&&option
+  form.querySelector('[type=submit]').textContent=$('maintenance-mail').checked&&option?.value
     ?tr("Добавить работы и приостановить письма для {0}",option.textContent):tr("Добавить окно работ");
 }
 $('maintenance-form').addEventListener('change',workButton);
@@ -333,11 +419,12 @@ async function loadMaintenance(refreshCoverage=false,savedId=null){
   if(selection&&Array.from(target.options).some(option=>option.value===selection))target.value=selection;
   workButton();
   try{
-    const [{items},coverage]=await Promise.all([
+    const [{items,generation,server_time},coverage]=await Promise.all([
       api('api/maintenance?'+new URLSearchParams({since,until,upcoming:true})),
       refreshCoverage&&historyDisplay?.summary?api('api/history?'+historyPage):null
     ]);
     if(!isCurrent())return;
+    workItems=items;workGeneration=generation;workHint();
     form.hidden=!canEditMap();
     if(coverage){historyDisplay=coverage;drawHistoryCoverage(coverage.summary);drawHistoryTimeline();}
     const future=$('maintenance-upcoming'),list=$('maintenance-items');
@@ -353,8 +440,10 @@ async function loadMaintenance(refreshCoverage=false,savedId=null){
         const toggle=html('button','text-button',window.suppress_mail?tr("Возобновить уведомления"):tr("Приостановить уведомления"));
         toggle.onclick=async()=>{
           if(!isCurrent())return;
-          try{await api('api/maintenance/'+window.id+'/mail',jsonOptions('PUT',{suppress_mail:!window.suppress_mail,version:window.version}));if(isCurrent())await loadMaintenance();}
+          toggle.disabled=true;notice('maintenance-status');
+          try{await api('api/maintenance/'+window.id+'/mail',maintenanceOptions('PUT',{suppress_mail:!window.suppress_mail,version:window.version},generation));if(isCurrent())await loadMaintenance();}
           catch(error){if(isCurrent()){notice('maintenance-status',error.message);if(error.status===409)await loadMaintenance();}}
+          finally{toggle.disabled=false;}
         };
         row.append(toggle);
       }
@@ -362,12 +451,14 @@ async function loadMaintenance(refreshCoverage=false,savedId=null){
         const remove=html('button','text-button',tr("Удалить окно работ"));
         remove.onclick=async()=>{
           if(!isCurrent()||!confirm(tr("Удалить это окно плановых работ?")))return;
-          try{await api('api/maintenance/'+window.id+'?'+new URLSearchParams({version:window.version}),{method:'DELETE'});if(isCurrent())await loadMaintenance(true);}
+          remove.disabled=true;notice('maintenance-status');
+          try{await api('api/maintenance/'+window.id+'?'+new URLSearchParams({version:window.version}),maintenanceOptions('DELETE',null,generation));if(isCurrent())await loadMaintenance(true);}
           catch(error){if(isCurrent()){notice('maintenance-status',error.message);if(error.status===409)await loadMaintenance();}}
+          finally{remove.disabled=false;}
         };
         row.append(remove);
       }
-      if(window.since>=historyDisplay.server_time){
+      if(window.since>=(server_time??historyDisplay.server_time)){
         if(!future.children.length)future.append(html('h4','',tr("Предстоящие работы")));
         future.append(row);
       }else list.append(row);
@@ -380,15 +471,18 @@ function bindMaintenanceForm(){
   $('maintenance-form').addEventListener('submit',async event=>{
     event.preventDefault();
     const [kind,...value]=$('maintenance-target').value.split(':');
-    const body={since:Date.parse($('maintenance-from').value+'+03:00')/1000,
-      until:Date.parse($('maintenance-until').value+'+03:00')/1000,
+    const body={since:inputTime($('maintenance-from').value),
+      until:inputTime($('maintenance-until').value),
       reason:$('maintenance-reason').value,suppress_mail:!$('maintenance-mail-row').hidden&&$('maintenance-mail').checked};
     body[kind==='node'?'node_id':'site']=value.join(':');
-    const context=historyContext,button=event.currentTarget.querySelector('button');button.disabled=true;
+    if(!(body.since<body.until)){notice('maintenance-status',tr("Укажите корректный период работ"));return;}
+    const snapshot=JSON.stringify(formValues(event.target));
+    const context=historyContext,button=event.currentTarget.querySelector('[type=submit]');button.disabled=true;
     try{
-      const {id}=await api('api/maintenance',jsonOptions('POST',body));
+      const {id}=await api('api/maintenance',maintenanceOptions('POST',body));
+      if(JSON.stringify(formValues(event.target))===snapshot){event.target.reset();workContext=null;workButton();workHint();}
       if(context!==historyContext)return;
-      event.target.reset();workContext=null;notice('maintenance-status',tr("Окно работ сохранено"));await loadMaintenance(true,id);
+      notice('maintenance-status',tr("Окно работ сохранено"));await loadMaintenance(true,id);
     }catch(error){if(context===historyContext)notice('maintenance-status',error.message);}
     finally{button.disabled=false;}
   });

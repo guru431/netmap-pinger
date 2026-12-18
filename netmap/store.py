@@ -4,13 +4,37 @@ from __future__ import annotations
 import os
 import sqlite3
 import time
-from contextlib import closing
+from contextlib import closing, contextmanager, nullcontext
 from pathlib import Path
 
 from .history import History
-from .model import Graph, address_bindings
+from .model import Graph, address_bindings, stored_graph
 from .netwatch import Netwatch
 from .statistics import DAY, ProbeStatistics
+
+
+SCHEMA_VERSION = 2  # v1 core schema, v2 account tables and personal map usage.
+
+
+@contextmanager
+def writer_lock(path):
+    if str(path) == ":memory:":
+        yield
+        return
+    lock = Path(str(Path(path).resolve()) + ".lock")
+    lock.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with lock.open("a+b") as handle:
+        try:
+            if os.name == "nt":
+                import msvcrt
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            raise RuntimeError("База занята другим процессом Netmap") from exc
+        yield
 
 
 class Conflict(Exception):
@@ -26,18 +50,22 @@ class MapStore:
 
     def graph(self) -> Graph:
         row = self.conn.execute("SELECT revision, body FROM topology WHERE id=?", (self.map_id,)).fetchone()
-        graph = Graph.model_validate_json(row["body"])
+        graph = stored_graph(row["body"])
         graph.revision = row["revision"]
         return graph
 
     def revision(self) -> int:
         return self.conn.execute("SELECT revision FROM topology WHERE id=?", (self.map_id,)).fetchone()[0]
 
-    def save(self, graph: Graph, *, gap_after=None, observed_at=None, audit=None, snapshot=False) -> Graph:
-        previous = self.graph()
+    def save(self, graph: Graph, *, gap_after=None, observed_at=None, audit=None, snapshot=False, pause=None) -> Graph:
         updated = graph.model_copy(update={"revision": graph.revision + 1})
         now = self.clock() if observed_at is None else observed_at
         with self.conn:
+            if not self.conn.in_transaction:
+                self.conn.execute("BEGIN IMMEDIATE")
+            previous = self.graph()
+            if previous.revision != graph.revision:
+                raise Conflict("Карта изменена в другом окне. Обновите страницу и повторите правку.")
             changed = self.conn.execute(
                 "UPDATE topology SET revision=?, body=? WHERE id=? AND revision=?",
                 (updated.revision, updated.model_dump_json(), self.map_id, graph.revision),
@@ -53,6 +81,9 @@ class MapStore:
             if gap_after is None:
                 gap_after = previous.settings.interval * 3
             self.history.topology_changed(previous, graph, now, gap_after)
+            if pause:
+                from .history import MAP_PAUSES
+                self.history.pause_changed(True, now, gap_after, MAP_PAUSES[pause])
             if previous.settings.interval != graph.settings.interval:
                 self.conn.execute("DELETE FROM probes WHERE map_id=? AND checked_at<?",
                                   (self.map_id, now - gap_after))
@@ -69,6 +100,17 @@ class MapStore:
                 "SELECT target FROM probes WHERE map_id=?", (self.map_id,))
                         if row[0] not in targets]
             self.conn.executemany("DELETE FROM probes WHERE map_id=? AND target=?", obsolete)
+            if self.conn.execute("SELECT 1 FROM sqlite_schema WHERE name='personal_usage'").fetchone():
+                owner = self.conn.execute("SELECT owner_id FROM map_owners WHERE map_id=?", (self.map_id,)).fetchone()
+                if owner:
+                    from .accounts import Accounts
+                    accounts = Accounts(self.conn, initialize=False)
+                    prior = self.conn.execute("""SELECT SUM(bytes) FROM personal_usage JOIN map_owners USING(map_id)
+                        WHERE owner_id=?""", (owner[0],)).fetchone()[0]
+                    before = accounts.monitor_maps()
+                    accounts.update_usage(self.map_id, updated)
+                    accounts.check_storage(owner[0], previous=prior or 0)
+                    accounts.sync_pauses(before, lambda mid: (now, gap_after))
             if audit is not None:
                 audit()
         return updated
@@ -116,7 +158,7 @@ class MapStore:
                rtt_ms: float | None, detail: str = "", *, nodes=None, gap_after=45):
         if nodes is None:
             nodes = [node for node in self.graph().nodes if node.enabled and target in node.addresses]
-        with self.conn:
+        with nullcontext() if self.conn.in_transaction else self.conn:
             # Topology edits and pauses clear live probes but preserve the daily aggregates.
             saved = self.conn.execute("""INSERT INTO probes
                 SELECT :map_id, :target, :status, :checked_at, :rtt_ms, :detail
@@ -136,9 +178,13 @@ class MapStore:
                         WHERE map_id=? AND node_id=? AND target=?""", (checked_at, self.map_id, node.id, target))
                     self.history.record(node.id, node.name, target, status, checked_at, gap_after, detail)
 
+            return bool(saved)
+
     def node_results(self, nodes, statuses, checked_at: float, gap_after: float, *,
                      netwatch_minutes: int | None = None, watch_nodes=None, observation_times=None, clock_error=False):
         with self.conn:
+            if self.netwatch:
+                self.netwatch.grouping = {}
             for node in nodes:
                 status = statuses[node.id]
                 wall, tick = observation_times[node.id] if observation_times is not None else (checked_at, None)
@@ -148,6 +194,9 @@ class MapStore:
                     self.netwatch.observe(node, status, wall, gap_after,
                                           threshold_minutes=netwatch_minutes, tick=tick,
                                           suppress_mail=self.mail_suppressed(node, wall), clock_error=clock_error)
+
+            if self.netwatch:
+                self.netwatch.group_notifications()
 
     def mail_suppressed_until(self, node, wall):
         windows = self.conn.execute("""SELECT since,until FROM maintenance_windows
@@ -172,7 +221,8 @@ class MapStore:
             SELECT MAX(checked_at) AS ts FROM probes WHERE map_id=?
             UNION ALL SELECT MAX(started_at) FROM history WHERE map_id=?
             UNION ALL SELECT MAX(last_at) FROM history WHERE map_id=? AND ended_at IS NULL
-        )""", (self.map_id, self.map_id, self.map_id)).fetchone()[0]
+            UNION ALL SELECT MAX(last_at) FROM probe_statistics WHERE map_id=? AND resolution=86400
+        )""", (self.map_id,) * 4).fetchone()[0]
 
 
 class Store(MapStore):
@@ -194,11 +244,18 @@ class Store(MapStore):
             conn.execute("PRAGMA foreign_keys=ON")
             with conn:
                 conn.execute("BEGIN IMMEDIATE")
+                version = conn.execute("PRAGMA user_version").fetchone()[0]
+                if version > SCHEMA_VERSION:
+                    raise RuntimeError("Неподдерживаемая версия базы Netmap")
                 self._schema(conn)
                 History.initialize(conn, clock)
                 ProbeStatistics.initialize(conn)
                 netwatch = Netwatch(conn, clock=clock)
+                if version == 0:
+                    conn.execute("PRAGMA user_version=1")
             super().__init__(conn, clock, 1, netwatch)
+            self.next_optimize = 0
+            self.optimize()
         except BaseException:
             conn.close()
             raise
@@ -270,5 +327,32 @@ class Store(MapStore):
             conn.execute("BEGIN")
             return read(MapStore(conn, time.time, map_id))
 
+    def sizes(self):
+        if self.path == ":memory:":
+            return {"database": 0, "wal": 0}
+        def size(suffix):
+            try:
+                return Path(self.path + suffix).stat().st_size
+            except FileNotFoundError:
+                return 0
+        return {"database": size(""), "wal": size("-wal")}
+
+    def optimize(self):
+        now = self.clock()
+        if now < self.next_optimize:
+            return
+        self.next_optimize = now + DAY
+        self.conn.execute("PRAGMA optimize")
+        if self.sizes()["wal"] > 64 * 1024 * 1024:
+            timeout = self.conn.execute("PRAGMA busy_timeout").fetchone()[0]
+            try:
+                self.conn.execute("PRAGMA busy_timeout=25")
+                self.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+            finally:
+                self.conn.execute(f"PRAGMA busy_timeout={timeout}")
+
     def close(self):
-        self.conn.close()
+        try:
+            self.conn.execute("PRAGMA optimize")
+        finally:
+            self.conn.close()
