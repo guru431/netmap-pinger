@@ -150,13 +150,15 @@ def test_grouped_mail_and_permanent_refusal_do_not_starve_queue():
             sent.append([row[0] for row in messages])
             if len(sent) == 1:
                 raise netwatch.DeliveryError("SMTPDataError", 554, 1)
+            # A transport can fail during shutdown after acknowledging the whole batch.
+            raise netwatch.DeliveryError("SMTPServerDisconnected", None, len(messages))
 
         async def empty():
             db.netwatch.stop()
 
         db.netwatch.queued.wait = empty
         asyncio.run(db.netwatch.deliver(send, lambda: "fixture@example.org", batch=True))
-        assert sent[1] == [row[0] for row in queued[2:]]
+        assert sent == [[row[0] for row in queued], [row[0] for row in queued[2:]]]
         assert db.netwatch.health(400)["queued"] == 0
         events = db.netwatch.delivery_events(400)
         assert sum(row["failure"] == "SMTPDataError 554" for row in events) == 1

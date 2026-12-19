@@ -257,8 +257,11 @@ class History:
 
     def pause_changed(self, paused, ts, gap_after, reason):
         from .model import stored_graph
+        nodes = {}
         if not paused:
             graph = self.conn.execute("SELECT body FROM topology WHERE id=?", (self.map_id,)).fetchone()
+            if graph is None:
+                raise ValueError("Map does not exist")
             nodes = {node.id: node for node in stored_graph(graph[0]).nodes}
         for row in self.conn.execute("SELECT * FROM history WHERE map_id=? AND ended_at IS NULL",
                                      (self.map_id,)).fetchall():
@@ -325,7 +328,7 @@ class History:
               status=None, bounded=False):
         if not all(math.isfinite(v) for v in (since, until, now)) or since >= until:
             raise ValueError("Начало периода должно быть раньше конца")
-        where = ["((started_at < ? AND COALESCE(ended_at,?) > ?) OR "
+        where = ["((started_at < ? AND COALESCE(ended_at,?) > max(started_at,?)) OR "
                  "(last_at=started_at AND COALESCE(ended_at,?)=started_at AND started_at BETWEEN ? AND ? "
                  "AND started_at<? AND status IN ('up','down','partial','error')))"]
         params = [min(until, now), now, since, now, since, now, until]

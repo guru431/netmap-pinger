@@ -27,7 +27,7 @@ async function liveCheck(chromium){
     await page.locator('#login-username').fill('fixture');
     await page.locator('#login-password').fill('synthetic-browser-only');
     await page.locator('#login-form button[type=submit]').click();
-    await page.locator('.map-node').waitFor();
+    await page.locator('.map-node[data-id="test"]').waitFor();
     const response=await page.evaluate(async()=>{
       const {revision,generation,state_version}=state;
       const data=await api('api/state?'+new URLSearchParams({revision,generation,state_version}));
@@ -36,8 +36,19 @@ async function liveCheck(chromium){
         output:$('diagnostic-output').textContent.trim()};
     });
     assert.deepEqual(response,{id:1,unchanged:true,output:'synthetic reply'});
+    await page.locator('#diagnostic-dialog [data-close]').first().click();
+    await page.evaluate(()=>openNode('aliases'));
+    const address=page.locator('.address-input').first();
+    const badge=page.locator('.editor-address-state').first();
+    for(const value of ['2001:0DB8:0:0:0:0:0:1','ПРИМЕР.РФ.','straße.example']){
+      await address.fill('2001:db8::2');
+      assert.ok(await badge.evaluate(el=>el.classList.contains('unknown')));
+      await address.fill(value);
+      await page.waitForFunction(()=>document.querySelector('.editor-address-state').classList.contains('paused'));
+      assert.equal(await address.inputValue(),value);
+    }
     assert.deepEqual(errors,[]);
-    console.log('Loopback FastAPI login, conditional state and NDJSON OK');
+    console.log('Loopback FastAPI login, conditional state, NDJSON and address normalization OK');
   }finally{
     await browser?.close();
     lines.close();

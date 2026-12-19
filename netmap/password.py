@@ -10,6 +10,7 @@ from threading import Lock
 class PasswordFile:
     def __init__(self, path: Path):
         self.path = path
+        self.htpasswd = shutil.which("htpasswd")
         self.lock = Lock()
 
     def change(self, current: bytes, replacement: bytes) -> bool:
@@ -38,8 +39,10 @@ class PasswordFile:
             return True
 
     def _htpasswd(self, flags, path, password, *options):
+        if self.htpasswd is None:
+            raise FileNotFoundError("htpasswd was not found on the service PATH")
         return subprocess.run(
-            ["/usr/bin/htpasswd", flags, *options, str(path), "admin"], input=password + b"\n",
+            [self.htpasswd, flags, *options, str(path), "admin"], input=password + b"\n",
             capture_output=True, timeout=3,
             env={"LC_ALL": "C", "TMPDIR": str(self.path.parent)},
         )

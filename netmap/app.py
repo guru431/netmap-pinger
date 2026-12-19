@@ -525,6 +525,9 @@ def create_app(db_path=DEFAULT_DB, *, monitoring=True, probe=None, body_limit=MA
         try:
             changed = await asyncio.to_thread(password_file.change, current, replacement)
         except (OSError, subprocess.SubprocessError):
+            if password_file.htpasswd is None:
+                LOG.error("htpasswd was not found on the service PATH")
+                raise HTTPException(503, "Для смены пароля на сервере требуется htpasswd") from None
             LOG.error("Could not update the Netmap password file")
             raise HTTPException(503, "Не удалось сохранить пароль. Повторите попытку позже") from None
         if not changed:
@@ -822,7 +825,8 @@ def create_app(db_path=DEFAULT_DB, *, monitoring=True, probe=None, body_limit=MA
     @app.get("/api/map/versions")
     async def topology_versions(scope=Depends(editable_map)):
         monitor, _, _ = scope
-        rows = monitor.store.conn.execute("""SELECT id, revision, created_at, json_extract(body, '$.name') AS name
+        rows = monitor.store.conn.execute("""SELECT id, revision, created_at,
+            CASE WHEN json_valid(body) THEN json_extract(body, '$.name') END AS name
             FROM topology_backups WHERE map_id=? ORDER BY id DESC""", (monitor.store.map_id,))
         return {"versions": [dict(row) for row in rows]}
 
@@ -835,7 +839,10 @@ def create_app(db_path=DEFAULT_DB, *, monitoring=True, probe=None, body_limit=MA
                                          (version_id, entry["id"])).fetchone()
         if row is None:
             raise HTTPException(404, "Версия карты не найдена")
-        prior = stored_graph(row["body"])
+        try:
+            prior = stored_graph(row["body"])
+        except ValueError:
+            raise HTTPException(422, "Не удалось прочитать сохранённую версию карты") from None
         current = monitor.store.graph()
         prior.revision = current.revision
         prior.settings = current.settings

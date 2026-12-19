@@ -221,18 +221,32 @@ def stored_graph(body):
         return Graph.model_validate_json(body)
     except ValidationError:
         data = json.loads(body)
-        for obj in [data, *data.get("nodes", []), *data.get("edges", []), data.get("settings", {})]:
+        if not isinstance(data, dict):
+            raise
+        nodes, edges, settings = data.get("nodes", []), data.get("edges", []), data.get("settings", {})
+        notes = data.get("import_notes", [])
+        if not (isinstance(nodes, list) and isinstance(edges, list) and isinstance(notes, list)
+                and all(isinstance(s, str) for s in notes)):
+            raise
+        for obj in [data, *nodes, *edges, settings]:
+            if not isinstance(obj, dict):
+                raise
             for key, value in obj.items():
                 if isinstance(value, str):
                     obj[key] = (MULTILINE_CONTROL if key == "notes" else CONTROL).sub(" ", value)
-        for node in data.get("nodes", []):
-            node["addresses"] = [a for a in node.get("addresses", []) if "%" not in a]
+        for node in nodes:
+            addresses = node.get("addresses", [])
+            if not isinstance(addresses, list) or not all(isinstance(a, str) for a in addresses):
+                raise
+            node["addresses"] = [a for a in addresses if "%" not in a]
             for field in ("address_comments", "address_channels"):
-                node[field] = {a: MULTILINE_CONTROL.sub(" ", v) for a, v in node.get(field, {}).items() if "%" not in a}
-        settings = data.get("settings", {})
+                values = node.get(field, {})
+                if not isinstance(values, dict) or not all(isinstance(v, str) for v in values.values()):
+                    raise
+                node[field] = {a: MULTILINE_CONTROL.sub(" ", v) for a, v in values.items() if "%" not in a}
         if isinstance(settings.get("netwatch_minutes"), int):
             settings["netwatch_minutes"] = min(525600, settings["netwatch_minutes"])
-        data["import_notes"] = [CONTROL.sub(" ", s) for s in data.get("import_notes", [])]
+        data["import_notes"] = [CONTROL.sub(" ", s) for s in notes]
         return Graph.model_validate(data)
 
 

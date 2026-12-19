@@ -11,7 +11,7 @@ from pydantic import ValidationError
 from netmap import netwatch
 from netmap.app import create_app
 from netmap.import_friendly import convert
-from netmap.model import Edge, Graph, Node, Settings
+from netmap.model import Edge, Graph, Node, Settings, stored_graph
 from netmap.monitor import Monitor, node_status, ping
 from netmap.password import PasswordFile
 from netmap.store import Conflict, Store
@@ -49,6 +49,17 @@ def topology(addresses=None):
                              addresses=addresses if addresses is not None else ["192.0.2.1", "server.example"])])
 
 
+def test_legacy_repair_preserves_validation_errors_for_invalid_shapes():
+    for body in ('[]', '{"nodes":null}', '{"edges":[42]}', '{"nodes":[{"addresses":[1]}]}',
+                 '{"settings":[]}', '{"nodes":[{"address_comments":false}]}', '{"import_notes":{}}'):
+        with pytest.raises(ValidationError):
+            stored_graph(body)
+    repaired = stored_graph(r'{"nodes":[{"id":"a","name":"A\u0000B","x":0,"y":0,'
+                            r'"addresses":["fe80::1%eth0","192.0.2.1"]}],"settings":{"netwatch_minutes":999999}}')
+    assert repaired.nodes[0].name == "A B" and repaired.nodes[0].addresses == ["192.0.2.1"]
+    assert repaired.settings.netwatch_minutes == 525600
+
+
 def test_password_change_requires_https_origin_and_current_password(tmp_path, monkeypatch):
     path = tmp_path / 'netmap.htpasswd'
     monkeypatch.setenv('NETMAP_PASSWORD_FILE', str(path))
@@ -81,6 +92,30 @@ def test_password_change_requires_https_origin_and_current_password(tmp_path, mo
         assert wrong.status_code == 400
         assert client.post('/api/password', headers=headers, json=body).json() == {'changed': True}
         assert calls == [(b'wrong', b'new-test-password'), (b'old-test-password', b'new-test-password')]
+
+
+def test_htpasswd_uses_service_path_without_passing_environment(tmp_path, monkeypatch):
+    executable = str(tmp_path / "apache" / "htpasswd")
+    monkeypatch.setattr("shutil.which", lambda name: executable if name == "htpasswd" else None)
+    store = PasswordFile(tmp_path / "passwords")
+    monkeypatch.setattr("shutil.which", lambda name: None)
+    calls = []
+
+    def run(args, **kwargs):
+        calls.append(args)
+        assert kwargs["env"] == {"LC_ALL": "C", "TMPDIR": str(tmp_path)}
+        return subprocess.CompletedProcess(args, 3, stderr=b"password verification failed")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    assert not store.change(b"old", b"new")
+    assert calls == [[executable, "-vi", str(store.path), "admin"]]
+    with pytest.raises(FileNotFoundError, match="htpasswd"):
+        PasswordFile(store.path).change(b"old", b"new")
+    monkeypatch.setenv("NETMAP_PASSWORD_FILE", str(store.path))
+    with TestClient(create_app(tmp_path / "test.db", monitoring=False), base_url="https://testserver") as client:
+        response = client.post("/api/password", headers={"X-Netmap-Request": "1", "Origin": "https://testserver"},
+                               json={"current": "old-password", "replacement": "new-password"})
+        assert response.status_code == 503 and "htpasswd" in response.json()["detail"]
 
 
 def test_password_replacement_preserves_file_if_hashing_fails(tmp_path, monkeypatch):

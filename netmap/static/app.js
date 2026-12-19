@@ -888,12 +888,38 @@ async function refreshLoop() {
   if(!passwordChanged)setTimeout(refreshLoop,2000);
 }
 
+const editorTargets=new WeakMap();
+function editorTarget(input,samples){
+  const value=input.value.trim();
+  const previous=editorTargets.get(input);
+  if(previous){
+    if(previous.value===value)return previous.target;
+    clearTimeout(previous.timer);
+    editorTargets.delete(input);
+  }
+  if(!value.includes(':')&&!/[^\x00-\x7f]/.test(value))return value.toLowerCase().replace(/\.+$/,'');
+  if(!samples.size||samples.has(value))return value;
+  // Use the same IPv6 and IDNA rules as saving. Never show a previous address's result while typing.
+  const lookup={value};
+  editorTargets.set(input,lookup);
+  lookup.timer=setTimeout(async()=>{
+    if(!input.isConnected||!$('node-dialog').open)return;
+    try{
+      const {rows}=await api('api/map/addresses',jsonOptions('POST',[value]));
+      lookup.target=rows[0].target;
+    }catch{
+      if(editorTargets.get(input)===lookup)editorTargets.delete(input);
+      return;
+    }
+    if(input.isConnected&&editorTargets.get(input)===lookup)updateEditorAddressStates();
+  },250);
+}
 function updateEditorAddressStates() {
   const dialog=$('node-dialog');if(!dialog.open)return;
   const samples=new Map((own(state?.nodes,dialog.dataset.id)?.addresses||[]).map(sample=>[sample.target,sample]));
   const shortLabels={unknown:tr("Нет данных"),stale:tr("Устарело"),paused:tr("Пауза"),error:tr("Ошибка")};
   for(const row of $('node-addresses').children){
-    const target=row.querySelector('.address-input').value.trim().toLowerCase().replace(/\.$/,'');
+    const target=editorTarget(row.querySelector('.address-input'),samples);
     const sample=samples.get(target)||{status:'unknown'};
     const status=!online&&['up','partial','down'].includes(sample.status)?'stale':sample.status;
     const visual=displayStatus({allow_offline:$('node-allow-offline').checked},status);
@@ -1128,14 +1154,14 @@ async function runDiagnostic(node,target,kind) {
   output.textContent='';$('diagnostic-status').textContent=tr("Запуск…");$('diagnostic-stop').disabled=false;
   if(!dialog.open)dialog.showModal();
   const timer=setTimeout(()=>{controller.abort();if(diagnosticController===controller)$('diagnostic-status').textContent=tr("Превышено время ожидания ответа сервера");},65000);
-  let reader;
+  let reader,finished=false;
   try{
     const response=await fetch(mapEndpoint('api/diagnostics'),{method:'POST',headers:{'X-Netmap-Request':'1','Content-Type':'application/json'},
       body:JSON.stringify({node_id:node.id,target,command:kind}),signal:controller.signal});
     if(!response.ok){if(response.status===401)handleSessionError(response);let data;try{data=await response.json();}catch{}throw new Error(typeof data?.detail==='string'?serverMessage(data.detail):tr("Не удалось запустить команду (HTTP {0})", response.status));}
-    reader=response.body.getReader();const decoder=new TextDecoder();let pending='',finished=false;
+    reader=response.body.getReader();const decoder=new TextDecoder();let pending='';
     function consume(line){
-      if(controller.signal.aborted||diagnosticController!==controller)return;
+      if(finished||controller.signal.aborted||diagnosticController!==controller)return;
       if(!line.trim())return;const message=JSON.parse(line);
       if(message.type==='line'){
         const follow=output.scrollHeight-output.scrollTop-output.clientHeight<40;
@@ -1151,14 +1177,15 @@ async function runDiagnostic(node,target,kind) {
           (old&&old!==message.target?tr("Сейчас {0}, в последнем опросе {1} в {2} МСК",message.target,old,historyTime(sample.checked_at)):message.target);
       }
     }
-    while(true){
+    while(!finished){
       const {value,done}=await reader.read();pending+=decoder.decode(value||new Uint8Array(),{stream:!done});
       const lines=pending.split('\n');pending=lines.pop();for(const line of lines)consume(line);
       if(done){if(pending)consume(pending);break;}
     }
-    if(!finished)throw new Error(tr("Связь прервалась до завершения команды"));
-  }catch(error){if(!controller.signal.aborted)$('diagnostic-status').textContent=error.message;}
-  finally{
+  }catch(error){
+    if(!reader&&!controller.signal.aborted)$('diagnostic-status').textContent=error.message;
+  }finally{
+    if(reader&&!finished&&!controller.signal.aborted)$('diagnostic-status').textContent=tr("Связь прервалась до завершения команды");
     clearTimeout(timer);if(reader)await reader.cancel().catch(()=>{});
     if(diagnosticController===controller){diagnosticController=null;$('diagnostic-stop').disabled=true;}
   }
@@ -1851,7 +1878,7 @@ $('topology-versions').addEventListener('toggle',async()=>{
     const {versions}=await api('api/map/versions',{signal:loader.signal});
     if(!loader.isCurrent()||!panel.open)return;
     $('topology-version-list').replaceChildren(...versions.map(version=>{
-      const button=html('button','text-button',tr("{0} · ревизия {1} · {2} МСК",version.name,version.revision,historyTime(version.created_at)));
+      const button=html('button','text-button',tr("{0} · ревизия {1} · {2} МСК",version.name||tr("Карта сети"),version.revision,historyTime(version.created_at)));
       button.type='button';
       button.onclick=async()=>{
         if(previewing||!loader.isCurrent())return;

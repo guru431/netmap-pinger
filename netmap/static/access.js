@@ -147,7 +147,7 @@ bindAccessForm('login-form','login-error',async()=>{
 const accessLabel=level=>level==='edit'?tr('Редактирование'):tr('Просмотр');
 
 const mapsLoader=createDialogLoader($('maps-dialog'));
-async function loadMaps(){
+async function loadMaps(focusMap=null){
   const {signal,isCurrent}=mapsLoader();
   const data=await api('api/maps',{signal}).catch(error=>{if(isCurrent())throw error;});
   if(!isCurrent())return;
@@ -171,8 +171,7 @@ async function loadMaps(){
         archive.disabled=true;notice('maps-error');
         try{
           await api(`api/maps/${map.id}/archive`,jsonOptions('PUT',{archived:!map.archived}));
-          await loadMaps();
-          $('available-maps').querySelector(`[data-map-archive="${map.id}"]`)?.focus();
+          await loadMaps(map.id);
           if(map.id===activeMapId)await refresh();
         }catch(error){notice('maps-error',error.message);}
         finally{archive.disabled=false;}
@@ -189,6 +188,11 @@ async function loadMaps(){
     }
     return row;
   }));
+  if(focusMap!==null){
+    const list=$('available-maps'),archive=list.querySelector(`[data-map-archive="${focusMap}"]`);
+    const target=archive?.disabled?archive.parentElement.querySelector('button'):archive;
+    (target||list.querySelector('button:enabled')||$('new-map-name')).focus();
+  }
 }
 
 async function openMaps(){

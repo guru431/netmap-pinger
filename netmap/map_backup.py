@@ -39,6 +39,8 @@ def select(conn, table, columns):
 
 
 def export_backup(database, map_id, output, *, clock=time.time):
+    if not output.parent.is_dir():
+        raise NotADirectoryError(f"Expected an existing backup directory at {output.parent}")
     if output.exists():
         raise FileExistsError(output)
     with closing(read_only(database)) as source, tempfile.TemporaryDirectory(dir=output.parent) as scratch:

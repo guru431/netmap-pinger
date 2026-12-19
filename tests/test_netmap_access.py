@@ -6,9 +6,15 @@ import sqlite3
 from types import SimpleNamespace
 
 import bcrypt
-import httpx2 as httpx
 from fastapi.testclient import TestClient
 import pytest
+
+try:
+    import httpx2 as httpx
+except ModuleNotFoundError as exc:
+    if exc.name != "httpx2":
+        raise
+    import httpx  # Older Starlette test environments.
 
 from netmap import access, accounts
 from netmap.app import create_app, main
@@ -160,6 +166,17 @@ def test_login_session_boundary_and_password_changes(managed_db, monkeypatch):
         assert client.get("/api/state", headers=current).status_code == 401
 
 
+def test_damaged_password_record_rejects_login(managed_db):
+    with closing(Store(managed_db)) as store, store.conn:
+        store.conn.execute("UPDATE users SET password_hash='damaged' WHERE username='admin'")
+    with TestClient(create_app(managed_db, monitoring=False), base_url="https://testserver") as client:
+        body = {"username": "admin", "password": PASSWORD}
+        assert client.post("/api/login", headers=REQUEST, json=body).status_code == 401
+    for bad in ("0$" + "00" * 48, "99999999999$" + "00" * 48, "1$not-hex",
+                "1$" + "00" * 16 + "я" * 64, b"damaged"):
+        assert not accounts.verify_password(b"test", bad)
+
+
 def test_account_mode_denies_access_before_admin_provisioning(tmp_path, monkeypatch):
     monkeypatch.setenv("NETMAP_ACCOUNTS", "1")
     with TestClient(create_app(tmp_path / "fresh.sqlite", monitoring=False)) as client:
@@ -295,6 +312,7 @@ def test_probe_policy_checks_resolved_target_and_mail_test_uses_no_queue(managed
                            json={"target": "service.example"}).json()["status"] == "denied"
         assert client.post("/api/diagnostics", headers=admin, json={
             "node_id": "same-id", "target": "service.example", "command": "ping"}).status_code == 403
+        assert client.app.state.diagnostics.active == 0 and not client.app.state.diagnostics.owners
         assert client.get("/api/operations", headers=viewer).json()["mail"] is None
         assert client.post("/api/netwatch/test", headers=viewer).status_code == 403
         monkeypatch.setattr(client.app.state, "mailer", lambda *args, **kwargs: sent.append((args, kwargs)))
@@ -499,6 +517,8 @@ def test_session_limits_revocation_and_audit_filters(managed_db):
         assert store.conn.execute("SELECT max(last_seen_at) FROM sessions").fetchone()[0] == NOW + 900
     with TestClient(create_app(managed_db, monitoring=False), base_url="https://testserver") as client:
         first, admin = sign_in(client, "admin"), sign_in(client, "admin")
+        assert client.post("/api/account/revoke", headers=REQUEST).status_code == 401
+        assert client.get("/api/state", headers=first).status_code == 200
         assert client.post("/api/account/revoke", headers=admin).status_code == 200
         assert client.get("/api/state", headers=first).status_code == 401
         uid = create_user(client, admin, "guest")
@@ -713,6 +733,11 @@ def test_previous_topology_is_retained_and_previewed_without_old_settings(manage
         assert client.get(endpoint, params={"map_id": other}, headers=admin).status_code == 404
         assert client.post("/api/map/preview", params={"map_id": 1, "import_revision": previous["revision"]},
                            headers=admin, json=previous).json()["nodes"]["added"][0]["id"] == "same-id"
+        for damaged in ("[]", "{"):
+            with closing(sqlite3.connect(managed_db)) as conn, conn:
+                conn.execute("UPDATE topology_backups SET body=? WHERE id=?", (damaged, version["id"]))
+            assert client.get("/api/map/versions?map_id=1", headers=admin).status_code == 200
+            assert client.get(endpoint, params={"map_id": 1}, headers=admin).status_code == 422
 
 
 def test_archive_and_resume_preserve_planned_pause_in_history(managed_db):

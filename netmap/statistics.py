@@ -139,15 +139,15 @@ class ProbeStatistics:
                               ((self.map_id, node, target) for node, target in before - after))
         added = after - before
         for node, target in added:
-            self.conn.execute("DELETE FROM released_bindings WHERE map_id=? AND target=? AND node_id<>?",
-                              (self.map_id, target, node))
-        for node, target in added:
             prior = self.conn.execute("DELETE FROM released_bindings WHERE map_id=? AND target=? AND node_id=? "
                                       "RETURNING bound_at", (self.map_id, target, node)).fetchone()
             # Empty targets have no earlier buckets to omit. Keep the start of a reassigned address.
             existing = self.has_statistics(target)
             self.conn.execute("INSERT INTO probe_bindings VALUES (?,?,?,?)",
                               (self.map_id, node, target, prior[0] if prior else now if existing else 0))
+        # A single undo can restore several owners of the same address.
+        self.conn.executemany("DELETE FROM released_bindings WHERE map_id=? AND target=?",
+                              {(self.map_id, target) for _, target in added})
 
     def has_statistics(self, target):
         return self.conn.execute("SELECT 1 FROM probe_statistics WHERE map_id=? AND target=? LIMIT 1",

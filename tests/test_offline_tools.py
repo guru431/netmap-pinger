@@ -34,6 +34,15 @@ def test_partial_dns_and_contested_entries_are_not_attributed():
     assert not any(n.site for n in result.nodes)
 
 
+def test_invalid_inventory_site_is_reported_instead_of_becoming_a_label():
+    graph = Graph(nodes=[node("edge", "192.0.2.1")])
+    network = {"routers": {"edge": {"ip": "192.0.2.1", "site": {"name": "Office"}}}}
+    result, report = enrich.prepare(graph, network, ["labels", "comments"], {}, {})
+    assert result.nodes[0].site == ""
+    assert [(r["step"], r["kind"], r["reason"]) for r in report["addresses"][0]["review"]] == [
+        ("labels", "site_conflicts", "invalid_site"), ("comments", "site_conflicts", "invalid_site")]
+
+
 def test_enrichment_reports_shared_addresses_and_ambiguous_probes():
     network = {"routers": {"a": {"ip": "192.0.2.1", "alt_ip": "192.0.2.3"},
                            "b": {"ip": "192.0.2.2", "alt_ip": "192.0.2.3"}}}
@@ -113,6 +122,11 @@ def test_backup_cli_and_restore_lock(tmp_path, monkeypatch, capsys):
         store.save(Graph(nodes=[node("a", "192.0.2.1")]))
         store.result("192.0.2.1", "up", 100, 1)
     monkeypatch.setenv("NETMAP_DB", str(database))
+    missing = tmp_path / "absent"
+    monkeypatch.setattr("sys.argv", ["backup", "export", "--map-id", "1", "--output", str(missing / "copy.db")])
+    with pytest.raises(SystemExit):
+        map_backup.main()
+    assert f"Expected an existing backup directory at {missing}" in capsys.readouterr().err
     monkeypatch.setattr("sys.argv", ["backup", "export", "--map-id", "1", "--output", str(archive)])
     monkeypatch.setattr(map_backup, "export_backup", partial(map_backup.export_backup, clock=lambda: 200))
     map_backup.main()

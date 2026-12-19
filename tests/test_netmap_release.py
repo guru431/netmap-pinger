@@ -86,6 +86,25 @@ def test_failed_release_checks_rollback_and_preserves_writes(deployment, monkeyp
     assert json.loads(report.read_text())["result"] == "rolled_back"
 
 
+def test_backup_failure_restarts_previous_release_and_clears_guard(deployment, monkeypatch):
+    args, current, previous, _ = deployment
+    events = []
+    monkeypatch.setattr(release, "preflight", lambda *args: {"before": "old", "after": "old"})
+    monkeypatch.setattr(release, "command", lambda _, action, *units: events.append((action, current.resolve())))
+    monkeypatch.setattr(release, "verify", lambda args, path: events.append(("verify", path)))
+
+    def failed_backup(*args):
+        raise OSError("no space")
+
+    monkeypatch.setattr(release, "backup_database", failed_backup)
+    with pytest.raises(OSError, match="no space"):
+        release.deploy(args)
+    assert events[-2:] == [("start", previous), ("verify", previous)]
+    assert not Path(str(args.database) + ".deploying").exists()
+    report, = args.backup_dir.glob("*.json")
+    assert json.loads(report.read_text())["result"] == "rolled_back"
+
+
 def test_dependency_failure_does_not_stop_service(deployment, monkeypatch):
     args, current, previous, _ = deployment
     def missing_dependency(*args):

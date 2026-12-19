@@ -375,16 +375,18 @@ function workHint(){
 $('maintenance-form').addEventListener('input',workHint);
 for(const button of document.querySelectorAll('[data-work]'))button.onclick=()=>{
   const preset=button.dataset.work,now=Math.floor(state.server_time);
-  let start=now,end=start+Number(preset)*3600;
-  if(preset==='range')[start,end]=historyWindow;
-  if(preset==='night'){
+  let start=now,end;
+  if(preset==='range'){
+    if(!historyWindow)return;
+    [start,end]=historyWindow;
+  }else if(preset==='night'){
     const day=zonedInput(now).slice(0,10);
     for(let i=0;i<3;i++){
       const label=new Date(Date.parse(day+'T00:00Z')+86400000*i).toISOString().slice(0,10);
       start=inputTime(label+'T02:00');end=inputTime(label+'T06:00');
       if(start>now&&end>start)break;
     }
-  }
+  }else end=start+Number(preset)*3600;
   $('maintenance-from').value=zonedInput(start,true);$('maintenance-until').value=zonedInput(end,true);
   workHint();
 };

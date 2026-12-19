@@ -6,7 +6,8 @@ import ipaddress
 import re
 
 from .enrichment_files import run_cli
-from .inventory import explicit_site, ip_value, match_nodes, names, provider_address, records, target_sites, valid_sites
+from .inventory import (declared_site, explicit_site, ip_value, match_nodes, names, provider_address,
+                        records, target_sites, valid_sites)
 from .model import Graph, address
 
 GROUPS = {"Sites": "sites-vpn", "VPN-OVPN": "openvpn", "VPN-WG-My": "wg-my",
@@ -69,7 +70,7 @@ def annotate(graph: Graph, network: dict, targets: dict[str, set[str]], groups=G
         device = matches.get(node.id)
         entry = network[device["section"]][device["key"]] if device else {}
         primary = node.addresses[0] if node.addresses else None
-        declared = node.site or (str(entry["site"]).strip() if entry.get("site") is not None else "")
+        declared = declared_site(node, entry, report["site_conflicts"])
         inferred = target_sites(primary, sites) if primary else []
         site = (explicit_site(declared, sites) if declared else
                 inferred[0] if len(inferred) == 1 else None)

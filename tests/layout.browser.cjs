@@ -127,6 +127,12 @@ async function check(browserType, mobile=false) {
         maps.push(map);
         return route.fulfill({status:201,json:{id:map.id}});
       }
+      if(name==='/api/maps/3/archive'){
+        assert.deepEqual(route.request().postDataJSON(),{archived:true});
+        maps[2].archived=true;
+        quota.archived_targets[3]=quota.target_limit+1;
+        return route.fulfill({json:{archived:true}});
+      }
       if(name==='/api/admin/directory')return route.fulfill({json:directory});
       if(name==='/api/admin/probe-maps')return route.fulfill({json:{maps:maps.map(map=>({...map,owner:null}))}});
       if(['/api/admin/maps/2/probe-policy','/api/admin/personal-probe-policy'].includes(name)){
@@ -208,6 +214,8 @@ async function check(browserType, mobile=false) {
         if(diagnosticCalls===3)return route.fulfill({contentType:'application/x-ndjson',
           body:[{type:'start',target:'192.0.2.1',command:'ping'},{type:'line',text:'Reply from 192.0.2.1'},
             {type:'done',returncode:0}].map(event=>JSON.stringify(event)+'\n').join('')});
+        if(diagnosticCalls===4)return route.fulfill({contentType:'application/x-ndjson',
+          body:'{"type":"line","text":"First reply"}\n{"type":"do'});
         const detail=diagnosticCalls===2?'Diagnostic unavailable (test)':'Адрес не найден у выбранного узла';
         return route.fulfill({status:503,json:{detail}});
       }
@@ -485,6 +493,9 @@ async function check(browserType, mobile=false) {
     await page.evaluate(()=>runDiagnostic(graph.nodes[0],'192.0.2.1','ping'));
     assert.equal(await page.locator('#diagnostic-status').textContent(),'Команда завершена');
     assert.match(await page.locator('#diagnostic-output').textContent(),/Reply from 192\.0\.2\.1/);
+    await page.evaluate(()=>runDiagnostic(graph.nodes[0],'192.0.2.1','ping'));
+    assert.equal(await page.locator('#diagnostic-status').textContent(),'Связь прервалась до завершения команды');
+    assert.equal(await page.locator('#diagnostic-output').textContent(),'First reply\n');
     await page.locator('#diagnostic-dialog [data-close]').first().click();
     await page.locator('#diagnostic-dialog').waitFor({state:'hidden'});
     if(await page.locator('#edit-tools').isHidden())await page.locator('#edit-tools-toggle').click();
@@ -723,6 +734,14 @@ async function check(browserType, mobile=false) {
     const minutes=page.getByLabel('Задержка уведомления об обрыве, минут');
     assert.equal(await recipient.inputValue(),'alerts@example.org');
     assert.equal(await minutes.inputValue(),'10');
+    for(const field of [minutes,page.locator('#settings-interval'),page.locator('#settings-timeout')]){
+      const original=await field.inputValue();
+      await field.fill('');
+      assert.ok(await field.evaluate(input=>input.validity.valueMissing&&!input.form.checkValidity()));
+      await field.fill(original);
+    }
+    assert.ok(await page.evaluate(()=>[...Object.keys(edgeValues()),...Object.keys(settingsValues())]
+      .every(id=>$(id)?.form===$(id.startsWith('edge-')?'edge-form':'settings-form'))));
     await page.locator('#netwatch-test').click();
     await page.locator('#netwatch-test-status').getByText('Пробное письмо отправлено').waitFor();
     await page.locator('#operations-button').click();
@@ -1012,6 +1031,9 @@ async function check(browserType, mobile=false) {
     assert.equal(maps[2].personal,true);
     await page.locator('#maps-button').click();
     assert.equal(await mapsDialog.getByRole('button',{name:'Доступ к текущей карте'}).count(),0);
+    await mapsDialog.locator('[data-map-archive="3"]').click();
+    await mapsDialog.getByRole('button',{name:/Вернуть из архива/,disabled:true}).waitFor();
+    assert.ok(await mapsDialog.evaluate(dialog=>dialog.contains(document.activeElement)));
     await mapsDialog.locator('[data-close]').click();
 
     await page.evaluate(()=>{
@@ -1036,8 +1058,9 @@ async function check(browserType, mobile=false) {
     assert.equal(await settings.getByRole('button',{name:/^(Пользователи|Группы)$/}).count(),0);
     await settings.getByRole('button',{name:'Аккаунт',exact:true}).click();
     await settings.getByText('fixture-viewer').waitFor();
-    await settings.getByRole('button',{name:'Сменить пароль'}).waitFor();
-    await settings.locator('[data-close]').first().click();
+    await settings.getByRole('button',{name:'Сменить пароль'}).click();
+    assert.equal(await page.locator('#password-username').inputValue(),'fixture-viewer');
+    await page.locator('#password-cancel').click();
     await page.locator('#maps-button').click();
     assert.equal(await mapsDialog.getByRole('button',{name:'Доступ к текущей карте'}).count(),0);
     await mapsDialog.getByRole('button',{name:'Создать карту'}).waitFor();
@@ -1231,6 +1254,9 @@ async function check(browserType, mobile=false) {
         await page.locator('#maintenance-panel summary').click();
         await page.locator('#maintenance-target').waitFor();
         assert.equal(await page.locator('#maintenance-target').inputValue(),'node:a');
+        await page.locator('[data-work="range"]').click();
+        assert.ok(await page.evaluate(()=>['from','until'].every((name,index)=>
+          $('maintenance-'+name).value===zonedInput(historyWindow[index],true))));
         await page.locator('#maintenance-from').fill('1970-01-01T03:02');
         await page.locator('#maintenance-until').fill('1970-01-01T03:03');
         await page.locator('#maintenance-reason').fill('Future work');

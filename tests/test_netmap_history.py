@@ -27,6 +27,21 @@ def query(store, **over):
     return store.history.query(**({"since": 90, "until": 400, "now": 170, "stale_after": 45} | over))
 
 
+def test_only_measurements_can_be_point_events_inside_a_window():
+    with closing(Store(":memory:")) as store:
+        for status in ("down", "paused", "unknown", "gap", "stale", "up"):
+            store.history.record("host", "Server", "192.0.2.1", status, 100, 45)
+        for since in (90, 100):
+            items = query(store, since=since, now=170)["items"]
+            assert [(r["status"], r["duration"]) for r in items] == [("up", 0), ("down", 0), ("gap", 70)]
+
+
+def test_resume_requires_existing_topology():
+    with closing(Store(":memory:")) as store:
+        with pytest.raises(ValueError, match="Map does not exist"):
+            History(store.conn, 42).archive_changed(False, 100, 45)
+
+
 def test_transitions_record_outage_boundaries_and_compress_unchanged_samples():
     store = Store(":memory:")
     try:

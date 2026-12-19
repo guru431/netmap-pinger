@@ -4,7 +4,7 @@ from __future__ import annotations
 import ipaddress
 
 from .enrichment_files import run_cli
-from .inventory import (IP_FIELDS, explicit_site, interface_retired, ip_value, match_nodes, names, valid_sites,
+from .inventory import (IP_FIELDS, declared_site, explicit_site, interface_retired, ip_value, match_nodes, names, valid_sites,
                         provider_address, records, target_sites, values)
 from .model import Graph
 
@@ -90,7 +90,7 @@ def annotate(graph: Graph, network: dict) -> tuple[Graph, dict]:
     for node in updated.nodes:
         record = matches.get(node.id)
         entry = network[record["section"]][record["key"]] if record else {}
-        declared = node.site or (str(entry["site"]).strip() if entry.get("site") is not None else "")
+        declared = declared_site(node, entry, conflicts)
         site = explicit_site(declared, sites)
         for target in node.addresses:
             inferred = target_sites(target, sites)

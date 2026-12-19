@@ -117,6 +117,14 @@ def identity(record):
     return f"{record['section']}/{record['key']}"
 
 
+def declared_site(node, entry, conflicts):
+    value = entry.get("site", "")
+    if not isinstance(value, str):
+        conflicts.append({"node_id": node.id, "reason": "invalid_site", "review_required": True})
+        return node.site
+    return node.site or value.strip()
+
+
 def explicit_site(label, sites):
     matches = [site for site in sites if site.casefold() == label.strip().casefold()]
     return matches[0] if len(matches) == 1 else None

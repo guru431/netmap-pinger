@@ -277,17 +277,20 @@ def test_windows_resolver_holds_slot_until_system_call_finishes(monkeypatch):
     asyncio.run(scenario())
 
 
-def test_cancel_before_first_diagnostic_body_releases_slot():
+@pytest.mark.parametrize("reservation", [None, (1, True)])
+def test_cancel_before_first_diagnostic_body_releases_slot(reservation):
     async def scenario():
         runner = Diagnostics()
-        response = runner.response("ping", "192.0.2.1")
+        if reservation:
+            assert runner.acquire(*reservation)
+        response = runner.response("ping", "192.0.2.1", reservation)
         scope = {"type": "http", "asgi": {"spec_version": "2.4"}}
         async def send(event):
             assert event["type"] == "http.response.start" and runner.active == 1
             raise asyncio.CancelledError
         with pytest.raises(asyncio.CancelledError):
             await response(scope, None, send)
-        assert runner.active == 0
+        assert runner.active == 0 and not runner.owners
     asyncio.run(scenario())
 
 
@@ -440,6 +443,22 @@ def test_reassigned_address_discards_mixed_bucket_without_deleting_address_measu
         assert item["binding_since"] == 150
         assert item["summary"]["received"] == 1
         assert store.statistics.series(new.addresses[0], 0, 330, 300)["summary"]["received"] == 3
+
+
+def test_restoring_shared_target_keeps_each_nodes_measurement_boundary():
+    with closing(Store(":memory:", clock=lambda: 100)) as store:
+        a, b, c = host("a"), host("b"), host("c")
+        target = a.addresses[0]
+        graph = store.save(Graph(nodes=[a]))
+        store.result(target, "up", 100, 1)
+        graph.nodes.append(b)
+        graph = store.save(graph, observed_at=300)
+        store.result(target, "up", 310, 2)
+        empty = store.save(Graph(revision=graph.revision), observed_at=400)
+        graph = store.save(Graph(revision=empty.revision, nodes=[a, b, c]), observed_at=500)
+        items = store.statistics.query(graph, period="3h", now=510)["items"]
+        assert [(i["node_id"], i["binding_since"], i["summary"]["received"]) for i in items] == [
+            ("a", None, 2), ("b", 300, 1), ("c", 500, 0)]
 
 
 def test_maintenance_holds_mail_and_backwards_wall_time_does_not_hold_threshold():

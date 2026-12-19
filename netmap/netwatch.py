@@ -300,7 +300,10 @@ class Netwatch:
                         await asyncio.to_thread(send, *messages[0], recipient=recipient)
                 except OSError as exc:
                     accepted = getattr(exc, "accepted", 0)
-                    failure = rows[accepted], exc
+                    if type(accepted) is not int or not 0 <= accepted <= len(rows):
+                        accepted = 0
+                    if accepted < len(rows):
+                        failure = rows[accepted], exc
                 acknowledged = [m[0] for m in messages[:accepted]]
                 if acknowledged:
                     self.delivery["last_delivered"] = self.clock()

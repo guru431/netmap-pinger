@@ -60,13 +60,17 @@ def hash_password(password: bytes, salt: bytes | None = None, rounds: int | None
 
 
 def verify_password(password: bytes, stored: str) -> bool:
+    if not isinstance(stored, str):
+        return False
     if stored.startswith("$2"):
         try:
             return bcrypt.checkpw(password, stored.encode("ascii"))
         except ValueError:
             return False
-    rounds, packed = stored.split("$", 1)
-    return hmac.compare_digest(hash_password(password, bytes.fromhex(packed[:32]), int(rounds)), stored)
+    match = re.fullmatch(r"([1-9][0-9]*)\$([0-9a-f]{32})[0-9a-f]{64}", stored)
+    if not match or len(match[1]) > len(str(HASH_ROUNDS)) or int(match[1]) > HASH_ROUNDS:
+        return False
+    return hmac.compare_digest(hash_password(password, bytes.fromhex(match[2]), int(match[1])), stored)
 
 
 def token_digest(token: str) -> str:
