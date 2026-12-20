@@ -289,6 +289,13 @@ async function check(browserType, mobile=false) {
       await page.waitForFunction(revision=>graph?.revision===revision&&!saving,count+1+remoteRevisions);
       assert.equal(writes,count);
     };
+    async function downloadPicture(view,format){
+      const downloading=page.waitForEvent('download');
+      await page.locator('#export-picture [data-format="'+format+'"]').click();
+      const file=await downloading;
+      assert.equal(file.suggestedFilename(),'netmap-'+view+'.'+format);
+      return fs.readFile(await file.path());
+    }
     await page.goto('https://netmap.test/');
     await page.locator('.map-node').first().waitFor();
     const availabilitySymbols=page.locator('.map-node:is([data-id="b"],[data-id="c"]) .status-symbol');
@@ -318,6 +325,13 @@ async function check(browserType, mobile=false) {
     });
     assert.deepEqual(singleMove,{preview:[[260,100],[420,120],[565,250]],
       external:[[260,100],[420,120],[565,250]],partial:[[565,250],[578,286],[620,310]],unchanged:true});
+    await page.locator('#export-button').click();
+    const jpeg=await downloadPicture('map','jpg');
+    assert.equal(jpeg.readUInt16BE(0),0xffd8);
+    assert.equal(jpeg.readUInt16BE(jpeg.length-2),0xffd9);
+    const savedSVG=(await downloadPicture('map','svg')).toString();
+    assert.ok(savedSVG.includes('M440 350 L500 400')&&savedSVG.includes('192.0.2.1'));
+    await page.locator('#export-dialog [data-close]').click();
     assert.deepEqual(stored,fixture());assert.equal(writes,0);
     await page.locator('#view-diagram').click();
     assert.equal(await page.locator('#view-diagram').getAttribute('aria-pressed'),'true');
@@ -353,6 +367,33 @@ async function check(browserType, mobile=false) {
     await page.locator('#diagram-site').selectOption('');
     await page.locator('.diagram-site-title[aria-label="Приблизить площадку Site B"]').click();
     assert.ok(await page.evaluate(previous=>view.w<previous,fitWidth));
+    const focusedView=await page.locator('#map').getAttribute('viewBox');
+    await page.locator('#export-button').click();
+    const png=await downloadPicture('diagram','png');
+    assert.equal(png.toString('hex',0,8),'89504e470d0a1a0a');
+    assert.equal(png.readUInt32BE(16),Math.floor(fitWidth*3));
+    // The red router is on another site. It must still be painted in the exported picture.
+    assert.ok(await page.evaluate(async data=>{
+      const image=new Image();
+      image.src='data:image/png;base64,'+data;
+      await image.decode();
+      const canvas=document.createElement('canvas');
+      canvas.width=image.width;canvas.height=image.height;
+      const ctx=canvas.getContext('2d');
+      ctx.drawImage(image,0,0);
+      const rgba=ctx.getImageData(0,0,image.width,image.height).data;
+      for(let i=0;i<rgba.length;i+=4)if(rgba[i]>150&&rgba[i]>rgba[i+1]*1.6&&rgba[i]>rgba[i+2]*1.5)return true;
+      return false;
+    },png.toString('base64')));
+    const pdf=(await downloadPicture('diagram','pdf')).toString('latin1');
+    assert.ok(pdf.startsWith('%PDF-1.4')&&pdf.includes('/Filter /DCTDecode')&&pdf.includes('/Map Do'));
+    const xref=Number(pdf.match(/startxref\n(\d+)\n%%EOF/)[1]);
+    assert.ok(pdf.startsWith('xref\n',xref));
+    for(const [index,entry] of pdf.slice(xref).split('\n').slice(3,8).entries()){
+      assert.ok(pdf.startsWith((index+1)+' 0 obj',Number(entry.slice(0,10))));
+    }
+    await page.locator('#export-dialog [data-close]').click();
+    assert.equal(await page.locator('#map').getAttribute('viewBox'),focusedView);
     assert.equal(await page.locator('#diagram-site').inputValue(),'site:Site B');
     assert.equal(await page.locator('#edit-tools').isHidden(),true);
     await page.locator('#edit-tools-toggle').click();
@@ -966,6 +1007,10 @@ async function check(browserType, mobile=false) {
     await page.locator('#maps-button').waitFor();
     assert.equal(new URL(await page.locator('.brand').evaluate(el=>el.href)).searchParams.get('map'),'2');
     assert.equal(await page.locator('#maps-button').textContent(),'Shared map · общая · № 2');
+    await page.locator('#export-button').click();
+    assert.equal(await page.locator('#export-friendly').getAttribute('href'),'api/export?format=friendly&map_id=2');
+    assert.equal(await page.locator('#export-json').getAttribute('href'),'api/export?map_id=2');
+    await page.locator('#export-dialog [data-close]').click();
     await page.evaluate(()=>previewImport(JSON.stringify(graph),graph.revision,topologyEpoch));
     const exportLink=page.locator('#import-export');
     assert.ok(await page.locator('#apply-import').isDisabled());

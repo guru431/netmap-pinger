@@ -13,7 +13,7 @@ import uvicorn
 from netmap.accounts import Accounts, hash_password
 from netmap.app import create_app
 from netmap.diagnostics import Diagnostics
-from netmap.model import Graph, Node
+from netmap.model import Edge, Graph, Node
 from netmap.store import Store
 
 
@@ -41,7 +41,7 @@ def main():
                 Node(id="test", name="Fixture", addresses=["192.0.2.1"], x=0, y=0),
                 Node(id="aliases", name="Aliases", enabled=False, x=200, y=0,
                      addresses=["2001:db8::1", "пример.рф", "straße.example"]),
-            ]))
+            ], edges=[Edge(id="reverse", from_id="test", to_id="aliases")]))
         app = create_app(database, monitoring=False, diagnostics=Diagnostics(spawn=spawn))
         sock.bind(("127.0.0.1", 0))
         server = uvicorn.Server(uvicorn.Config(app, log_level="warning", proxy_headers=False))

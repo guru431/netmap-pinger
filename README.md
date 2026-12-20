@@ -53,6 +53,7 @@ Netmap Pinger runs on your server and keeps checking devices when every browser 
 
 ### Editing, sharing and data
 
+- Choose **Export** in the bottom bar to download the whole map or diagram as PNG, JPEG, SVG or a one-page PDF. For an editable **Friendly Pinger (.map)** file, use the saved positions or open **Diagram** to export its automatic layout.
 - Import a prepared Friendly Pinger JSON bundle into a new database file. The file must not already exist. Preview changes before loading a Netmap JSON export, including which addresses will stop being checked.
 - Give users or groups view or edit access to shared maps. Personal maps are visible only to their owners. Each map has its own topology, history and statistics.
 - Concurrent edits are checked against the map revision. Preview and restore one of the last five topology snapshots saved before bulk replacements.

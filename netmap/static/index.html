@@ -20,6 +20,7 @@
   <script src="static/i18n.js" defer></script>
   <script src="static/diagram.js" defer></script>
   <script src="static/app.js" defer></script>
+  <script src="static/export.js" defer></script>
   <script src="static/history.js" defer></script>
   <script src="static/statistics.js" defer></script>
   <script src="static/navigation.js" defer></script>
@@ -142,7 +143,7 @@
       </div>
       <p id="incident-context" class="incident-context" role="status" hidden></p>
       <p id="watch-index-status" class="incident-context" role="status" hidden></p>
-      <div class="map-footer"><span class="connection-bar" id="connection" role="status" data-i18n>Подключение к мониторингу…</span><span class="status-legend"><i class="dot up"></i> <span data-i18n>Доступен</span> <i class="dot partial"></i> <span data-i18n>Частично</span> <i class="dot down"></i> <span data-i18n>Недоступен</span> <i class="dot stale" title="Нет свежих данных, мониторинг приостановлен или недоступность узла допускается" data-i18n-attrs="title"></i> <span data-i18n>Нет данных / допустимо</span></span><div><button id="statistics-button" class="text-button" data-i18n>Статистика</button><button id="history-button" class="text-button" data-i18n>История обрывов</button><button id="poll-now" class="text-button" data-i18n>Опросить сейчас</button></div></div>
+      <div class="map-footer"><span class="connection-bar" id="connection" role="status" data-i18n>Подключение к мониторингу…</span><span class="status-legend"><i class="dot up"></i> <span data-i18n>Доступен</span> <i class="dot partial"></i> <span data-i18n>Частично</span> <i class="dot down"></i> <span data-i18n>Недоступен</span> <i class="dot stale" title="Нет свежих данных, мониторинг приостановлен или недоступность узла допускается" data-i18n-attrs="title"></i> <span data-i18n>Нет данных / допустимо</span></span><div><button id="export-button" class="text-button" aria-haspopup="dialog" hidden data-i18n>Экспорт</button><button id="statistics-button" class="text-button" data-i18n>Статистика</button><button id="history-button" class="text-button" data-i18n>История обрывов</button><button id="poll-now" class="text-button" data-i18n>Опросить сейчас</button></div></div>
     </section>
     <aside class="detail-panel" id="details" aria-label="Сведения об узле" hidden data-i18n-attrs="aria-label">
       <div class="detail-top"><span class="eyebrow" data-i18n>Узел сети</span><button id="close-details" aria-label="Закрыть сведения" data-i18n-attrs="aria-label">×</button></div>
@@ -465,6 +466,32 @@
       <label for="grant-level" data-i18n>Уровень доступа</label><select id="grant-level"><option value="view" data-i18n>Просмотр</option><option value="edit" data-i18n>Редактирование</option></select>
       <div class="dialog-actions"><button type="submit" class="primary" data-i18n>Сохранить доступ</button></div>
     </form>
+  </dialog>
+  <dialog id="export-dialog" aria-labelledby="export-title">
+    <div class="dialog-title"><h2 id="export-title" data-i18n>Экспорт карты</h2><button type="button" data-close aria-label="Закрыть" data-i18n-attrs="aria-label">×</button></div>
+    <section id="export-picture">
+      <strong id="export-view"></strong>
+      <p class="muted" data-i18n>В файл попадут все узлы и их текущие состояния, включая узлы за пределами экрана.</p>
+      <div class="export-formats">
+        <button type="button" data-format="png">PNG</button>
+        <button type="button" data-format="jpg">JPEG</button>
+        <button type="button" data-format="pdf">PDF</button>
+        <button type="button" data-format="svg">SVG</button>
+      </div>
+    </section>
+    <section id="export-map">
+      <strong>Friendly Pinger (.map)</strong>
+      <div class="export-formats">
+        <a id="export-friendly" download data-i18n>Сохранённая карта</a>
+        <button id="export-diagram-map" type="button" class="text-button" data-i18n>Автоматическая схема</button>
+      </div>
+      <p class="muted" data-i18n>Линии со свободными концами есть только в сохранённой карте. Символы вне Windows-1251 заменятся на «?».</p>
+    </section>
+    <section>
+      <a id="export-json" download>Netmap (.json)</a>
+      <p class="muted" data-i18n>JSON содержит топологию и настройки. Для копии с историей и статистикой используйте netmap.map_backup.</p>
+    </section>
+    <p id="export-status" role="status" class="muted" hidden></p>
   </dialog>
   <dialog id="import-dialog" aria-labelledby="import-title">
     <form id="import-form">

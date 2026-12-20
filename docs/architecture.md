@@ -18,6 +18,10 @@ For the running services and their connections, see the [deployment diagram](../
    `state_version`, revision and generation to reuse unchanged nodes until their freshness changes.
 
 For a new database, use [import_friendly.py](../netmap/import_friendly.py) with a [prepared Friendly Pinger bundle](guide.ru.md#импорт-friendly-pinger).
+For [export](guide.ru.md#экспорт-карты), `GET /api/export?format=friendly` uses saved coordinates. In Diagram view,
+`POST /api/export/diagram` accepts placement from the browser and checks it against the current map revision.
+Both use [export_friendly.py](../netmap/export_friendly.py) and read access. [export.js](../netmap/static/export.js)
+renders images and PDF locally from the full SVG.
 For an existing map, [preview a Netmap JSON import](guide.ru.md#импорт-json) against its current revision.
 To transfer history and statistics too, use [map_backup.py](../netmap/map_backup.py) and follow the [restore procedure](guide.ru.md#перенос-карты).
 

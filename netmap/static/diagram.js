@@ -569,8 +569,8 @@ function diagramEdgePoints(edge, from, to, layout, routes) {
   return [[start.x,start.y],[end.x,end.y]];
 }
 
-function exportDiagram(source,{x,y,w,h}){
-  const snapshot=elem('svg',{viewBox:[x,y,w,h].join(' '),width:w,height:h});
+function exportDiagram(source,{x,y,w,h},width=w,height=h){
+  const snapshot=elem('svg',{viewBox:[x,y,w,h].join(' '),width,height});
   const defs=elem('defs'),symbols=new Map();
   snapshot.append(defs,elem('rect',{x,y,width:w,height:h,fill:getComputedStyle(source.parentElement).backgroundColor}));
   const styles=['fill','stroke','stroke-width','stroke-dasharray','stroke-linecap','stroke-linejoin',
@@ -578,18 +578,24 @@ function exportDiagram(source,{x,y,w,h}){
   const paint=(from,to)=>{
     const style=getComputedStyle(from);
     for(const key of styles)to.setAttribute(key,style.getPropertyValue(key));
+    if(style.display==='none')to.setAttribute('display','none');
+    if(from.classList.contains('dimmed'))to.setAttribute('opacity',1);
   };
   function copy(node){
     if(node.localName==='foreignObject'){
-      const label=node.firstElementChild,style=getComputedStyle(label);
+      const label=node.firstElementChild;
       const left=Number(node.getAttribute('x')),top=Number(node.getAttribute('y'));
       const width=Number(node.getAttribute('width')),height=Number(node.getAttribute('height'));
-      const align=label.classList.contains('diagram-address-label')?'start':'middle';
+      const align=label.classList.contains('diagram-name')?'middle':'start';
       const text=elem('text',{x:left+(align==='middle'?width/2:0),y:top+height/2,
-        'dominant-baseline':'central','text-anchor':align,fill:style.color,
-        'font-family':style.fontFamily,'font-size':style.fontSize,'font-weight':style.fontWeight},
-        [...label.children].map(c=>c.textContent).join(' · '));
-      if(label.scrollWidth>width){text.setAttribute('textLength',width);text.setAttribute('lengthAdjust','spacingAndGlyphs');}
+        'dominant-baseline':'central','text-anchor':align});
+      for(const span of label.children){
+        const style=getComputedStyle(span);
+        text.append(elem('tspan',{dx:span===label.firstElementChild?0:4,fill:style.color,
+          'font-family':style.fontFamily,'font-size':style.fontSize,'font-weight':style.fontWeight,
+          'font-style':style.fontStyle},span.textContent));
+        if(span.scrollWidth>span.clientWidth){text.setAttribute('textLength',width);text.setAttribute('lengthAdjust','spacingAndGlyphs');}
+      }
       return text;
     }
     const result=node.cloneNode(false);
@@ -601,14 +607,16 @@ function exportDiagram(source,{x,y,w,h}){
       if(!symbols.has(key)){
         const id='device-'+symbols.size,symbol=$(original).cloneNode(true);
         symbol.id=id;
-        // Resolve CSS variables in the same context as the device before detaching its symbol.
-        const group=elem('g',{visibility:'hidden'});
-        group.append(...symbol.children);
-        node.parentNode.append(group);
-        try{
-          for(const shape of group.querySelectorAll('*'))paint(shape,shape);
-          symbol.append(...group.children);
-        }finally{group.remove();}
+        // Classic icons inherit the stroke of <use>. Diagram shapes use per-device CSS variables.
+        if(node.classList.contains('diagram-device-icon')){
+          const group=elem('g',{visibility:'hidden'});
+          group.append(...symbol.children);
+          node.parentNode.append(group);
+          try{
+            for(const shape of group.querySelectorAll('*'))paint(shape,shape);
+            symbol.append(...group.children);
+          }finally{group.remove();}
+        }
         symbols.set(key,id);defs.append(symbol);
       }
       result.setAttribute('href','#'+symbols.get(key));

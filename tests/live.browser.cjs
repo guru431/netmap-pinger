@@ -3,6 +3,7 @@
 const {spawn}=require('node:child_process');
 const {once}=require('node:events');
 const {createInterface}=require('node:readline');
+const {readFile}=require('node:fs/promises');
 const path=require('node:path');
 const assert=require('node:assert/strict');
 
@@ -28,6 +29,30 @@ async function liveCheck(chromium){
     await page.locator('#login-password').fill('synthetic-browser-only');
     await page.locator('#login-form button[type=submit]').click();
     await page.locator('.map-node[data-id="test"]').waitFor();
+    await page.locator('#export-button').click();
+    const downloading=page.waitForEvent('download');
+    await page.locator('#export-friendly').click();
+    const map=await downloading;
+    assert.match(map.suggestedFilename(),/^netmap-1-r1-.*\.map$/);
+    const text=new TextDecoder('windows-1251').decode(await readFile(await map.path()));
+    assert.ok(text.startsWith('[Device0]\r\n Name=Fixture\r\n')&&text.includes(' Address=192.0.2.1\r\n'));
+    assert.ok(text.includes('[Device1]\r\n Name=Aliases\r\n')&&text.includes(' Addresses=xn--e1afmkfd.xn--p1ai;strasse.example'));
+    await page.locator('#export-dialog [data-close]').click();
+    await page.locator('#view-diagram').click();
+    await page.locator('#export-button').click();
+    const diagramDownload=page.waitForEvent('download');
+    await page.locator('#export-diagram-map').click();
+    const diagram=await diagramDownload;
+    assert.equal(diagram.suggestedFilename(),'netmap-diagram.map');
+    const placed=new TextDecoder('windows-1251').decode(await readFile(await diagram.path()));
+    // The tree is rooted at "aliases". The saved edge starts at the child "test".
+    const expected=await page.evaluate(()=>{
+      const {x,y}=diagramLayout.get('test'),parent=diagramLayout.get('aliases');
+      return [[x,y],...diagramRoutes.get('reverse').slice(1,-1).reverse(),[parent.x,parent.y]]
+        .map(([x,y])=>'['+Math.round(x)+';'+Math.round(y)+']').join('');
+    });
+    assert.ok(placed.includes(' Nodes='+expected+'\r\n'));
+    await page.locator('#export-dialog [data-close]').click();
     const response=await page.evaluate(async()=>{
       const {revision,generation,state_version}=state;
       const data=await api('api/state?'+new URLSearchParams({revision,generation,state_version}));
@@ -48,7 +73,7 @@ async function liveCheck(chromium){
       assert.equal(await address.inputValue(),value);
     }
     assert.deepEqual(errors,[]);
-    console.log('Loopback FastAPI login, conditional state, NDJSON and address normalization OK');
+    console.log('Loopback FastAPI login, Friendly Pinger download, conditional state, NDJSON and address normalization OK');
   }finally{
     await browser?.close();
     lines.close();

@@ -63,13 +63,13 @@ function createDialogLoader(dialog,{beforeOpen=false}={}){
   };
 }
 
-async function api(path, options = {}) {
+async function api(path, options = {}, decode = response=>response.json()) {
   const timeout=AbortSignal.timeout(path.startsWith('api/map')||path.startsWith('api/netwatch')?65000:12000);
   const signal=options.signal?AbortSignal.any([options.signal,timeout]):timeout;
   let response;
   try{
     response=await fetch(mapEndpoint(path),{...options,signal,headers:{'X-Netmap-Request':'1',...options.headers}});
-    if(response.ok)return response.status===204?null:await response.json();
+    if(response.ok)return response.status===204?null:await decode(response);
   }catch(error){
     if(signal.reason?.name==='TimeoutError')throw new Error(tr("Превышено время ожидания ответа сервера"));
     if(error instanceof TypeError)throw new Error(tr("Нет связи с сервером"));
@@ -315,18 +315,20 @@ function fit() {
   if (!graph || diagramOverview) return;
   autoFit = true;
   selectedSite=null;
+  if (diagramView) $('diagram-site').value='';
+  const bounds = fullMapViewport();
+  if (bounds) { view=bounds; viewChanged(); }
+}
+function fullMapViewport() {
   if (diagramView && graph.nodes.length) {
-    $('diagram-site').value='';
-    view = diagramViewport(graph.nodes,[],{sites:[...diagramSites,...diagramLinkBounds]});
-    viewChanged();
-    return;
+    return diagramViewport(graph.nodes,[],{sites:[...diagramSites,...diagramLinkBounds]});
   }
   const layers=['node-layer','edge-layer'].filter(id=>$(id).childElementCount).map(id=>$(id).getBBox());
   if(!layers.length)return;
   const left=Math.min(...layers.map(box=>box.x)),right=Math.max(...layers.map(box=>box.x+box.width));
   const top=Math.min(...layers.map(box=>box.y)),bottom=Math.max(...layers.map(box=>box.y+box.height));
   const w=Math.max(200,right-left+48),h=Math.max(150,bottom-top+48);
-  view={x:(left+right-w)/2,y:(top+bottom-h)/2,w,h};viewChanged();
+  return {x:(left+right-w)/2,y:(top+bottom-h)/2,w,h};
 }
 function mapNodePosition(node) {
   return diagramLayout.get(node.id) ?? node;
@@ -480,6 +482,7 @@ function drawGraph() {
   if (!graph) return;
   nodesById=new Map(graph.nodes.map(node=>[node.id,node]));
   $('diagram-export').hidden=!diagramView||!graph.nodes.length;
+  if($('export-dialog').open)updateExportDialog();
   const first = renderedRevision < 0;
   const focus=document.activeElement;
   const mapFocus=focus?.closest?.('.map-node')?.dataset.id;
@@ -846,7 +849,7 @@ async function readState(){
     state=data;online=true;updateZoneLabels();
     applyAccountState(data);
     if(!data.graph)return;
-    $('map-export').hidden=$('import-export').hidden=false;
+    $('export-button').hidden=$('map-export').hidden=$('import-export').hidden=false;
     if (!drag&&!touchPointers.size) {
       graph=data.graph;
       if(labelsChanged||generationChanged||graph.revision!==renderedRevision)drawGraph();
@@ -1462,13 +1465,6 @@ $('search').addEventListener('input',()=>drawList());$('filter').addEventListene
 $('fit').addEventListener('click',fit);
 $('site-share').onclick=()=>{
   if(diagramView&&selectedSite!==null)copyLink(shareURL([['view','diagram'],['site',selectedSite]]));
-};
-$('diagram-export').onclick=()=>{
-  if(!diagramView||!graph?.nodes.length)return;
-  const snapshot=exportDiagram(svg,diagramViewport(graph.nodes,[],{sites:[...diagramSites,...diagramLinkBounds]}));
-  const url=URL.createObjectURL(new Blob([snapshot],{type:'image/svg+xml;charset=utf-8'}));
-  const link=html('a');link.download='netmap-diagram.svg';link.href=url;link.click();
-  setTimeout(()=>URL.revokeObjectURL(url),1000);
 };
 $('view-classic').addEventListener('click',()=>switchMapView(false));
 $('view-diagram').addEventListener('click',()=>switchMapView(true));

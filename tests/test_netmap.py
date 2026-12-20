@@ -396,6 +396,73 @@ def test_ambiguous_import_keeps_line_and_requests_manual_attachment():
     assert len(graph.import_notes) == 1
 
 
+def test_friendly_export_is_a_native_map_with_current_geometry(tmp_path):
+    graph = Graph(
+        settings=Settings(netwatch_recipient="private@example.org"),
+        nodes=[Node(id="fp-7", name="Шлюз №1", kind="Router", x=100, y=100,
+                    addresses=["192.0.2.1", "router.example", "2001:db8::1"],
+                    address_comments={"192.0.2.1": "private"}, notes="private"),
+               Node(id="new", name="Узел 🖥", kind="Custom", x=260, y=140)],
+        edges=[Edge(id="bent", from_id="fp-7", to_id="new", color="#12abfe", label="Связь",
+                    points=[(-500, -500), (180.3, 70.7), (0, 0)]),
+               Edge(id="straight", from_id="new", to_id="fp-7"),
+               Edge(id="free", from_id="new", points=[(0, 0), (400, 200)])])
+    with TestClient(create_app(tmp_path / "map.db", monitoring=False)) as client:
+        client.app.state.monitor.clock = lambda: 100
+        assert client.get("/api/export?format=friendly").status_code == 422
+        assert client.put("/api/map", headers={"X-Netmap-Request": "1"}, json=graph.model_dump()).status_code == 200
+        response = client.get("/api/export?format=friendly")
+        assert response.status_code == 200
+        assert response.headers["content-disposition"] == 'attachment; filename="netmap-1-r1-1970-01-01.map"'
+        assert response.headers["content-type"] == "application/octet-stream"
+        assert client.get("/api/export").json()["nodes"] == graph.model_dump()["nodes"]
+    text = response.content.decode("cp1251")
+    assert text.startswith("[Device0]\r\n") and "\n" not in text.replace("\r\n", "")
+    assert "private" not in text and " Hint=Связь\r\n" in text
+    assert " Addresses=router.example;2001:db8::1\r\n" in text
+    # Stock Router.gif is 48 × 21. Unknown device types use Computer.gif (32 × 32).
+    restored = convert({"map": base64.b64encode(response.content).decode(),
+                        "config": "[Device0]\n ID=8\n Name=Router\n MainImage=Router.gif\n",
+                        "image_sizes": {"Router.gif": [48, 21]}})
+    first, second = restored.nodes
+    assert first.kind == "Router" and first.name == "Шлюз №1" and first.addresses == graph.nodes[0].addresses
+    assert first.x == 100 and abs(first.y - 100) <= .5
+    assert (second.name, second.x, second.y, second.addresses) == ("Узел ?", 260, 140, [])
+    bent, straight, free = restored.edges
+    assert (bent.from_id, bent.to_id, bent.color.lower()) == (first.id, second.id, "#12abfe")
+    assert bent.points == [(100, 100), (180, 71), (260, 140)]
+    assert straight.points == [(260, 140), (100, 100)]
+    assert free.points == [(260, 140), (400, 200)] and free.to_id is None
+
+
+def test_friendly_diagram_uses_current_revision_and_only_browser_geometry(tmp_path):
+    headers = {"X-Netmap-Request": "1"}
+    graph = Graph(nodes=[Node(id="a", name="Один", site="Офис", x=-10, y=0),
+                         Node(id="b", name="Два", site="ЦОД", x=200, y=200)],
+                  edges=[Edge(id="link", from_id="a", to_id="b", points=[(0, 0), (50, 30), (200, 200)]),
+                         Edge(id="loose", from_id="a", points=[(0, 0), (-60, 10)])])
+    layout = {"revision": 1, "positions": {"a": [100, 100], "b": [200, 250]},
+              "bends": {"link": [[100, 170], [200, 170]]},
+              "captions": {"Офис": [80, 20], "ЦОД": [180, 190], "Ignore": [0, 0]}}
+    with TestClient(create_app(tmp_path / "map.db", monitoring=False)) as client:
+        assert client.put("/api/map", headers=headers, json=graph.model_dump()).status_code == 200
+        url = "/api/export/diagram"
+        assert client.post(url, json=layout).status_code == 403
+        for invalid in (layout | {"revision": 0}, layout | {"positions": {"a": [1, 2]}}):
+            assert client.post(url, headers=headers, json=invalid).status_code == 409
+        assert client.post(url, headers=headers | {"X-Netmap-Generation": "old"}, json=layout).status_code == 409
+        response = client.post(url, headers=headers, json=layout)
+        assert response.status_code == 200
+        text = response.content.decode("cp1251")
+        assert " Name=Один\r\n Left=84\r\n Top=84\r\n" in text
+        assert "[Label0]\r\n Left=80\r\n Top=20\r\n [Text]\r\n  Count=1\r\n  Item0=Офис\r\n" in text
+        assert "Ignore" not in text
+        assert "[Line1]" not in text and " Nodes=[100;100][100;170][200;170][200;250]" in text
+        saved = client.get("/api/export?format=friendly").content
+        assert b" Nodes=[50;16][110;46][260;216]" in saved and b" Nodes=[50;16][0;26]" in saved
+        assert client.get("/api/export").json() == graph.model_dump(mode="json") | {"revision": 1}
+
+
 def test_no_address_slots_and_sqlite_parameter_limit(tmp_path):
     values = [f"host{i}.example" for i in range(3000)] + ["HOST0.EXAMPLE.", "2001:0db8::1"]
     graph = topology(values)

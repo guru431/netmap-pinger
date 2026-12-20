@@ -30,6 +30,7 @@ from .access import (MAX_ID, LEVELS, LoginAttempts, PasswordWorkers, permits_add
                      require_admin, require_user, router, verify_generation)
 from .accounts import Accounts, QuotaExceeded, password_bytes
 from .diagnostics import Diagnostics
+from .export_friendly import DiagramLayout, export_friendly
 from .history import History
 from .model import (MAX_BODY_BYTES, AddressText, Channel, Graph, Node, Settings, StrictModel,
                     address, replacement_preview, stored_graph)
@@ -41,7 +42,7 @@ from .timezones import local_time, zone_name
 
 ROOT = Path(__file__).resolve().parent
 DEFAULT_DB = ROOT.parent / "var" / "netmap.sqlite"
-LARGE_BODY_PATHS = {"/api/map", "/api/map/preview"}
+LARGE_BODY_PATHS = {"/api/map", "/api/map/preview", "/api/export/diagram"}
 RELEASE_GUARD_SUFFIX = ".deploying"
 LOG = logging.getLogger(__name__)
 MapId = Annotated[int | None, Query(ge=1, le=MAX_ID)]
@@ -142,7 +143,9 @@ class MapBodyRoute(APIRoute):
                         raise ValueError
                 except ValueError:
                     raise HTTPException(422, "Некорректный ID карты") from None
-                await editable_map(resolve_map(request, map_id))
+                scope = resolve_map(request, map_id)
+                if self.path != "/api/export/diagram":
+                    await editable_map(scope)
             try:
                 return await handler(request)
             except RequestValidationError as exc:
@@ -932,17 +935,31 @@ def create_app(db_path=DEFAULT_DB, *, monitoring=True, probe=None, body_limit=MA
             runner.release(key)
             raise
 
-    @app.get("/api/export")
-    async def export(scope=Depends(map_scope)):
+    def export_file(scope, *, friendly=False, layout=None):
         monitor, user, entry = scope
         graph = monitor.store.graph()
+        date = local_time(monitor.now()).date()
+        filename = f"netmap-{entry['id']}-r{graph.revision}-{date}"
+        if friendly:
+            if layout and (layout.revision != graph.revision or layout.positions.keys() != {n.id for n in graph.nodes}):
+                raise revision_conflict("Карта изменилась. Проверьте текущую топологию.")
+            if not graph.nodes and (layout or not graph.edges):
+                raise HTTPException(422, "Добавьте узел или линию для экспорта в Friendly Pinger.")
+            return Response(export_friendly(graph, layout), media_type="application/octet-stream",
+                            headers={"Content-Disposition": f'attachment; filename="{filename}.map"'})
         if not can_configure_netwatch(user, entry):
             graph.settings.netwatch_recipient = ""
-        date = local_time(monitor.now()).date()
-        filename = f"netmap-{entry['id']}-r{graph.revision}-{date}.json"
-        return Response(export_map(graph),
-                        media_type="application/json",
-                        headers={"Content-Disposition": f'attachment; filename="{filename}"'})
+        return Response(export_map(graph), media_type="application/json",
+                        headers={"Content-Disposition": f'attachment; filename="{filename}.json"'})
+
+    @app.get("/api/export")
+    async def export(format: Literal["json", "friendly"] = "json", scope=Depends(map_scope)):
+        return export_file(scope, friendly=format == "friendly")
+
+    @app.post("/api/export/diagram")
+    async def export_diagram(layout: DiagramLayout, request: Request, scope=Depends(map_scope)):
+        verify_generation(request)
+        return export_file(scope, friendly=True, layout=layout)
 
     @app.get("/api/operations")
     async def operations(request: Request):

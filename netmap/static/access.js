@@ -2,7 +2,7 @@
 
 const requestedMap = new URLSearchParams(location.search).get('map');
 let activeMapId = /^[1-9]\d*$/.test(requestedMap)&&Number.isSafeInteger(Number(requestedMap)) && Number(requestedMap)>0 ? Number(requestedMap) : null;
-const mapAPIs = /^api\/(state|history(?:\/(?:objects|sites))?|statistics(?:\/compare)?|map(?:\/(?:addresses|preview|target-check|versions(?:\/\d+)?))?|maintenance(?:\/\d+(?:\/mail)?)?|poll|diagnostics|export|watch)(?:\?|$)/;
+const mapAPIs = /^api\/(state|history(?:\/(?:objects|sites))?|statistics(?:\/compare)?|map(?:\/(?:addresses|preview|target-check|versions(?:\/\d+)?))?|maintenance(?:\/\d+(?:\/mail)?)?|poll|diagnostics|export(?:\/diagram)?|watch)(?:\?|$)/;
 
 function mapEndpoint(path){
   if(!activeMapId||!mapAPIs.test(path))return path;

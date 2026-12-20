@@ -101,6 +101,13 @@
 .layout-help button{pointer-events:auto}
 .sidebar-footer{flex-wrap:wrap}
 .sidebar-footer small{width:100%;overflow-wrap:anywhere}
+#export-dialog section+section{border-top:1px solid var(--border);margin-top:16px;padding-top:16px}
+#export-dialog a{font-weight:600;display:inline-block;padding-block:4px}
+#export-dialog .muted{margin:5px 0 0}
+.export-formats{display:flex;flex-wrap:wrap;gap:8px;margin-top:12px}
+#export-picture button{flex:1;min-height:44px}
+#export-map .export-formats{align-items:center;gap:4px 20px;margin-top:8px}
+#export-map .export-formats>*{font:inherit;color:var(--link);text-decoration:underline;padding:4px 0}
 .sidebar-head,.access-row,.incident-context,#site-links-list,.map-footer{overflow-wrap:anywhere}
 .access-row button,#site-links-list button,#maintenance-form button,#poll-now{white-space:normal}
 #collapse-list{float:right;padding:0;min-height:0}

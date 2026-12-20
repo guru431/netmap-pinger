@@ -254,6 +254,16 @@ def address_bindings(graph: Graph):
     return {(node.id, target) for node in graph.nodes for target in node.addresses}
 
 
+def edge_geometry(edge: Edge, nodes: dict[str, Node]):
+    """Classic map geometry, with attached endpoints following their current nodes."""
+    points = list(edge.points) if len(edge.points) >= 2 else [None, None]
+    for endpoint, index in ((edge.from_id, 0), (edge.to_id, -1)):
+        if endpoint in nodes:
+            node = nodes[endpoint]
+            points[index] = (node.x, node.y)
+    return points
+
+
 def replacement_preview(current: Graph, proposed: Graph) -> dict:
     def changes(before, after, describe, geometry=False):
         added = [describe(after[id_], proposed) for id_ in after.keys() - before.keys()]
@@ -262,7 +272,7 @@ def replacement_preview(current: Graph, proposed: Graph) -> dict:
                     "after": describe(after[id_], proposed)}
                    for id_ in sorted(before.keys() & after.keys())
                    if before[id_] != after[id_] or (geometry and
-                       edge_geometry(before[id_], current) != edge_geometry(after[id_], proposed))]
+                       edge_geometry(before[id_], current_nodes) != edge_geometry(after[id_], proposed_nodes))]
         shared = before.keys() & after.keys()
         reordered = [key for key in before if key in shared] != [key for key in after if key in shared]
         return {"added": sorted(added, key=lambda row: row["id"]),
@@ -274,20 +284,11 @@ def replacement_preview(current: Graph, proposed: Graph) -> dict:
 
     current_nodes, proposed_nodes = ({node.id: node for node in graph.nodes} for graph in (current, proposed))
 
-    def edge_geometry(edge, graph):
-        nodes = current_nodes if graph is current else proposed_nodes
-        points = list(edge.points) if len(edge.points) >= 2 else [None, None]
-        for endpoint, index in ((edge.from_id, 0), (edge.to_id, -1)):
-            if endpoint in nodes:
-                node = nodes[endpoint]
-                points[index] = (node.x, node.y)
-        return points
-
     def edge_description(edge, graph):
         nodes = current_nodes if graph is current else proposed_nodes
         return edge.model_dump() | {"from": nodes[edge.from_id].name if edge.from_id in nodes else None,
                                     "to": nodes[edge.to_id].name if edge.to_id in nodes else None,
-                                    "geometry": edge_geometry(edge, graph)}
+                                    "geometry": edge_geometry(edge, nodes)}
 
     current_targets = {target for node in current.nodes if node.enabled for target in node.addresses}
     proposed_targets = {target for node in proposed.nodes if node.enabled for target in node.addresses}
