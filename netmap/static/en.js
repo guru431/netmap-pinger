@@ -51,6 +51,7 @@ const netmapEnglish = {
   "В файл попадут все узлы и их текущие состояния, включая узлы за пределами экрана.": "The file includes all nodes and their current status, even outside the visible area.",
   "Сохранённая карта": "Saved map",
   "Автоматическая схема": "Automatic diagram",
+  "Под именем узла видны до двух адресов. Остальные появятся при наведении на значок.": "Up to two addresses appear below the device name. Hover over the icon to see the rest.",
   "Линии со свободными концами есть только в сохранённой карте. Символы вне Windows-1251 заменятся на «?».": "Only the saved map includes lines with free ends. Characters outside Windows-1251 become question marks.",
   "Добавьте узел или линию для экспорта в Friendly Pinger.": "Add a node or a line to export to Friendly Pinger.",
   "Подготовка файла…": "Preparing file…",

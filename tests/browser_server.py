@@ -39,7 +39,7 @@ def main():
             Accounts(store.conn).create_initial_admin("fixture", hash_password(b"synthetic-browser-only"))
             store.save(Graph(nodes=[
                 Node(id="test", name="Fixture", addresses=["192.0.2.1"], x=0, y=0),
-                Node(id="aliases", name="Aliases", enabled=False, x=200, y=0,
+                Node(id="aliases", name="Aliases", kind="Radio Modem", enabled=False, x=200, y=0,
                      addresses=["2001:db8::1", "пример.рф", "straße.example"]),
             ], edges=[Edge(id="reverse", from_id="test", to_id="aliases")]))
         app = create_app(database, monitoring=False, diagnostics=Diagnostics(spawn=spawn))

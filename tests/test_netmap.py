@@ -10,7 +10,8 @@ from pydantic import ValidationError
 
 from netmap import netwatch
 from netmap.app import create_app
-from netmap.import_friendly import convert
+from netmap.export_friendly import export_friendly
+from netmap.import_friendly import convert, sections
 from netmap.model import Edge, Graph, Node, Settings, stored_graph
 from netmap.monitor import Monitor, node_status, ping
 from netmap.password import PasswordFile
@@ -396,6 +397,56 @@ def test_ambiguous_import_keeps_line_and_requests_manual_attachment():
     assert len(graph.import_notes) == 1
 
 
+def test_friendly_export_keeps_stock_device_types_and_icon_centres():
+    # These are type names from Friendly Pinger, including punctuation in WorkStation (small).
+    config = """[Device0]
+ ID=36
+ Name=Radio Modem
+ MainImage=RadioModem.gif
+[Device1]
+ ID=3
+ Name=WorkStation (small)
+ MainImage=WorkStationSmall.gif
+[Device2]
+ ID=35
+ Name=Fiber Converter
+ MainImage=FiberConverter.gif
+"""
+    sizes = {"RadioModem.gif": [36, 48], "WorkStationSmall.gif": [16, 16], "FiberConverter.gif": [34, 19]}
+    source = ("[Device0]\n ID=0\n Group=36\n Left=82\n Top=76\n Name=AP\n"
+              "[Device1]\n ID=1\n Group=3\n Left=192\n Top=92\n Name=Desk\n"
+              "[Device2]\n ID=2\n Group=35\n Left=283\n Top=90\n Name=Link\n"
+              "[Line0]\n Nodes=[100;100][200;100]\n")
+    graph = convert({"map": base64.b64encode(source.encode()).decode(), "config": config, "image_sizes": sizes})
+    result = sections(export_friendly(graph).decode("cp1251"))
+    for key, original in sections(source).items():
+        assert result[key].items() >= original.items()
+
+
+def test_friendly_export_router_types_use_wired_or_wireless_icons():
+    kinds = ["Wi-Fi router", "Точка доступа", "Access point", "Маршрутизатор", "Роутер", "Edge Router", "Server"]
+    graph = Graph(nodes=[Node(id=str(i), name="Unit", kind=kind, x=100, y=100) for i, kind in enumerate(kinds)])
+    result = sections(export_friendly(graph).decode("cp1251"))
+    assert [device["Group"] for device in result.values()] == ["36", "36", "36", "8", "8", "8", "1"]
+
+
+def test_friendly_labels_skip_repeated_names_and_keep_long_lists_in_hints():
+    targets = [f"192.0.2.{i}" for i in range(1, 25)]
+    graph = Graph(nodes=[
+        Node(id="dns", name="DNS.Example", addresses=["dns.example"], x=100, y=100),
+        Node(id="ip", name="192.0.2.1", addresses=targets[:2], x=200, y=100),
+        Node(id="many", name="Шлюз", addresses=targets, x=300, y=100),
+    ])
+    result = sections(export_friendly(graph).decode("cp1251"))
+    assert result["Device0"]["Name"] == "DNS.Example"
+    assert result["Device1"]["Name"] == {"Count": "2", "Item0": "192.0.2.1", "Item1": "192.0.2.2"}
+    many = result["Device2"]
+    assert many["Name"] == {"Count": "3", "Item0": "Шлюз", "Item1": "%Address", "Item2": targets[1]}
+    assert many["Hint"]["Count"] == "22"
+    assert [many["Hint"][f"Item{i}"] for i in range(22)] == targets[2:]
+    assert [many["Address"], *many["Addresses"].split(";")] == targets
+
+
 def test_friendly_export_is_a_native_map_with_current_geometry(tmp_path):
     graph = Graph(
         settings=Settings(netwatch_recipient="private@example.org"),
@@ -420,12 +471,15 @@ def test_friendly_export_is_a_native_map_with_current_geometry(tmp_path):
     assert text.startswith("[Device0]\r\n") and "\n" not in text.replace("\r\n", "")
     assert "private" not in text and " Hint=Связь\r\n" in text
     assert " Addresses=router.example;2001:db8::1\r\n" in text
+    assert " [Name]\r\n  Count=3\r\n  Item0=Шлюз №1\r\n  Item1=%Address\r\n  Item2=router.example\r\n" in text
+    assert sections(text)["Device0"]["Hint"] == "2001:db8::1"
     # Stock Router.gif is 48 × 21. Unknown device types use Computer.gif (32 × 32).
     restored = convert({"map": base64.b64encode(response.content).decode(),
                         "config": "[Device0]\n ID=8\n Name=Router\n MainImage=Router.gif\n",
                         "image_sizes": {"Router.gif": [48, 21]}})
     first, second = restored.nodes
     assert first.kind == "Router" and first.name == "Шлюз №1" and first.addresses == graph.nodes[0].addresses
+    assert first.notes == "192.0.2.1\nrouter.example"
     assert first.x == 100 and abs(first.y - 100) <= .5
     assert (second.name, second.x, second.y, second.addresses) == ("Узел ?", 260, 140, [])
     bent, straight, free = restored.edges

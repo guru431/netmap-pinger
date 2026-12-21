@@ -96,7 +96,7 @@ def test_original_map_opens_for_admin_and_grants_apply_per_map(managed_db):
         ):
             assert client.request(method, f"/api/{endpoint}", headers=member, json=body).status_code == 403
         assert client.get("/api/export", headers=member).status_code == 200
-        assert b" Name=Original node\r\n" in client.get("/api/export?format=friendly", headers=member).content
+        assert b"  Item0=Original node\r\n" in client.get("/api/export?format=friendly", headers=member).content
         layout = {"revision": 2, "positions": {"same-id": [200, 200]}, "bends": {}, "captions": {}}
         assert client.post("/api/export/diagram?map_id=1", headers=member, json=layout).status_code == 200
         assert client.post(f"/api/export/diagram?map_id={shared}", headers=member, content=b"{").status_code == 404
@@ -135,7 +135,7 @@ def test_personal_map_and_measurements_are_private_even_from_admin(managed_db, m
         assert client.get(f"/api/export{path}", headers=admin).status_code == 404
         assert client.get(f"/api/export{path}&format=friendly", headers=admin).status_code == 404
         private_map = client.get(f"/api/export{path}&format=friendly", headers=owner)
-        assert b" Name=Private node\r\n" in private_map.content and b"Original node" not in private_map.content
+        assert b"  Item0=Private node\r\n" in private_map.content and b"Original node" not in private_map.content
         assert client.get("/api/maps", headers=admin).json()["maps"] == [
             {"id": 1, "personal": False, "archived": False, "name": "Original map", "access": "edit"},
         ]

@@ -35,8 +35,6 @@ async function liveCheck(chromium){
     const map=await downloading;
     assert.match(map.suggestedFilename(),/^netmap-1-r1-.*\.map$/);
     const text=new TextDecoder('windows-1251').decode(await readFile(await map.path()));
-    assert.ok(text.startsWith('[Device0]\r\n Name=Fixture\r\n')&&text.includes(' Address=192.0.2.1\r\n'));
-    assert.ok(text.includes('[Device1]\r\n Name=Aliases\r\n')&&text.includes(' Addresses=xn--e1afmkfd.xn--p1ai;strasse.example'));
     await page.locator('#export-dialog [data-close]').click();
     await page.locator('#view-diagram').click();
     await page.locator('#export-button').click();
@@ -45,6 +43,14 @@ async function liveCheck(chromium){
     const diagram=await diagramDownload;
     assert.equal(diagram.suggestedFilename(),'netmap-diagram.map');
     const placed=new TextDecoder('windows-1251').decode(await readFile(await diagram.path()));
+    for(const exported of [text,placed]){
+      assert.ok(exported.startsWith('[Device0]\r\n')&&exported.includes(' Address=192.0.2.1\r\n'));
+      assert.ok(exported.includes(' [Name]\r\n  Count=2\r\n  Item0=Fixture\r\n  Item1=%Address\r\n'));
+      assert.ok(exported.includes(' Group=36\r\n ID=1\r\n Address=2001:db8::1\r\n'));
+      assert.ok(exported.includes(' Addresses=xn--e1afmkfd.xn--p1ai;strasse.example\r\n'));
+      assert.ok(exported.includes('  Item0=Aliases\r\n  Item1=%Address\r\n  Item2=xn--e1afmkfd.xn--p1ai\r\n'));
+      assert.ok(exported.includes(' Hint=strasse.example\r\n'));
+    }
     // The tree is rooted at "aliases". The saved edge starts at the child "test".
     const expected=await page.evaluate(()=>{
       const {x,y}=diagramLayout.get('test'),parent=diagramLayout.get('aliases');
