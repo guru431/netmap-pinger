@@ -157,3 +157,7 @@ The diagram shows the supplied Linux deployment. [FastAPI](netmap/app.py) serves
 ## License
 
 Netmap Pinger is available under the [MIT License](LICENSE).
+
+## Contributors
+
+[Codex](https://github.com/codex) and [Claude](https://github.com/claude) assist with this project.
