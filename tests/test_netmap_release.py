@@ -11,6 +11,54 @@ import pytest
 from netmap.deploy import release
 
 
+def test_backup_retention_uses_snapshot_numbers_and_ignores_other_files(tmp_path):
+    for number in (9, 10, 11):
+        with closing(sqlite3.connect(tmp_path / f"netmap-before-{number}.sqlite")) as conn:
+            conn.execute("CREATE TABLE state (revision INTEGER)")
+    for name in ("netmap-before-9.sqlite-wal", "netmap-failed-candidate-8.sqlite", "manual.sqlite"):
+        (tmp_path / name).touch()
+    (tmp_path / "netmap-before-12.sqlite").mkdir()
+    args = SimpleNamespace(backup_dir=tmp_path, keep_backups=2, keep_releases=0)
+
+    release.rotate(args, None, None)
+
+    assert {p.name for p in tmp_path.iterdir()} == {
+        "netmap-before-10.sqlite", "netmap-before-11.sqlite", "netmap-before-12.sqlite",
+        "netmap-failed-candidate-8.sqlite", "manual.sqlite",
+    }
+
+
+def test_archive_keeps_local_snapshot_and_previous_copies_on_failed_round_trip(tmp_path, monkeypatch):
+    archive = tmp_path / "archive"
+    archive.mkdir()
+    backup_dir = tmp_path / "backups"
+    backup_dir.mkdir()
+    for number in (1, 2, 3):
+        with closing(sqlite3.connect(backup_dir / f"netmap-before-{number}.sqlite")) as conn, conn:
+            conn.execute("CREATE TABLE state (revision INTEGER)")
+            conn.execute("INSERT INTO state VALUES (?)", (number,))
+    monkeypatch.setattr(release, "mounted_archive", lambda args: archive)
+    args = SimpleNamespace(backup_dir=backup_dir, backup_mount=Path(tmp_path.anchor),
+                           backup_passphrase_file=None, keep_backups=2)
+
+    def transfer(source, target, passphrase, workdir, *, decrypt=False):
+        data = source.read_bytes()
+        if decrypt and source.name == "netmap-before-3.sqlite.gpg":
+            data = (archive / "netmap-before-2.sqlite.gpg").read_bytes()
+        target.write_bytes(data)
+
+    monkeypatch.setattr(release, "gpg_file", transfer)
+    with pytest.raises(RuntimeError, match="round trip changed"):
+        release.archive_snapshots(args)
+    assert {p.name for p in archive.iterdir()} == {"netmap-before-1.sqlite.gpg", "netmap-before-2.sqlite.gpg"}
+    assert {p.name for p in backup_dir.iterdir()} == {"netmap-before-3.sqlite"}
+
+    monkeypatch.setattr(release, "gpg_file", lambda source, target, *args, **kwargs: target.write_bytes(source.read_bytes()))
+    release.archive_snapshots(args)
+    assert {p.name for p in archive.iterdir()} == {"netmap-before-2.sqlite.gpg", "netmap-before-3.sqlite.gpg"}
+    assert not list(backup_dir.iterdir())
+
+
 @pytest.fixture
 def deployment(tmp_path, monkeypatch):
     previous, candidate = tmp_path / "old", tmp_path / "new"

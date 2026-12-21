@@ -21,6 +21,9 @@ from contextlib import closing, contextmanager
 from pathlib import Path
 
 
+DEFAULT_BACKUP_RETENTION = 2
+
+
 def command(*args):
     return subprocess.check_output(args, timeout=90).strip()
 
@@ -405,13 +408,126 @@ def save_report(args, release, report):
     print(f"Release report: {target}", flush=True)
 
 
+def snapshots(directory, suffix=""):
+    pattern = re.compile(r"netmap-before-([0-9]+)\.sqlite" + re.escape(suffix))
+    files = []
+    for path in directory.iterdir():
+        match = pattern.fullmatch(path.name)
+        if match and not path.is_symlink() and path.is_file():
+            files.append((int(match[1]), path))
+    return [path for _, path in sorted(files, reverse=True)]
+
+
+def check_passphrase(path):
+    if path is None or not path.is_absolute() or any(p.is_symlink() for p in (path, *path.parents)):
+        raise RuntimeError("Expected an absolute passphrase file path without symlinks")
+    metadata = path.stat()
+    if (not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != os.geteuid()
+            or stat.S_IMODE(metadata.st_mode) not in {0o400, 0o600} or not metadata.st_size):
+        raise RuntimeError("Expected a nonempty passphrase file owned by the release user (0400 or 0600)")
+    if not (shutil.which("gpg") and shutil.which("gpgconf")):
+        raise RuntimeError("GnuPG is required for encrypted backup archives")
+
+
+def gpg_file(source, target, passphrase, workdir, *, decrypt=False):
+    with tempfile.TemporaryDirectory(dir=workdir) as home:
+        operation = ("--decrypt",) if decrypt else ("--cipher-algo", "AES256", "--symmetric")
+        try:
+            subprocess.run(("gpg", "--no-options", "--homedir", home, "--batch", "--no-tty", "--quiet",
+                            "--pinentry-mode", "loopback", "--no-symkey-cache", "--passphrase-file",
+                            str(passphrase), "--output", str(target), *operation, str(source)),
+                           check=True, timeout=300, stdin=subprocess.DEVNULL)
+        finally:
+            subprocess.run(("gpgconf", "--homedir", home, "--kill", "gpg-agent"), timeout=10)
+
+
+def file_digest(path):
+    with path.open("rb") as source:
+        return hashlib.file_digest(source, "sha256").digest()
+
+
+def verify_snapshot(path):
+    check_files(path)
+    _, wal, _, journal = database_files(path)
+    if any(sidecar.exists() and sidecar.stat().st_size for sidecar in (wal, journal)):
+        raise RuntimeError(f"Expected a standalone SQLite snapshot: {path}")
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro&immutable=1", uri=True)) as conn:
+        conn.execute("PRAGMA trusted_schema=OFF")
+        if conn.execute("PRAGMA quick_check").fetchall() != [("ok",)]:
+            raise RuntimeError(f"SQLite snapshot failed quick_check: {path}")
+        check_foreign_keys(conn)
+
+
+def remove_snapshot(path):
+    check_files(path)
+    for file in database_files(path):
+        file.unlink(missing_ok=True)
+
+
+def mounted_archive(args):
+    mount = args.backup_mount
+    archive = args.backup_archive
+    if (not archive.is_absolute() or not mount.is_absolute() or not archive.is_relative_to(mount)
+            or mount == archive or ".." in archive.parts
+            or any(p.is_symlink() for p in (archive, *archive.parents))):
+        raise RuntimeError("Backup archive must be a subdirectory of the specified mount without symlinks")
+    if not mount.is_mount():
+        raise RuntimeError(f"Backup filesystem is not mounted: {mount}")
+    if args.backup_dir.stat().st_dev == mount.stat().st_dev:
+        raise RuntimeError("SQLite backup staging must be on a separate local filesystem")
+    archive.mkdir(mode=0o700, parents=True, exist_ok=True)
+    return archive
+
+
+def archive_snapshots(args):
+    archive = mounted_archive(args)
+    for backup in reversed(snapshots(args.backup_dir)):
+        verify_snapshot(backup)
+        target = archive / (backup.name + ".gpg")
+        with tempfile.TemporaryDirectory(dir=args.backup_dir) as local, tempfile.TemporaryDirectory(dir=archive) as remote:
+            local, remote = Path(local), Path(remote)
+            encrypted, staged = local / target.name, remote / target.name
+            gpg_file(backup, encrypted, args.backup_passphrase_file, local)
+            shutil.copyfile(encrypted, staged)
+            with staged.open("rb+") as uploaded:
+                os.fsync(uploaded.fileno())
+            restored = local / backup.name
+            gpg_file(staged, restored, args.backup_passphrase_file, local, decrypt=True)
+            verify_snapshot(restored)
+            if file_digest(backup) != file_digest(restored):
+                raise RuntimeError(f"Backup archive round trip changed {backup.name}")
+            if not args.backup_mount.is_mount():
+                raise RuntimeError(f"Backup filesystem was unmounted: {args.backup_mount}")
+            staged.replace(target)
+            published = snapshots(archive, ".gpg")
+            expired = published[args.keep_backups:]
+            if expired:
+                restored.unlink()
+                for retained in published[:args.keep_backups]:
+                    if retained != target:
+                        gpg_file(retained, restored, args.backup_passphrase_file, local, decrypt=True)
+                        verify_snapshot(restored)
+                        restored.unlink()
+                for old in expired:
+                    old.unlink()
+        print(f"Verified encrypted backup: {target}", flush=True)
+        remove_snapshot(backup)
+
+
+def rotate_backups(args):
+    if getattr(args, "backup_archive", None) is not None:
+        archive_snapshots(args)
+    elif args.keep_backups:
+        files = snapshots(args.backup_dir)
+        if len(files) > args.keep_backups:
+            for retained in files[:args.keep_backups]:
+                verify_snapshot(retained)
+            for old in files[args.keep_backups:]:
+                remove_snapshot(old)
+
+
 def rotate(args, release, previous):
-    if args.keep_backups:
-        files = sorted((p for p in args.backup_dir.glob("netmap-before-*.sqlite")
-                        if re.fullmatch(r"netmap-before-[0-9]+\.sqlite", p.name) and not p.is_symlink()),
-                       key=lambda p: p.stat().st_mtime_ns, reverse=True)
-        for old in files[args.keep_backups:]:
-            old.unlink()
+    rotate_backups(args)
     if args.keep_releases:
         releases = args.root / "releases"
         directories = sorted((p for p in releases.iterdir() if re.fullmatch("[0-9a-f]{40}", p.name)
@@ -434,6 +550,7 @@ def deploy(args):
     previous = current.resolve(strict=True) if current.is_symlink() else None
     if previous == release and args.venv is None:
         verify(args, release)
+        rotate_backups(args)
         return
     if current.exists() and previous is None:
         raise RuntimeError("Refusing to replace a non-symlink current path")
@@ -446,6 +563,7 @@ def deploy(args):
         previous_venv = venv_link.resolve(strict=True)
         if previous == release and args.venv == previous_venv:
             verify(args, release)
+            rotate_backups(args)
             return
         previous_python = previous_venv / "bin/python"
         python = args.venv / "bin/python"
@@ -541,14 +659,18 @@ def deploy(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("sha", help="Full SHA of a commit on origin/main")
+    parser.add_argument("sha", nargs="?", help="Full SHA of a commit on origin/main")
     parser.add_argument("--root", type=Path, default=Path("/opt/netmap-pinger"))
     parser.add_argument("--service", default="netmap-pinger.service")
     parser.add_argument("--socket", type=Path, default=Path("/run/netmap-pinger.sock"))
     parser.add_argument("--socket-unit", default="netmap-pinger.socket")
-    parser.add_argument("--host", required=True)
+    parser.add_argument("--host", help="HTTP Host for the systemd service")
     parser.add_argument("--database", type=Path, default=Path("/var/lib/netmap-pinger/netmap.sqlite"))
     parser.add_argument("--backup-dir", type=Path, required=True)
+    parser.add_argument("--backup-archive", type=Path, help="Mounted directory for encrypted SQLite snapshots")
+    parser.add_argument("--backup-mount", type=Path, help="Required mount point containing the backup archive")
+    parser.add_argument("--backup-passphrase-file", type=Path, help="Private GnuPG passphrase file")
+    parser.add_argument("--archive-only", action="store_true", help="Archive pending snapshots without updating the service")
     parser.add_argument("--venv", type=Path, help="Prepared version-specific virtual environment")
     parser.add_argument("--startup-timeout", type=int, default=60)
     parser.add_argument("--first-cycle-timeout", type=int, default=900)
@@ -556,35 +678,59 @@ def main():
     parser.add_argument("--offline", action="store_true", help="Use the local origin/main ref")
     parser.add_argument("--env-file", type=Path, default=Path("/etc/netmap-pinger/netmap-pinger.env"))
     parser.add_argument("--wheels", type=Path, help="Verify Linux CPython 3.12 wheels against the hashed lockfile")
-    parser.add_argument("--keep-backups", type=int, default=0)
+    parser.add_argument("--keep-backups", type=int, default=DEFAULT_BACKUP_RETENTION)
     parser.add_argument("--keep-releases", type=int, default=0)
     args = parser.parse_args()
     if sys.platform != "linux":
         parser.error("Release installation and recovery rehearsal require Linux and systemd")
     import fcntl
 
-    if not re.fullmatch(r"[0-9a-f]{40}", args.sha):
-        parser.error("sha must be a full lowercase Git SHA")
+    if not args.archive_only and (not re.fullmatch(r"[0-9a-f]{40}", args.sha or "") or not args.host):
+        parser.error("a full lowercase Git SHA and --host are required for deployment or rehearsal")
     args.root = args.root.resolve(strict=True)
     if not 0 < args.startup_timeout <= args.first_cycle_timeout:
         parser.error("timeouts must be positive and first-cycle timeout must cover startup")
     if min(args.keep_backups, args.keep_releases) < 0:
         parser.error("Retention counts must be non-negative")
+    if args.archive_only and (args.backup_archive is None or args.rehearse):
+        parser.error("--archive-only requires --backup-archive and cannot be combined with --rehearse")
+    if args.backup_archive is not None:
+        if args.backup_mount is None or not 1 <= args.keep_backups <= DEFAULT_BACKUP_RETENTION:
+            parser.error("--backup-archive requires --backup-mount and a retention count of 1 or 2")
+        check_passphrase(args.backup_passphrase_file)
+        if any(path.resolve().is_relative_to(args.backup_mount.resolve())
+               for path in (args.backup_dir, args.backup_passphrase_file)):
+            parser.error("SQLite staging and the passphrase file must be on local storage")
     check_files(args.database)
     if args.rehearse:
         check_files(args.rehearse)
     check_backup_dir(args.database, args.backup_dir)
+    args.backup_dir = args.backup_dir.resolve(strict=True)
     if args.venv is not None:
         args.venv = args.venv.resolve(strict=True)
     with (args.root / ".release.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
+        if args.archive_only:
+            if Path(str(args.database) + ".deploying").exists():
+                raise RuntimeError("Finish deployment recovery before archiving its rollback snapshot")
+            archive_snapshots(args)
+            return
         if args.rehearse:
             started = time.monotonic()
             release = stage_release(args.root, args.sha, args.offline)
             python = args.venv / "bin/python" if args.venv else service_python(args, check_database=False)
             report = {"backup": args.rehearse.name, "result": "rehearsal_failed"}
             try:
-                report["schema"] = preflight(args, release, python, args.rehearse.resolve(strict=True))
+                backup = args.rehearse.resolve(strict=True)
+                if backup.suffix == ".gpg":
+                    check_passphrase(args.backup_passphrase_file)
+                    with tempfile.TemporaryDirectory(dir=args.backup_dir) as scratch:
+                        restored = Path(scratch) / "restored.sqlite"
+                        gpg_file(backup, restored, args.backup_passphrase_file, restored.parent, decrypt=True)
+                        verify_snapshot(restored)
+                        report["schema"] = preflight(args, release, python, restored)
+                else:
+                    report["schema"] = preflight(args, release, python, backup)
                 if report["schema"].get("contents", {}).get("differences"):
                     raise RuntimeError("Restored maps or measurements differ after migration")
                 report["result"] = "rehearsed"
