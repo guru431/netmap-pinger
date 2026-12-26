@@ -2,13 +2,17 @@
 import asyncio
 from contextlib import closing
 import json
+import socket
+import sqlite3
 import subprocess
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from fastapi.testclient import TestClient
 
 from netmap import monitor, netwatch, smtp_send
+from netmap.app import create_app
 from netmap.diagnostics import Diagnostics
 from netmap.model import Graph, Node
 from netmap.store import Store
@@ -36,6 +40,34 @@ def test_getent_selection_timeout_and_ping_failure(monkeypatch):
     for error in (OSError, ValueError):
         spawn.side_effect = error
         assert asyncio.run(monitor.ping("192.0.2.1", 1))[0] == "local_error"
+
+
+def test_posix_without_getent_uses_separate_bounded_system_resolvers(monkeypatch, tmp_path):
+    app = create_app(tmp_path / "map.db", monitoring=False)
+    posix = SimpleNamespace(name="posix", defpath="/bin:/usr/bin")
+    monkeypatch.setattr("netmap.app.os", posix)
+    monkeypatch.setattr(monitor, "os", posix)
+    monkeypatch.setattr("shutil.which", lambda *args, **kwargs: None)
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *a, **kw: [
+        (socket.AF_INET6, None, None, None, ("fe80::1", 0, 0, 2)),
+        (socket.AF_INET, None, None, None, ("192.0.2.7", 0)),
+    ])
+    with TestClient(app) as client:
+        resolver = app.state.monitor.resolver
+        assert resolver is not app.state.interactive_resolver
+        for lookup in (resolver, app.state.interactive_resolver):
+            assert client.portal.call(lookup, "router.example", 1) == "192.0.2.7"
+
+
+def test_posix_ping_uses_integer_wait_but_checks_the_fractional_limit(monkeypatch):
+    monkeypatch.setattr(monitor, "os", SimpleNamespace(name="posix", defpath="/bin:/usr/bin"))
+    proc = SimpleNamespace(communicate=AsyncMock(return_value=(b"time=750 ms", None)), returncode=0)
+    spawn = AsyncMock(return_value=proc)
+    monkeypatch.setattr(monitor.asyncio, "create_subprocess_exec", spawn)
+    for timeout, wait, status in ((0.5, "1", "down"), (1.2, "2", "up"), (2.0, "2", "up")):
+        assert asyncio.run(monitor.ping("192.0.2.1", timeout))[0] == status
+        args = spawn.call_args.args
+        assert args[args.index("-W") + 1] == wait
 
 
 def test_cached_resolution_is_shared_and_expires():
@@ -109,12 +141,32 @@ def test_batching_and_cache_invalidation_on_stale_boundary():
         assert not db.result("192.0.2.1", "down", 99, None)
 
 
+@pytest.mark.parametrize("legacy_columns, values, expected", [
+    ("attempts INTEGER, delivered_at REAL", (3, 150), (3, 150, None)),
+    ("delivered_at REAL, failure TEXT", (None, "SMTPError"), (0, None, "SMTPError")),
+])
+def test_delivery_migration_preserves_fields_by_name(tmp_path, legacy_columns, values, expected):
+    path = tmp_path / "legacy.sqlite"
+    with closing(sqlite3.connect(path)) as conn, conn:
+        conn.execute(f"""CREATE TABLE netwatch_delivery_events (
+            message_id TEXT PRIMARY KEY, node_id TEXT, node_name TEXT, event TEXT, queued_at REAL,
+            {legacy_columns})""")
+        conn.execute("INSERT INTO netwatch_delivery_events VALUES ('m','n','Node','down',100,?,?)", values)
+    with closing(Store(path, clock=lambda: 200)) as store:
+        event, = store.netwatch.delivery_events(200)
+        assert (event["attempts"], event["delivered_at"], event["failure"]) == expected
+        store.netwatch.prune_delivery_events(31 * 86400)
+        assert not store.conn.execute("SELECT 1 FROM netwatch_delivery_events").fetchone()
+
+
 def test_mail_subprocess_preserves_partial_ack_and_safe_error(monkeypatch):
+    monkeypatch.setenv("NETMAP_SMTP_PASSWORD", "private")
     messages = [("one", "test", "body"), ("two", "test", "body")]
 
     def run(argv, **kwargs):
         assert argv[-1] == "netmap.smtp_send"
         assert "private" not in " ".join(argv)
+        assert "NETMAP_SMTP_PASSWORD" not in kwargs["env"]
         assert json.loads(kwargs["input"])["messages"] == [list(m) for m in messages]
         return SimpleNamespace(stdout=b'{"sent":true}\n', returncode=1,
                                stderr=b'{"code":554,"error":"SMTPDataError","text":"private"}')
@@ -176,6 +228,10 @@ def test_smtps_credentials_and_loopback_relay(monkeypatch, tmp_path):
     monkeypatch.setenv("NETMAP_SMTP_TLS", "ssl")
     config = netwatch.smtp_config()
     assert config["port"] == 465 and config["password"] == "private"
+    monkeypatch.setenv("NETMAP_SMTP_PASSWORD", "from-env")
+    for _ in range(2):
+        assert netwatch.smtp_config()["password"] == "from-env"
+    monkeypatch.delenv("NETMAP_SMTP_PASSWORD")
     actions = []
 
     class Relay:

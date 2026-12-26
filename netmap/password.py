@@ -18,10 +18,9 @@ class PasswordFile:
         # authenticated with the same password cannot both replace it.
         with self.lock:
             verified = self._htpasswd("-vi", self.path, current)
-            if verified.returncode:
-                if verified.stderr.strip() == b"password verification failed":
-                    return False
-                verified.check_returncode()
+            if verified.returncode == 3:  # Apache htpasswd: ERR_PWMISMATCH
+                return False
+            verified.check_returncode()
 
             with NamedTemporaryFile(dir=self.path.parent, prefix=".htpasswd-", delete=False) as temp:
                 staged = Path(temp.name)

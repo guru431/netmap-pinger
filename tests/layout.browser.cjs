@@ -38,7 +38,8 @@ async function check(browserType, mobile=false) {
   let browser,passed=false;
   try {
     browser=await browserType.launch({headless:true});
-    const context = await browser.newContext({viewport:mobile?{width:390,height:844}:{width:1366,height:900},hasTouch:mobile});
+    const context = await browser.newContext({viewport:mobile?{width:390,height:844}:{width:1366,height:900},hasTouch:mobile,
+      timezoneId:'Asia/Tokyo'});
     const page = await context.newPage();
     page.setDefaultTimeout(5000);
     await page.addInitScript(() => {
@@ -88,7 +89,8 @@ async function check(browserType, mobile=false) {
         }
       }
       if(name==='/api/state'){
-        if(url.searchParams.get('map_id')==='404')return route.fulfill({status:404,json:{detail:'Missing'}});
+        if(url.searchParams.get('map_id')==='404')return route.fulfill({status:404,
+          headers:{'X-Netmap-Error':'map-unavailable'},json:{detail:'Missing'}});
         if(stateUnavailable)return route.fulfill({status:503,body:'Fixture outage'});
         const map=account&&maps.find(map=>map.id===Number(url.searchParams.get('map_id')||1));
         const nodes=Object.fromEntries(stored.nodes.map(node=>{
@@ -517,6 +519,14 @@ async function check(browserType, mobile=false) {
     assert.equal(historyBounds.width,'1000');
     assert.match(historyBounds.caption,/В выбранном окне: 8 с/);
     assert.equal(historyBounds.gapLabel,'последний замер перед пропуском измерений');
+    assert.deepEqual(await page.evaluate(()=>{
+      historyDisplay={server_time:118};
+      historyItems=[{id:1,status:'down',started_at:100,ended_at:114},
+        {id:2,status:'up',started_at:114,ended_at:null}];
+      drawHistoryTimeline();
+      return [...$('history-timeline').children].map(rect=>[
+        Math.round(+rect.getAttribute('x')),Math.round(+rect.getAttribute('width'))]);
+    }),[[333,667],[0,333]]);
     assert.ok(await page.evaluate(()=>{
       historyWindow=[0,10000];
       historyDisplay={server_time:10000,timeline:[[9999,10000,'up',1],[9998,9999,'down',3]]};
@@ -888,6 +898,11 @@ async function check(browserType, mobile=false) {
 
     await openAppearance();
     assert.equal(await language.inputValue(),'ru');
+    const zone=page.locator('#interface-zone');
+    const zoneLabels=page.locator('[data-zone-label]');
+    await zone.selectOption('local');
+    assert.ok((await zoneLabels.allTextContents()).every(label=>label.endsWith('Asia/Tokyo')));
+    assert.equal(await page.evaluate(()=>zonedInput(0)),'1970-01-01T09:00');
     assert.equal(await scale.locator('option[value="50"]').isDisabled(),mobile);
     await settings.locator('[data-preview="dark"]').click();
     await font.press('End');
@@ -902,6 +917,7 @@ async function check(browserType, mobile=false) {
     await page.waitForFunction(()=>document.documentElement.lang==='en');
     await page.locator('.map-node').first().waitFor();
     assert.deepEqual(await readAppearance(),{...preferences,language:'en'});
+    assert.equal(await page.locator('label[for=history-from]').textContent(),'Start, Asia/Tokyo');
     assert.equal(await page.locator('#settings-button').textContent(),'Settings');
     assert.equal(await page.locator('#search').getAttribute('placeholder'),'Name or any IP…');
     assert.equal(await page.locator('.map-node[data-id="replacement"] .node-name').textContent(),'Новый узел');
@@ -924,6 +940,8 @@ async function check(browserType, mobile=false) {
     await page.locator('#diagnostic-dialog [data-close]').first().click();
 
     await openAppearance();
+    await zone.selectOption('server');
+    assert.ok((await zoneLabels.allTextContents()).every(label=>label.endsWith('MSK')));
     assert.equal(await scale.inputValue(),scaleValue);
     assert.equal(await font.inputValue(),'150');
     assert.equal(await settings.locator('input[value="dark"]').isChecked(),true);
@@ -1109,6 +1127,9 @@ async function check(browserType, mobile=false) {
     await page.locator('#maps-button').click();
     assert.equal(await mapsDialog.getByRole('button',{name:'Доступ к текущей карте'}).count(),0);
     await mapsDialog.getByRole('button',{name:'Создать карту'}).waitFor();
+    await page.route('**/api/state?**',route=>route.fulfill({status:404,body:'Unknown route'}),{times:1});
+    await page.evaluate(()=>refresh());
+    assert.ok(await page.evaluate(()=>graph&&state.map_id===2&&$('maps-dialog').open&&!$('unavailable-map').open));
     if(browserType.name()==='chromium'){
       account=null;stored={...fixture(),revision:10};
       await page.goto('https://netmap.test/');
@@ -1277,6 +1298,22 @@ async function check(browserType, mobile=false) {
         await page.locator('.map-node').first().waitFor();
         await page.locator('#toggle-list').click();
         assert.ok(await page.locator('#search').evaluate(el=>el===document.activeElement));
+        const filter=page.locator('#filter');
+        const rows=page.locator('#node-list .node-button:visible');
+        for(const [status,id] of [['down','b'],['partial','c']]){
+          await page.evaluate(status=>{state.nodes.a.status=status;updateState();},status);
+          const counter=page.locator('#summary [data-filter="'+status+'"]');
+          assert.equal(await counter.locator('strong').textContent(),'1');
+          await counter.click();
+          assert.deepEqual(await rows.evaluateAll(items=>items.map(item=>item.dataset.id)),[id]);
+          await filter.selectOption('all');
+          await filter.selectOption(status);
+          assert.deepEqual(await rows.evaluateAll(items=>items.map(item=>item.dataset.id)),[id]);
+          await filter.selectOption(status+'-all');
+          assert.equal(await rows.count(),2);
+        }
+        await filter.selectOption('all');
+        await page.evaluate(()=>refresh());
         for(const target of ['пример.рф','xn--e1afmkfd.xn--p1ai']){
           await page.locator('#search').fill(target);
           assert.equal(await page.locator('#node-list .node-button:visible').count(),1);

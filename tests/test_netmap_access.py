@@ -431,9 +431,21 @@ def test_empty_policy_blocks_dns_and_archived_maps_are_lazy(managed_db, monkeypa
         assert client.app.state.diagnostics.active == 0
         assert client.put(f"/api/maps/{ident}/archive", headers=owner, json={"archived": True}).status_code == 200
         assert client.post(check, headers=owner, json=body).status_code == 409
-        assert client.get("/api/state" + suffix, headers=owner).json()["nodes"]["n"]["status"] == "paused"
+        paused = client.get("/api/state" + suffix, headers=owner).json()
+        assert paused["nodes"]["n"]["status"] == "paused"
+        params = {key: paused[key] for key in ("revision", "state_version", "generation")}
+        params["map_id"] = ident
+        unchanged = client.get("/api/state", params=params, headers=owner).json()
+        assert unchanged["state_version"] == paused["state_version"] and "nodes" not in unchanged
+        denied = client.get("/api/state", params=params, headers=admin)
+        assert denied.status_code == 404 and denied.headers["X-Netmap-Error"] == "map-unavailable"
         assert client.get("/api/operations", headers=owner).json()["maps"][0]["collector"]["paused_reason"] == "archived"
         assert ident not in client.app.state.monitors
+        assert client.put(f"/api/maps/{ident}/archive", headers=owner, json={"archived": False}).status_code == 200
+        resumed = client.get("/api/state", params=params, headers=owner).json()
+        assert resumed["monitoring_paused"] is None and resumed["nodes"]["n"]["status"] != "paused"
+        assert client.put(f"/api/maps/{ident}/archive", headers=owner, json={"archived": True}).status_code == 200
+        assert client.get("/api/state", params=params, headers=owner).json()["nodes"]["n"]["status"] == "paused"
 
 
 def test_generation_and_permissions_protect_work_and_policies(managed_db):

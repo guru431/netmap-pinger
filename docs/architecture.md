@@ -11,11 +11,13 @@ For the running services and their connections, see the [deployment diagram](../
 2. [app.py](../netmap/app.py) checks mutations in `browser_boundary` (`X-Netmap-Request: 1`, `Origin` and `Sec-Fetch-Site`).
    Use `map_scope` for reads and `editable_map` for writes, polling and diagnostics. Keep authorization before large body parsing in `MapBodyRoute`.
    [access.py](../netmap/access.py) handles sessions and administration. [Accounts.map_access](../netmap/accounts.py) applies the strongest direct or group grant on shared maps. Even administrators cannot open another owner's personal map.
+   For HTTP 404 the browser closes the map only when the response includes `X-Netmap-Error: map-unavailable`. A missing resource within a map leaves the editor open.
 3. [model.py](../netmap/model.py) validates the graph. [MapStore.save](../netmap/store.py) matches the map ID and revision in the update itself.
    A stale revision or mismatched `X-Netmap-Generation` on preview or save returns HTTP 409 with `X-Netmap-Error: revision-conflict`.
    Reload the map and review the edit. A restart can change the generation even when the revision matches.
    Maintenance and policy forms send the generation from their own read. Polling can pass the previous
    `state_version`, revision and generation to reuse unchanged nodes until their freshness changes.
+   After authorization, state requests can reuse monitors for up to eight recently viewed paused maps. `sync_monitors()` clears this cache when map ownership or activity changes.
 
 For a new database, use [import_friendly.py](../netmap/import_friendly.py) with a [prepared Friendly Pinger bundle](guide.ru.md#импорт-friendly-pinger).
 For [export](guide.ru.md#экспорт-карты), `GET /api/export?format=friendly` uses saved coordinates. In Diagram view,

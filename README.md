@@ -82,7 +82,7 @@ Click any image to open it at full size. The [gallery](docs/screenshots/README.m
 | Component | Requirement |
 | --- | --- |
 | Server | Python 3.11 or later on Linux or Windows, with local disk space for SQLite. |
-| Monitoring and diagnostics | Linux uses `iputils-ping`, `traceroute`, `coreutils` and `getent`. Windows uses the built-in `ping.exe` and `tracert.exe`. |
+| Monitoring and diagnostics | Linux uses `iputils-ping`, `traceroute` and `coreutils`. Windows uses the built-in `ping.exe` and `tracert.exe`. Hostnames are resolved with `getent` on Linux when available, otherwise with the system resolver. |
 | Interface | A modern browser. No frontend build step is required. |
 
 Clone the [repository](https://github.com/guru431/netmap-pinger) and run the commands for your system from the repository root.

@@ -60,8 +60,9 @@ class MapStore:
     def save(self, graph: Graph, *, gap_after=None, observed_at=None, audit=None, snapshot=False, pause=None) -> Graph:
         updated = graph.model_copy(update={"revision": graph.revision + 1})
         now = self.clock() if observed_at is None else observed_at
-        with self.conn:
-            if not self.conn.in_transaction:
+        owns_transaction = not self.conn.in_transaction
+        with self.conn if owns_transaction else nullcontext():
+            if owns_transaction:
                 self.conn.execute("BEGIN IMMEDIATE")
             previous = self.graph()
             if previous.revision != graph.revision:

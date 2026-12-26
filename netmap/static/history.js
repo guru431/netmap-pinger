@@ -119,19 +119,20 @@ function drawHistoryTimeline(){
   timeline.toggleAttribute('hidden',!oneEntity||!historyWindow);timeline.replaceChildren();if(timeline.hasAttribute('hidden'))return;
   const [start,until]=historyWindow,end=Math.min(until,historyDisplay?.server_time??until);
   if(end<=start){timeline.setAttribute('hidden','');return;}
-  const items=historyDisplay?.timeline?.map(([display_start,display_end,status,id])=>
-    ({display_start,display_end,status,id,display_duration:display_end-display_start}))??historyItems;
+  const items=historyDisplay?.timeline??historyItems.map(item=>[
+    Math.max(start,item.display_start??item.started_at),Math.min(end,item.display_end??item.ended_at??end),
+    item.status,item.id]);
   for(const ts of [start,(start+end)/2,end])ticks.append(html('span','',historyTime(ts)));
   const priority={up:0,paused:1,unmonitored:1,unknown:1,gap:2,stale:3,partial:4,error:5,down:6};
   function bounds(left,right){
     const width=Math.min(1000,Math.max(1,1000*(right-left)/(end-start)));
     return {width,x:Math.max(0,Math.min(1000-width,1000*(left-start)/(end-start)))};
   }
-  for(const item of [...items].reverse().sort((a,b)=>(priority[a.status]??1)-(priority[b.status]??1))){
-    const left=item.display_start,right=item.display_end;if(right<left)continue;
-    const rect=elem('rect',{...bounds(left,right),y:0,height:42,fill:colors[item.status]||colors.unknown,tabindex:0,role:'button','aria-label':`${labels[item.status]}, ${historyTime(left)}`});
-    rect.append(elem('title',{},tr("{0}\n{1} — {2}\nВ выбранном окне: {3}", labels[item.status], historyTime(left), historyTime(right), historyDuration(item.display_duration))));
-    const focus=()=>{const row=$(`history-event-${item.id}`);notice('timeline-status',row?'':tr("Событие скрыто фильтром или находится на другой странице."));row?.scrollIntoView({block:'nearest'});row?.focus({preventScroll:true});};
+  for(const [left,right,status,id] of [...items].reverse().sort((a,b)=>(priority[a[2]]??1)-(priority[b[2]]??1))){
+    if(!Number.isFinite(left)||!Number.isFinite(right)||right<left)continue;
+    const rect=elem('rect',{...bounds(left,right),y:0,height:42,fill:colors[status]||colors.unknown,tabindex:0,role:'button','aria-label':`${labels[status]}, ${historyTime(left)}`});
+    rect.append(elem('title',{},tr("{0}\n{1} — {2}\nВ выбранном окне: {3}", labels[status], historyTime(left), historyTime(right), historyDuration(right-left))));
+    const focus=()=>{const row=$(`history-event-${id}`);notice('timeline-status',row?'':tr("Событие скрыто фильтром или находится на другой странице."));row?.scrollIntoView({block:'nearest'});row?.focus({preventScroll:true});};
     rect.addEventListener('click',focus);rect.addEventListener('keydown',e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();focus();}});timeline.append(rect);
   }
   for(const [left,right] of historyDisplay?.work_spans||[]){

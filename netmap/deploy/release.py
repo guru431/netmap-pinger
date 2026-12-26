@@ -78,6 +78,10 @@ def check_backup_dir(database, directory):
         raise RuntimeError("Backup directory cannot be a symlink")
     if directory.resolve().is_relative_to(database.parent.resolve()):
         raise RuntimeError("Backups must be outside the service data directory")
+    ensure_private_directory(directory)
+
+
+def ensure_private_directory(directory):
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     metadata = directory.stat()
     if os.name == "posix" and (metadata.st_uid != os.geteuid() or stat.S_IMODE(metadata.st_mode) != 0o700):
@@ -264,7 +268,7 @@ def service_python(args, *, check_database=True):
 
 
 def check_environment(args, gid):
-    for name in ("git", "runuser", "ping", "stdbuf", "traceroute", "getent"):
+    for name in ("git", "runuser", "ping", "stdbuf", "traceroute"):
         if not shutil.which(name):
             raise RuntimeError(f"Missing executable: {name}")
     low, high = map(int, Path("/proc/sys/net/ipv4/ping_group_range").read_text().split())
@@ -475,7 +479,7 @@ def mounted_archive(args):
         raise RuntimeError(f"Backup filesystem is not mounted: {mount}")
     if args.backup_dir.stat().st_dev == mount.stat().st_dev:
         raise RuntimeError("SQLite backup staging must be on a separate local filesystem")
-    archive.mkdir(mode=0o700, parents=True, exist_ok=True)
+    ensure_private_directory(archive)
     return archive
 
 

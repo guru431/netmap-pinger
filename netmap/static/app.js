@@ -88,7 +88,7 @@ async function api(path, options = {}, decode = response=>response.json()) {
       }else message=apiMessage(detail);
     }catch (_) { /* HTTP errors without JSON */ }
     const error=Object.assign(new Error(message),{field,status:response.status,code:response.headers.get("X-Netmap-Error")});
-    if(!signal.aborted&&!path.startsWith('api/login')&&(error.status===401||error.code==='map-unavailable'))handleSessionError(error);
+    if(!signal.aborted&&!path.startsWith('api/login'))handleSessionError(error);
     throw error;
   }
 }
@@ -287,14 +287,22 @@ function addressText(target){
   const decoded=own(state?.idna,target);
   return decoded&&typeof decoded==='string'?decoded+' · '+target:target;
 }
-let summaryFilter=false;
+function excludesOptional(status){
+  return status==='partial'||status==='down';
+}
+function summaryStatus(node){
+  const status=rawStatusFor(node.id);
+  return excludesOptional(status)?displayStatus(node,status):status;
+}
 function filteredNodes() {
   const query = $('search').value.trim().toLowerCase(), filter = $('filter').value;
   return (graph?.nodes || []).filter(n => {
-    const status = rawStatusFor(n.id);
-    if(summaryFilter&&n.allow_offline)return false;
-    return (!query || [n.name, n.kind, n.notes, n.site, ...n.addresses.map(addressText), ...Object.values(n.address_comments||{})].join(' ').toLowerCase().includes(query)) &&
-      (filter === 'all' || (filter === 'optional' ? n.allow_offline : filter === 'problem' ? !n.allow_offline&&['down','partial','error','stale'].includes(status) : status === filter));
+    if(query&&![n.name, n.kind, n.notes, n.site, ...n.addresses.map(addressText), ...Object.values(n.address_comments||{})].join(' ').toLowerCase().includes(query))return false;
+    if(filter==='all')return true;
+    if(filter==='optional')return n.allow_offline;
+    if(filter==='problem')return !n.allow_offline&&['down','partial','error','stale'].includes(rawStatusFor(n.id));
+    if(filter.endsWith('-all'))return filter===rawStatusFor(n.id)+'-all';
+    return summaryStatus(n)===filter;
   });
 }
 function iconFor(kind) {
@@ -587,7 +595,7 @@ function drawList(rebuild = false) {
   }
   const query=$('search').value.trim();
   $('list-count').textContent = [tr("{0} из {1} узлов", visible.length, graph.nodes.length),
-    query?tr("Поиск «{0}»",query):'',summaryFilter?tr("Без непостоянных узлов"):''].filter(Boolean).join(' · ');
+    query?tr("Поиск «{0}»",query):'',excludesOptional($('filter').value)?tr("Без непостоянных узлов"):''].filter(Boolean).join(' · ');
   $('clear-filters').hidden=!query&&$('filter').value==='all';
   updateSelectionHint(visibleIds);
 }
@@ -683,7 +691,6 @@ function drawDetails() {
   }
 }
 function setStatusFilter(value){
-  summaryFilter=['partial','down'].includes(value);
   $('filter').value=value;drawList();updateSummaryFilter();
   if(value!=='all'&&$('toggle-list').getAttribute('aria-expanded')==='false')$('toggle-list').click();
 }
@@ -717,9 +724,7 @@ function drawSummary(counts){
   }
   $('summary-total').firstChild.textContent=graph.nodes.length;
   for(const button of summary.querySelectorAll('[data-filter]')){
-    const status=button.dataset.filter;
-    const count=secondary.some(([value])=>value===status)
-      ?graph.nodes.filter(node=>rawStatusFor(node.id)===status).length:counts[status]||0;
+    const count=counts[button.dataset.filter]||0;
     button.firstChild.textContent=count;
     button.disabled=!count;
   }
@@ -733,7 +738,7 @@ function drawSummary(counts){
 function updateState() {
   if (!graph || !state) return;
   updateSiteOverview();
-  const counts = {}; for (const node of graph.nodes) {const s=statusFor(node.id);counts[s]=(counts[s]||0)+1;}
+  const counts = {}; for (const node of graph.nodes) {const s=summaryStatus(node);counts[s]=(counts[s]||0)+1;}
   drawSummary(counts);
   for (const node of graph.nodes) {
     const refs = nodeElements.get(node.id); if (!refs) continue;
@@ -1461,7 +1466,7 @@ $('collapse-list').onclick=()=>{
   updateListToggle();$('toggle-list').focus();
 };
 $('clear-filters').onclick=()=>{$('search').value='';setStatusFilter('all');$('search').focus();};
-$('search').addEventListener('input',()=>drawList());$('filter').addEventListener('change',()=>{summaryFilter=false;drawList();updateSummaryFilter();});
+$('search').addEventListener('input',()=>drawList());$('filter').addEventListener('change',()=>{drawList();updateSummaryFilter();});
 $('fit').addEventListener('click',fit);
 $('site-share').onclick=()=>{
   if(diagramView&&selectedSite!==null)copyLink(shareURL([['view','diagram'],['site',selectedSite]]));

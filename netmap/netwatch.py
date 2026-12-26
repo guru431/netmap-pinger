@@ -26,7 +26,7 @@ log = logging.getLogger(__name__)
 def smtp_config():
     host = os.getenv("NETMAP_SMTP_HOST")
     sender = os.getenv("NETMAP_SMTP_SENDER")
-    password = os.environ.pop("NETMAP_SMTP_PASSWORD", "")
+    password = os.getenv("NETMAP_SMTP_PASSWORD", "")
     if not password and (directory := os.getenv("CREDENTIALS_DIRECTORY")):
         path = Path(directory) / "smtp_password"
         if path.is_file():
@@ -54,7 +54,8 @@ def send_bounded(message_id=None, subject=None, body=None, *, messages=None, **s
     payload = json.dumps(dict(settings, messages=messages)).encode()
     reason, code = "SMTPError", None
     try:
-        result = subprocess.run([sys.executable, "-m", "netmap.smtp_send"], input=payload,
+        env = {key: value for key, value in os.environ.items() if key != "NETMAP_SMTP_PASSWORD"}
+        result = subprocess.run([sys.executable, "-m", "netmap.smtp_send"], input=payload, env=env,
                                 capture_output=True, timeout=SMTP_DEADLINE)
         output = result.stdout
         if result.returncode:
@@ -106,7 +107,12 @@ class Netwatch:
             failure TEXT, PRIMARY KEY(message_id,node_id)
         )""")
         if migrate:
-            conn.execute("INSERT INTO netwatch_delivery_events SELECT *, NULL FROM delivery_old")
+            legacy = {row[1] for row in columns}
+            fields = "message_id,node_id,node_name,event,queued_at,delivered_at"
+            for name in ("attempts", "failure"):
+                if name in legacy:
+                    fields += "," + name
+            conn.execute(f"INSERT INTO netwatch_delivery_events ({fields}) SELECT {fields} FROM delivery_old")
             conn.execute("DROP TABLE delivery_old")
         if "attempts" not in {row[1] for row in conn.execute("PRAGMA table_info(netwatch_outbox)")}:
             conn.execute("ALTER TABLE netwatch_outbox ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0")

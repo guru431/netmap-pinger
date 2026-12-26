@@ -77,7 +77,7 @@ async def resolve_host(target: str, timeout: float) -> str | None:
             await proc.wait()
 
 
-class WindowsDNS:
+class SocketDNS:
     def __init__(self, limit):
         self.pool = ThreadPoolExecutor(max_workers=limit, thread_name_prefix="netmap-dns")
         self.slots = asyncio.Semaphore(limit)
@@ -115,7 +115,7 @@ async def ping(target: str, timeout: float) -> tuple[str, float | None, str]:
         target = address(target)  # defense in depth: target can never be an option or shell expression
         args = (["ping.exe", "-n", "1", "-w", str(math.ceil(timeout * 1000)), target]
                 if os.name == "nt" else
-                ["ping", "-n", "-c", "1", "-W", str(timeout), "--", target])
+                ["ping", "-n", "-c", "1", "-W", str(math.ceil(timeout)), "--", target])
         proc = await asyncio.create_subprocess_exec(
             *args, env=probe_env(), stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
         output, _ = await asyncio.wait_for(proc.communicate(), timeout + 1)

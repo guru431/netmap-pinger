@@ -5,7 +5,7 @@ import argparse
 import asyncio
 from contextlib import ExitStack, asynccontextmanager, suppress
 from email.utils import make_msgid
-from functools import partial
+from functools import lru_cache, partial
 from ipaddress import ip_address
 import json
 import logging
@@ -13,6 +13,7 @@ import math
 import os
 from pathlib import Path
 from secrets import token_urlsafe
+import shutil
 import subprocess
 from typing import Annotated, Literal
 from urllib.parse import urlsplit
@@ -34,7 +35,7 @@ from .export_friendly import DiagramLayout, export_friendly
 from .history import History
 from .model import (MAX_BODY_BYTES, AddressText, Channel, Graph, Node, Settings, StrictModel,
                     address, replacement_preview, stored_graph)
-from .monitor import DNSCache, Monitor, WindowsDNS, resolve_host
+from .monitor import DNSCache, Monitor, SocketDNS, probe_env, resolve_host
 from .netwatch import MAIL_SHUTDOWN_TIMEOUT, DeliveryError, send_bounded, smtp_config
 from .password import PasswordFile
 from .store import Conflict, Store, writer_lock
@@ -115,7 +116,7 @@ def resolve_map(request: Request, map_id: int | None, *, allow_empty=False):
     entry = next(app.accounts.map_access(user, map_id), None)
     if entry is None and not (allow_empty and map_id is None):
         raise HTTPException(404, "Карта не найдена", headers={"X-Netmap-Error": "map-unavailable"})
-    monitor = (app.monitors.get(entry["id"]) or app.make_monitor(entry["id"])) if entry else None
+    monitor = (app.monitors.get(entry["id"]) or app.snapshot_monitor(entry["id"])) if entry else None
     return monitor, user, entry
 
 
@@ -236,7 +237,7 @@ async def resolve_target(monitor, target, state, *, fresh=False):
         return target
     try:
         timeout = min(monitor.settings.timeout, 5)
-        resolver = state.interactive_resolver if isinstance(monitor.resolver, WindowsDNS) else monitor.resolver
+        resolver = state.interactive_resolver if isinstance(monitor.resolver, SocketDNS) else monitor.resolver
         async with asyncio.timeout(timeout * 2), state.interactive_dns:
             if monitor.blocked():
                 return None
@@ -289,9 +290,16 @@ def create_app(db_path=DEFAULT_DB, *, monitoring=True, probe=None, body_limit=MA
             local_time(0)  # Validate the configured IANA zone at startup.
             app.state.history_slots = asyncio.Semaphore(3)
             app.state.interactive_dns = asyncio.Semaphore(3)
-            app.state.interactive_resolver = WindowsDNS(3) if os.name == "nt" else resolve_host
-            if isinstance(app.state.interactive_resolver, WindowsDNS):
-                resolvers.append(app.state.interactive_resolver)
+            getent = os.name != "nt" and shutil.which("getent", path=probe_env()["PATH"])
+
+            def make_resolver(limit):
+                if getent:
+                    return resolve_host
+                resolver = SocketDNS(limit)
+                resolvers.append(resolver)
+                return resolver
+
+            app.state.interactive_resolver = make_resolver(3)
             app.state.checking = set()
             app.state.monitors = {}
             app.state.policies = {}
@@ -311,11 +319,8 @@ def create_app(db_path=DEFAULT_DB, *, monitoring=True, probe=None, body_limit=MA
             owner_limits = {}
             cache = DNSCache()
             for original, probes, dns in (("initial", 48, 3), ("shared", 8, 1), ("personal", 8, 1)):
-                resolver = WindowsDNS(dns) if os.name == "nt" else resolve_host
-                if isinstance(resolver, WindowsDNS):
-                    resolvers.append(resolver)
                 limits[original] = {"probe_limit": asyncio.Semaphore(probes),
-                                    "dns_limit": asyncio.Semaphore(dns), "resolver": resolver}
+                                    "dns_limit": asyncio.Semaphore(dns), "resolver": make_resolver(dns)}
 
             def start_task(awaitable):
                 task = asyncio.create_task(awaitable)
@@ -348,9 +353,11 @@ def create_app(db_path=DEFAULT_DB, *, monitoring=True, probe=None, body_limit=MA
                                   workers=48 if map_id == 1 else 4, **limits[pool], **({"probe": probe} if probe else {}))
                 return monitor
 
-            app.state.make_monitor = make_monitor
+            # Keep conditional reads cheap without retaining every archived graph or starting a collector.
+            app.state.snapshot_monitor = lru_cache(maxsize=8)(make_monitor)
 
             def sync_monitors():
+                app.state.snapshot_monitor.cache_clear()
                 eligible = accounts.monitor_maps()
                 paused = {map_id: reason for map_id, reason in eligible.items() if reason}
                 active = eligible.keys() - paused.keys()

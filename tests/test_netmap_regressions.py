@@ -14,7 +14,7 @@ from netmap.app import create_app
 from netmap.enrichment_files import publish_pair
 from netmap.diagnostics import Diagnostics
 from netmap.model import Graph, Node, Settings
-from netmap.monitor import Monitor, WindowsDNS
+from netmap.monitor import Monitor, SocketDNS
 from netmap.store import Store
 
 
@@ -248,7 +248,7 @@ def test_ping_preflight_uses_local_loopback_and_rejects_broken_binary():
     asyncio.run(scenario())
 
 
-def test_windows_resolver_holds_slot_until_system_call_finishes(monkeypatch):
+def test_socket_resolver_holds_slot_until_system_call_finishes(monkeypatch):
     released, entered = threading.Event(), threading.Event()
     calls = []
 
@@ -259,7 +259,7 @@ def test_windows_resolver_holds_slot_until_system_call_finishes(monkeypatch):
         return [(socket.AF_INET, None, None, None, ("192.0.2.4", 0))]
 
     async def scenario():
-        resolver = WindowsDNS(1)
+        resolver = SocketDNS(1)
         try:
             assert await resolver("one.example", 0.01) is None
             assert await asyncio.to_thread(entered.wait, 3)

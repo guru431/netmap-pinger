@@ -28,6 +28,32 @@ def test_backup_retention_uses_snapshot_numbers_and_ignores_other_files(tmp_path
     }
 
 
+def test_mounted_archive_requires_a_private_directory_owned_by_the_release_user(tmp_path, monkeypatch):
+    archive = tmp_path / "archive"
+    archive.mkdir()
+    local = SimpleNamespace(stat=lambda: SimpleNamespace(st_dev=-1))
+    args = SimpleNamespace(backup_dir=local, backup_mount=tmp_path, backup_archive=archive)
+    monkeypatch.setattr(release, "os", SimpleNamespace(name="posix", geteuid=lambda: 42))
+    monkeypatch.setattr(Path, "is_mount", lambda path: path == tmp_path)
+    metadata = SimpleNamespace(st_uid=42, st_mode=0o040755)
+    stat = Path.stat
+
+    def mounted_stat(path, **kwargs):
+        if path == archive and kwargs.get("follow_symlinks", True):
+            return metadata
+        return stat(path, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", mounted_stat)
+    with pytest.raises(RuntimeError, match="0700"):
+        release.mounted_archive(args)
+    metadata.st_mode = 0o040700
+    metadata.st_uid = 99
+    with pytest.raises(RuntimeError, match="0700"):
+        release.mounted_archive(args)
+    metadata.st_uid = 42
+    assert release.mounted_archive(args) == archive
+
+
 def test_archive_keeps_local_snapshot_and_previous_copies_on_failed_round_trip(tmp_path, monkeypatch):
     archive = tmp_path / "archive"
     archive.mkdir()

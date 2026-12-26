@@ -99,17 +99,20 @@ def test_htpasswd_uses_service_path_without_passing_environment(tmp_path, monkey
     executable = str(tmp_path / "apache" / "htpasswd")
     monkeypatch.setattr("shutil.which", lambda name: executable if name == "htpasswd" else None)
     store = PasswordFile(tmp_path / "passwords")
-    monkeypatch.setattr("shutil.which", lambda name: None)
+    monkeypatch.setattr("shutil.which", lambda name, **kwargs: None)
     calls = []
 
     def run(args, **kwargs):
         calls.append(args)
         assert kwargs["env"] == {"LC_ALL": "C", "TMPDIR": str(tmp_path)}
-        return subprocess.CompletedProcess(args, 3, stderr=b"password verification failed")
+        return subprocess.CompletedProcess(args, 3, stderr=b"htpasswd: password verification failed")
 
     monkeypatch.setattr(subprocess, "run", run)
     assert not store.change(b"old", b"new")
     assert calls == [[executable, "-vi", str(store.path), "admin"]]
+    monkeypatch.setattr(subprocess, "run", lambda *a, **kw: subprocess.CompletedProcess([], 1))
+    with pytest.raises(subprocess.CalledProcessError):
+        store.change(b"old", b"new")
     with pytest.raises(FileNotFoundError, match="htpasswd"):
         PasswordFile(store.path).change(b"old", b"new")
     monkeypatch.setenv("NETMAP_PASSWORD_FILE", str(store.path))
@@ -542,6 +545,21 @@ def test_topology_requires_unique_ids_and_valid_edges():
         Graph(nodes=graph.nodes, edges=[Edge(id="e", from_id="server", to_id="missing")])
     with pytest.raises(ValidationError):
         Graph(edges=[Edge(id="e", points=[(float("nan"), 0), (1, 1)])])
+
+
+def test_save_leaves_commit_and_rollback_to_the_outer_transaction():
+    with closing(Store(":memory:", clock=lambda: 100)) as store:
+        original = store.graph()
+        store.conn.execute("BEGIN IMMEDIATE")
+        store.save(topology(["192.0.2.1"]), snapshot=True)
+        assert store.revision() == original.revision + 1
+        with pytest.raises(Conflict):
+            store.save(original)
+        assert store.conn.in_transaction and store.revision() == original.revision + 1
+        store.conn.rollback()
+        assert store.graph() == original
+        assert not store.probe_memberships()
+        assert not store.conn.execute("SELECT 1 FROM topology_backups").fetchone()
 
 
 def test_atomic_revisions_preserve_other_window_and_persist(tmp_path):

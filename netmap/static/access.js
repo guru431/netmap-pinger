@@ -90,7 +90,7 @@ $('choose-map').onclick=async event=>{
   }
 };
 function handleSessionError(error){
-  if(error.status===404&&activeMapId){
+  if(error.status===404&&error.code==='map-unavailable'&&activeMapId){
     if($('unavailable-map').open)return true;
     cancelMapGesture();
     state=graph=null;online=false;

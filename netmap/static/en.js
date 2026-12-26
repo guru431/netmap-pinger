@@ -325,6 +325,8 @@ const netmapEnglish = {
   "Доступны": "Up",
   "Частично доступны": "Partially up",
   "Недоступны": "Down",
+  "Частично доступны, включая непостоянные": "Partially up, including optional nodes",
+  "Недоступны, включая непостоянные": "Down, including optional nodes",
   "Данные устарели": "Data is stale",
   "Приостановлены": "Paused",
   "Скачать карту": "Download map",
