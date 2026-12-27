@@ -3,13 +3,15 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import suppress
+from ipaddress import ip_address
 import json
 import os
+import socket
 
 from anyio import CancelScope
 from starlette.responses import JSONResponse, StreamingResponse
 
-from .model import address
+from .model import IPERF_PORT, IperfSettings, address
 from .monitor import probe_env
 
 
@@ -22,6 +24,38 @@ def command(kind: str, target: str) -> list[str]:
         return (["tracert.exe", "-d", "-h", "20", "-w", "1000", target] if os.name == "nt" else
                 ["stdbuf", "-oL", "traceroute", "-n", "-m", "20", "-q", "1", "-w", "1", "--", target])
     raise ValueError("Неизвестная команда")
+
+
+def iperf_command(target: str, port: int, settings: IperfSettings, *, reverse: bool) -> list[str]:
+    # iperf3 applies -b independently to each stream. The form specifies the total.
+    per_stream = max(1, int(settings.bandwidth_mbps * 1_000_000 / settings.streams)) if settings.bandwidth_mbps else 0
+    args = ["iperf3", "-c", str(ip_address(target)), "-p", str(port), "-P", str(settings.streams),
+            "-t", str(settings.duration), "-b", str(per_stream), "-f", "m", "--forceflush", "--connect-timeout", "5000"]
+    if settings.protocol == "udp":
+        args.append("-u")
+    if settings.block_size is not None:
+        args.extend(["-l", str(settings.block_size)])
+    if reverse:
+        args.append("-R")
+    return args
+
+
+async def tcp_status(target: str, port: int) -> str:
+    ip = ip_address(target)
+    family = socket.AF_INET6 if ip.version == 6 else socket.AF_INET
+    try:
+        with socket.socket(family, socket.SOCK_STREAM) as sock:
+            sock.setblocking(False)
+            # Windows may take just over two seconds to report a refused connection.
+            async with asyncio.timeout(2.5):
+                await asyncio.get_running_loop().sock_connect(sock, (str(ip), port))
+        return "open"
+    except TimeoutError:
+        return "timeout"
+    except ConnectionRefusedError:
+        return "refused"
+    except OSError:
+        return "error"
 
 
 def event(**data) -> bytes:
@@ -58,15 +92,30 @@ class Diagnostics:
         self.active += 1
         return True
 
-    def response(self, kind: str, target: str, reservation=None):
-        return DiagnosticResponse(self, kind, target, reservation)
+    def response(self, kind: str, target: str, reservation=None, **options):
+        events = self.stream(kind, target, release=False, **options)
+        return DiagnosticResponse(self, events, reservation)
 
-    async def stream(self, kind: str, target: str, *, release=True):
+    async def stream(self, kind: str, target: str, *, release=True, iperf: IperfSettings | None = None,
+                     iperf_port=IPERF_PORT, ports=()):
         proc = None
+        deadline = iperf.duration + 10 if iperf else self.duration
         try:
-            yield event(type="start", command=kind, target=target)
-            async with asyncio.timeout(self.duration):
-                proc = await self.spawn(*command(kind, target), stdout=asyncio.subprocess.PIPE,
+            yield event(type="start", command=kind, target=target, **({"port": iperf_port} if iperf else {}))
+            async with asyncio.timeout(deadline):
+                if kind == "tcp":
+                    opened = 0
+                    for port in ports:
+                        status = await tcp_status(target, port)
+                        opened += status == "open"
+                        yield event(type="port", port=port, status=status)
+                    yield event(type="done", returncode=0, open_ports=opened, total_ports=len(ports))
+                    return
+
+                args = (iperf_command(target, iperf_port, iperf, reverse=kind == "iperf-reverse")
+                        if iperf else command(kind, target))
+                # Cygwin iperf3 can stall if the parent is reading from the inherited pipe.
+                proc = await self.spawn(*args, stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
                                         stderr=asyncio.subprocess.STDOUT,
                                         env=probe_env())
                 # Output is streamed as it arrives; the browser renders it as plain text.
@@ -76,9 +125,11 @@ class Diagnostics:
                 code = await proc.wait()
                 yield event(type="done", returncode=code)
         except TimeoutError:
-            yield event(type="error", text={"message": "Остановлено по лимиту {0} с", "params": [self.duration]})
+            yield event(type="error", text={"message": "Остановлено по лимиту {0} с", "params": [deadline]})
         except (OSError, ValueError):
-            yield event(type="error", text="Не удалось запустить команду на сервере. Проверьте установку ping/traceroute/coreutils.")
+            message = ("Не удалось запустить iperf3. Проверьте установку на сервере мониторинга." if iperf else
+                       "Не удалось запустить команду на сервере. Проверьте установку ping/traceroute/coreutils.")
+            yield event(type="error", text=message)
         finally:
             try:
                 # Starlette cancels the streaming task when the browser disconnects.
@@ -94,10 +145,10 @@ class Diagnostics:
 
 
 class DiagnosticResponse(StreamingResponse):
-    def __init__(self, runner, kind, target, reservation):
+    def __init__(self, runner, events, reservation):
         self.reservation = reservation
         self.runner = runner
-        self.events = runner.stream(kind, target, release=False)
+        self.events = events
         super().__init__(self.events, media_type="application/x-ndjson",
                          headers={"X-Accel-Buffering": "no"})
 

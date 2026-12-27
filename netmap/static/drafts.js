@@ -63,6 +63,7 @@ function restoreDrafts(){
       const dialog=$(dialogId);
       dialog.dataset.revision=draft.revision;
       dialog.dataset.generation='-1'; // Always review restored data against the current topology.
+      if(form.id==='settings-form')syncIperfSize('settings-iperf');
       if(draft.addresses){updateNetwatchControl();updateEditorAddressStates();}
     }
   }catch{/* An unavailable storage area must not prevent login. */}

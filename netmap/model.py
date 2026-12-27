@@ -12,6 +12,9 @@ from pydantic_core import PydanticCustomError
 
 MAX_BODY_BYTES = 16 * 1024 * 1024
 AddressText = Annotated[str, Field(max_length=512)]
+Port = Annotated[int, Field(strict=True, ge=1, le=65535)]
+TCPPorts = Annotated[list[Port], Field(max_length=16), AfterValidator(lambda ports: list(dict.fromkeys(ports)))]
+IPERF_PORT = 5201
 CONTROL = re.compile(r"[\x00-\x1f]")
 MULTILINE_CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f]")
 Channel = Literal["lan", "sites-vpn", "openvpn", "wg-my", "wg-work", "wan", "internet"]
@@ -63,6 +66,9 @@ class Node(StrictModel):
     address_comments: dict[AddressText, str] = Field(default_factory=dict)
     site: str = Field(default="", max_length=100)
     address_channels: dict[AddressText, Channel] = Field(default_factory=dict)
+    # Keep existing maps at the JSON size limit editable until diagnostics are configured.
+    iperf_port: Port = Field(default=IPERF_PORT, exclude_if=lambda port: port == IPERF_PORT)
+    tcp_ports: TCPPorts = Field(default_factory=list, exclude_if=lambda ports: not ports)
     x: float = Field(ge=-1e7, le=1e7)
     y: float = Field(ge=-1e7, le=1e7)
     kind: str = Field(default="computer", max_length=100)
@@ -168,10 +174,25 @@ class Edge(StrictModel):
         return points
 
 
+class IperfSettings(StrictModel):
+    protocol: Literal["tcp", "udp"] = "tcp"
+    streams: int = Field(default=1, ge=1, le=16, strict=True)
+    duration: int = Field(default=10, ge=1, le=300, strict=True)
+    bandwidth_mbps: float = Field(default=10, ge=0, le=1_000_000, strict=True)
+    block_size: int | None = Field(default=None, ge=1, le=1048576, strict=True)
+
+    @model_validator(mode="after")
+    def valid_udp_size(self):
+        if self.protocol == "udp" and self.block_size is not None and not 16 <= self.block_size <= 65507:
+            raise ValueError("Размер пакета UDP должен быть от 16 до 65507 байт")
+        return self
+
+
 class Settings(StrictModel):
     interval: float = Field(default=15, ge=5, le=3600)
     timeout: float = Field(default=3, ge=0.2, le=30)
     concurrency: int = Field(default=32, ge=1, le=64)
+    iperf: IperfSettings = Field(default_factory=IperfSettings, exclude_if=lambda options: options == IperfSettings())
     netwatch_recipient: str = Field(default="", max_length=254)
     netwatch_minutes: int = Field(default=10, ge=1, le=525600, strict=True)
 
@@ -280,7 +301,7 @@ def replacement_preview(current: Graph, proposed: Graph) -> dict:
                 "reordered": reordered}
 
     def node_description(node, graph):
-        return node.model_dump()
+        return node.model_dump() | {"iperf_port": node.iperf_port, "tcp_ports": node.tcp_ports}
 
     current_nodes, proposed_nodes = ({node.id: node for node in graph.nodes} for graph in (current, proposed))
 
@@ -293,6 +314,8 @@ def replacement_preview(current: Graph, proposed: Graph) -> dict:
     current_targets = {target for node in current.nodes if node.enabled for target in node.addresses}
     proposed_targets = {target for node in proposed.nodes if node.enabled for target in node.addresses}
     current_settings, proposed_settings = current.settings.model_dump(), proposed.settings.model_dump()
+    current_settings["iperf"] = current.settings.iperf.model_dump()
+    proposed_settings["iperf"] = proposed.settings.iperf.model_dump()
     return {
         "revision": current.revision,
         "nodes": changes({n.id: n for n in current.nodes}, {n.id: n for n in proposed.nodes}, node_description),

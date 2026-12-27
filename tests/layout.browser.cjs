@@ -53,6 +53,7 @@ async function check(browserType, mobile=false) {
     });
     const errors=[];page.on('pageerror',error=>errors.push(error.message));
     let stored=fixture(),writes=0,rejectSave=false,diagnosticCalls=0,statisticsQuery;
+    const networkTests=[];
     let partialAddress=false,stateUnavailable=false;
     const awaitingProbe=new Set();
     let availableWatch=null,watchRequests=0,remoteRevisions=0,heldSave=null;
@@ -211,6 +212,15 @@ async function check(browserType, mobile=false) {
           stopped_targets:['192.0.2.2']}});
       }
       if(name==='/api/diagnostics'){
+        const request=route.request().postDataJSON();
+        if(['iperf','iperf-reverse','tcp'].includes(request.command)){
+          networkTests.push(request);
+          const events=request.command==='tcp'?
+            [{type:'port',port:22,status:'open'},{type:'port',port:443,status:'refused'},
+             {type:'done',returncode:0,open_ports:1,total_ports:2}]:
+            [{type:'line',text:request.command+' 8.00 Mbits/sec'},{type:'done',returncode:0}];
+          return route.fulfill({contentType:'application/x-ndjson',body:events.map(row=>JSON.stringify(row)+'\n').join('')});
+        }
         diagnosticCalls++;
         if(diagnosticCalls===1)return route.fulfill({status:502,contentType:'text/html',body:'<h1>Bad gateway</h1>'});
         if(diagnosticCalls===3)return route.fulfill({contentType:'application/x-ndjson',
@@ -668,6 +678,9 @@ async function check(browserType, mobile=false) {
     assert.deepEqual(stored,beforeDuplicate);assert.equal(writes,3);
     await duplicateButton.click();
     await page.locator('#node-name').fill('New router');
+    assert.equal(await page.locator('#node-iperf-port').inputValue(),'5201');
+    await page.locator('#node-iperf-port').fill('5501');
+    await page.locator('#node-tcp-ports').fill('22, 443, 22');
     await page.locator('.address-input').first().fill('192.0.2.2');
     await page.locator('.comment-input').first().fill('New LAN');
     await page.locator('#node-enabled').check();
@@ -687,7 +700,7 @@ async function check(browserType, mobile=false) {
     assert.notEqual(copy.id,original.id);
     assert.deepEqual(copy,{...original,id:copy.id,name:'New router',addresses:['192.0.2.2','router.example'],
       address_comments:{'192.0.2.2':'New LAN','router.example':'DNS\nsecondary'},address_channels:{'192.0.2.2':'lan','router.example':'wan'},
-      enabled:true,allow_offline:false,netwatch:false,x:copy.x,y:copy.y});
+      iperf_port:5501,tcp_ports:[22,443],enabled:true,allow_offline:false,netwatch:false,x:copy.x,y:copy.y});
     assert.ok(beforeDuplicate.nodes.every(n=>Math.abs(n.x-copy.x)>40||Math.abs(n.y-copy.y)>70));
     assert.deepEqual(stored.nodes.slice(0,-1),beforeDuplicate.nodes);
     assert.deepEqual(stored.edges,beforeDuplicate.edges);
@@ -802,6 +815,11 @@ async function check(browserType, mobile=false) {
     assert.equal(await page.locator('#netwatch-test').isDisabled(),true);
     assert.equal(await page.locator('#netwatch-test-status').isVisible(),false);
     await minutes.fill('3');
+    await page.locator('#settings-iperf-protocol').selectOption('udp');
+    await page.locator('#settings-iperf-streams').fill('2');
+    await page.locator('#settings-iperf-duration').fill('15');
+    await page.locator('#settings-iperf-bandwidth_mbps').fill('8');
+    await page.locator('#settings-iperf-block_size').fill('1200');
     await page.locator('#settings-dialog').getByRole('button',{name:'Сохранить'}).click();
     await waitWrites(9);
     await reloadMap('.map-node');
@@ -809,6 +827,43 @@ async function check(browserType, mobile=false) {
     assert.equal(await recipient.inputValue(),'alerts+map@example.org');
     assert.equal(await minutes.inputValue(),'3');
     await page.locator('#settings-dialog').getByRole('button',{name:'Отмена'}).click();
+    const savedIperf={protocol:'udp',streams:2,duration:15,bandwidth_mbps:8,block_size:1200};
+    assert.deepEqual(stored.settings.iperf,savedIperf);
+    await page.evaluate(id=>selectNode(id),copy.id);
+    const diagnostic=page.locator('#diagnostic-dialog');
+    const target={node_id:copy.id,target:'router.example'};
+    await page.getByRole('button',{name:'iperf3: router.example',exact:true}).click();
+    assert.equal(networkTests.length,0);
+    assert.match(await diagnostic.locator('#diagnostic-target').textContent(),/5501/);
+    assert.ok(await diagnostic.evaluate(el=>el.scrollWidth<=el.clientWidth));
+    await diagnostic.getByRole('button',{name:'Прямой тест'}).click();
+    await diagnostic.getByText('iperf 8.00 Mbits/sec').waitFor();
+    assert.deepEqual(networkTests[0],{...target,command:'iperf',options:savedIperf});
+    await diagnostic.locator('#run-iperf-protocol').selectOption('tcp');
+    await diagnostic.locator('#run-iperf-streams').fill('4');
+    await diagnostic.locator('#run-iperf-duration').fill('5');
+    await diagnostic.locator('#run-iperf-bandwidth_mbps').fill('0');
+    await diagnostic.locator('#run-iperf-block_size').fill('');
+    await diagnostic.getByRole('button',{name:'Обратный тест'}).click();
+    await diagnostic.getByText('iperf-reverse 8.00 Mbits/sec').waitFor();
+    assert.deepEqual(networkTests[1],{...target,command:'iperf-reverse',
+      options:{protocol:'tcp',streams:4,duration:5,bandwidth_mbps:0,block_size:null}});
+    await diagnostic.locator('[data-close]').first().click();
+    await page.getByRole('button',{name:'TCP-порты: router.example',exact:true}).click();
+    const ports=diagnostic.locator('#run-tcp-ports');
+    assert.equal(await ports.inputValue(),'22, 443');
+    await ports.fill('65536');
+    await diagnostic.getByRole('button',{name:'Проверить порты'}).click();
+    assert.ok(await ports.evaluate(input=>!input.validity.valid));
+    await ports.fill('22, 443');
+    await diagnostic.getByRole('button',{name:'Проверить порты'}).click();
+    await diagnostic.getByText('Доступно портов: 1 из 2').waitFor();
+    assert.match(await diagnostic.locator('pre').textContent(),/TCP 22 — Доступен\nTCP 443 — Соединение отклонено/);
+    assert.deepEqual(networkTests[2],{...target,command:'tcp',ports:[22,443]});
+    await diagnostic.locator('[data-close]').first().click();
+    await page.locator('#close-details').click();
+    assert.deepEqual(stored.settings.iperf,savedIperf);
+    assert.equal(writes,9);
     await page.locator('#statistics-button').click();
     const statistics=page.locator('#statistics-dialog');
     const plot=statistics.locator('canvas');

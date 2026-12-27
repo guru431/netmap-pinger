@@ -93,6 +93,8 @@ def test_original_map_opens_for_admin_and_grants_apply_per_map(managed_db):
         for method, endpoint, body in (
             ("PUT", "map", original["graph"]), ("POST", "map/preview", original["graph"]), ("POST", "poll", {}),
             ("POST", "diagnostics", {"node_id": "same-id", "target": TARGET, "command": "ping"}),
+            ("POST", "diagnostics", {"node_id": "same-id", "target": TARGET, "command": "iperf-reverse"}),
+            ("POST", "diagnostics", {"node_id": "same-id", "target": TARGET, "command": "tcp", "ports": [443]}),
         ):
             assert client.request(method, f"/api/{endpoint}", headers=member, json=body).status_code == 403
         assert client.get("/api/export", headers=member).status_code == 200
@@ -317,9 +319,12 @@ def test_probe_policy_checks_resolved_target_and_mail_test_uses_no_queue(managed
         monkeypatch.setattr(monitor, "resolver", resolve)
         assert client.post("/api/map/target-check", headers=admin,
                            json={"target": "service.example"}).json()["status"] == "denied"
-        assert client.post("/api/diagnostics", headers=admin, json={
-            "node_id": "same-id", "target": "service.example", "command": "ping"}).status_code == 403
-        assert client.app.state.diagnostics.active == 0 and not client.app.state.diagnostics.owners
+        runner = client.app.state.diagnostics
+        for command in ("ping", "iperf", "iperf-reverse", "tcp"):
+            runner.last.clear()
+            body = {"node_id": "same-id", "target": "service.example", "command": command}
+            assert client.post("/api/diagnostics", headers=admin, json=body).status_code == 403
+            assert runner.active == 0 and not runner.owners
         assert client.get("/api/operations", headers=viewer).json()["mail"] is None
         assert client.post("/api/netwatch/test", headers=viewer).status_code == 403
         monkeypatch.setattr(client.app.state, "mailer", lambda *args, **kwargs: sent.append((args, kwargs)))

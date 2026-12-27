@@ -23,7 +23,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.routing import APIRoute
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 from starlette.concurrency import iterate_in_threadpool, run_in_threadpool
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
@@ -33,7 +33,7 @@ from .accounts import Accounts, QuotaExceeded, password_bytes
 from .diagnostics import Diagnostics
 from .export_friendly import DiagramLayout, export_friendly
 from .history import History
-from .model import (MAX_BODY_BYTES, AddressText, Channel, Graph, Node, Settings, StrictModel,
+from .model import (MAX_BODY_BYTES, AddressText, Channel, Graph, IperfSettings, Node, Settings, StrictModel, TCPPorts,
                     address, replacement_preview, stored_graph)
 from .monitor import DNSCache, Monitor, SocketDNS, probe_env, resolve_host
 from .netwatch import MAIL_SHUTDOWN_TIMEOUT, DeliveryError, send_bounded, smtp_config
@@ -54,10 +54,26 @@ def validate_period(since: float, until: float, *, status_code: int):
         raise HTTPException(status_code, "Начало периода должно быть раньше конца")
 
 
-class DiagnosticRequest(BaseModel):
+class DiagnosticTarget(BaseModel, extra="forbid"):
     node_id: str = Field(min_length=1, max_length=100)
     target: str = Field(min_length=1, max_length=253)
+
+
+class ProbeRequest(DiagnosticTarget):
     command: Literal["ping", "trace"]
+
+
+class IperfRequest(DiagnosticTarget):
+    command: Literal["iperf", "iperf-reverse"]
+    options: IperfSettings = Field(default_factory=IperfSettings)
+
+
+class TCPRequest(DiagnosticTarget):
+    command: Literal["tcp"]
+    ports: TCPPorts | None = None
+
+
+DiagnosticRequest = Annotated[ProbeRequest | IperfRequest | TCPRequest, Body(discriminator="command")]
 
 
 class TargetRequest(BaseModel):
@@ -930,13 +946,26 @@ def create_app(db_path=DEFAULT_DB, *, monitoring=True, probe=None, body_limit=MA
             target = await resolve_target(monitor, body.target, request.app.state, fresh=True)
             monitor, _, entry = await editable_map(resolve_map(request, entry["id"]))
             ensure_polling(request, entry)
-            node = next((n for n in monitor.store.graph().nodes if n.id == body.node_id), None)
+            graph = monitor.store.graph()
+            node = next((n for n in graph.nodes if n.id == body.node_id), None)
             if node is None or body.target not in node.addresses:
                 raise HTTPException(404, "Адрес не найден у выбранного узла")
             if monitor.blocked() or (target and not monitor.permits(target)):
                 raise HTTPException(403, "Направление запрещено политикой опроса")
             if target is None:
                 raise HTTPException(422, "Не удалось разрешить DNS-имя")
+            if isinstance(body, IperfRequest):
+                values = graph.settings.iperf.model_dump() | body.options.model_dump(exclude_unset=True)
+                try:
+                    options = IperfSettings.model_validate(values)
+                except ValidationError as exc:
+                    raise HTTPException(422, exc.errors()[0]["msg"].removeprefix("Value error, ")) from None
+                return runner.response(body.command, target, key, iperf=options, iperf_port=node.iperf_port)
+            if isinstance(body, TCPRequest):
+                ports = node.tcp_ports if body.ports is None else body.ports
+                if not ports:
+                    raise HTTPException(422, "Укажите хотя бы один TCP-порт")
+                return runner.response(body.command, target, key, ports=ports)
             return runner.response(body.command, target, key)
         except BaseException:
             runner.release(key)

@@ -21,7 +21,7 @@ let nodeElements = new Map(), edgeElements = new Map(), listElements = new Map()
 let addressElements = new Map();
 const initialAddressComments = new WeakMap(), formLocks = new WeakMap();
 let editorInstance = 0, refreshAfterWrite = false;
-let autoFit = true, followSite=false, diagnosticController = null, undoEdit=null, requestedRound=null;
+let autoFit = true, followSite=false, undoEdit=null, requestedRound=null;
 let serverGeneration = null, topologyEpoch = 0, localWrites = 0, selectedSite = null;
 const topologyHeaders=()=>serverGeneration?{'X-Netmap-Generation':serverGeneration}:{};
 const diagramOrientation = matchMedia('(orientation: portrait)');
@@ -125,6 +125,7 @@ function rebaseForm(dialog,current,fields,errorId){
     }
     fields[id]=remote;
   }
+  if(dialog.id==='settings-dialog')syncIperfSize('settings-iperf');
   dialog.dataset.revision=graph.revision;dialog.dataset.generation=topologyEpoch;
   $(errorId).textContent=[tr("Карта изменилась. Проверьте изменения и подтвердите сохранение черновика."),...changed].join(' ');
   return false;
@@ -639,7 +640,7 @@ function drawDetails() {
       statisticsButton.setAttribute('aria-label',tr("График {0}", target));
       statisticsButton.addEventListener('click',()=>openStatistics(node.id,target));
       const actions=html('div','address-actions');
-      for(const [kind,label] of [['ping','Ping'],['trace',tr("Трассировка")]]){
+      for(const [kind,label] of Object.entries(diagnosticLabels)){
         const button=html('button','',label);button.setAttribute('aria-label',`${label}: ${target}`);button.dataset.mapEdit='';
         button.addEventListener('click',()=>runDiagnostic(node,target,kind));actions.append(button);
       }
@@ -1043,6 +1044,7 @@ let pasteVersion=0;
 let draftBase=null,draftReview=null,nodeEditor=0;
 const nodeFields={name:tr("Название"),kind:tr("Тип устройства"),site:tr("Площадка"),notes:tr("Заметки"),
   enabled:tr("Мониторить этот узел"),allow_offline:tr("Допускается недоступность"),netwatch:'Netwatch',
+  iperf_port:tr("Порт iperf3"),tcp_ports:tr("TCP-порты"),
   addresses:tr("Адреса, комментарии и каналы")};
 const draftValue=(node,key)=>key==='addresses'?node?.addresses.map(target=>
   [target,own(node.address_comments,target)||'',own(node.address_channels,target)||'']):node?.[key];
@@ -1091,6 +1093,8 @@ function openNode(id=null, duplicate=false) {
   for(const target of node?.addresses||[])addAddress(target,own(node.address_comments,target)||'',own(node.address_channels,target)||'');
   if(!node)addAddress();
   updateAddressOrder();
+  $('node-iperf-port').value=node?.iperf_port??defaultIperfPort;
+  fillTCPPorts($('node-tcp-ports'),node?.tcp_ports);
   $('node-notes').value=node?.notes||'';$('node-enabled').checked=node?.enabled??true;
   $('node-allow-offline').checked=node?.allow_offline??false;
   $('node-netwatch').checked=node?.netwatch??true;
@@ -1107,6 +1111,7 @@ function edgeValues(edge){
 }
 function settingsValues(){
   return {'settings-name':graph.name,'settings-interval':String(graph.settings.interval),'settings-timeout':String(graph.settings.timeout),
+    ...iperfFieldValues('settings-iperf',graph.settings.iperf),
     'settings-netwatch-recipient':graph.settings.netwatch_recipient,'settings-netwatch-minutes':String(graph.settings.netwatch_minutes)};
 }
 function openEdge(id=null) {
@@ -1141,65 +1146,14 @@ function openSettings() {
   if(!edit){dialog.showModal();return;}
   dialog.dataset.revision=graph.revision;dialog.dataset.generation=topologyEpoch;
   $('topology-versions').open=false;
-  $('settings-name').value=graph.name;$('settings-interval').value=graph.settings.interval;$('settings-timeout').value=graph.settings.timeout;
-  $('settings-netwatch-recipient').value=graph.settings.netwatch_recipient;
+  settingsFields=settingsValues();
+  for(const [id,value] of Object.entries(settingsFields))$(id).value=value;
+  syncIperfSize('settings-iperf');
   resetTestMail();
-  $('settings-netwatch-minutes').value=graph.settings.netwatch_minutes;
-  settingsFields=settingsValues();rememberForm($('settings-form'));loadMailWarning();
+  rememberForm($('settings-form'));loadMailWarning();
   $('password-button').hidden=!!state?.account||!state?.password_change;
   $('settings-source').textContent=graph.source?tr("Источник: {0}", graph.source):'';$('import-notes').textContent=graph.import_notes.join('\n');dialog.showModal();
 }
-function stopDiagnostic() {
-  if(diagnosticController){diagnosticController.abort();$('diagnostic-status').textContent=tr("Остановлено");}
-}
-async function runDiagnostic(node,target,kind) {
-  if(!canEditMap())return;
-  stopDiagnostic();
-  const controller=new AbortController();diagnosticController=controller;
-  const dialog=$('diagnostic-dialog'),output=$('diagnostic-output');
-  $('diagnostic-title').textContent=kind==='ping'?'Ping':tr("Трассировка");
-  $('diagnostic-target').textContent=`${node.name} · ${target}${own(node.address_comments,target)?' · '+node.address_comments[target]:''}`;
-  output.textContent='';$('diagnostic-status').textContent=tr("Запуск…");$('diagnostic-stop').disabled=false;
-  if(!dialog.open)dialog.showModal();
-  const timer=setTimeout(()=>{controller.abort();if(diagnosticController===controller)$('diagnostic-status').textContent=tr("Превышено время ожидания ответа сервера");},65000);
-  let reader,finished=false;
-  try{
-    const response=await fetch(mapEndpoint('api/diagnostics'),{method:'POST',headers:{'X-Netmap-Request':'1','Content-Type':'application/json'},
-      body:JSON.stringify({node_id:node.id,target,command:kind}),signal:controller.signal});
-    if(!response.ok){if(response.status===401)handleSessionError(response);let data;try{data=await response.json();}catch{}throw new Error(typeof data?.detail==='string'?serverMessage(data.detail):tr("Не удалось запустить команду (HTTP {0})", response.status));}
-    reader=response.body.getReader();const decoder=new TextDecoder();let pending='';
-    function consume(line){
-      if(finished||controller.signal.aborted||diagnosticController!==controller)return;
-      if(!line.trim())return;const message=JSON.parse(line);
-      if(message.type==='line'){
-        const follow=output.scrollHeight-output.scrollTop-output.clientHeight<40;
-        output.textContent=(output.textContent+message.text+'\n').slice(-100000);
-        if(follow)output.scrollTop=output.scrollHeight;
-      }else if(message.type==='done'){finished=true;$('diagnostic-status').textContent=message.returncode===0?tr("Команда завершена"):tr("Команда завершена с кодом {0}", message.returncode);}
-      else if(message.type==='error'){finished=true;$('diagnostic-status').textContent=apiMessage(message.text);}
-      else if(message.type==='start'){
-        $('diagnostic-status').textContent=tr("Выполняется…");
-        const sample=own(state?.nodes,node.id)?.addresses.find(item=>item.target===target);
-        const old=/^DNS → ([^;]+)/.exec(sample?.detail)?.[1];
-        if(message.target&&target!==message.target)$('diagnostic-target').textContent+=' · '+
-          (old&&old!==message.target?tr("Сейчас {0}, в последнем опросе {1} в {2} МСК",message.target,old,historyTime(sample.checked_at)):message.target);
-      }
-    }
-    while(!finished){
-      const {value,done}=await reader.read();pending+=decoder.decode(value||new Uint8Array(),{stream:!done});
-      const lines=pending.split('\n');pending=lines.pop();for(const line of lines)consume(line);
-      if(done){if(pending)consume(pending);break;}
-    }
-  }catch(error){
-    if(!reader&&!controller.signal.aborted)$('diagnostic-status').textContent=error.message;
-  }finally{
-    if(reader&&!finished&&!controller.signal.aborted)$('diagnostic-status').textContent=tr("Связь прервалась до завершения команды");
-    clearTimeout(timer);if(reader)await reader.cancel().catch(()=>{});
-    if(diagnosticController===controller){diagnosticController=null;$('diagnostic-stop').disabled=true;}
-  }
-}
-$('diagnostic-stop').addEventListener('click',stopDiagnostic);
-$('diagnostic-dialog').addEventListener('close',stopDiagnostic);
 for(const dialog of document.querySelectorAll('dialog'))dialog.addEventListener('cancel',event=>{
   if(!mayDiscard(dialog))event.preventDefault();
 });
@@ -1234,6 +1188,8 @@ $('node-form').addEventListener('submit',async event=>{
   if(saving||!graph)return;
   const dialog=$('node-dialog'),id=dialog.dataset.id||draftReview?.node.id||newId();
   $('node-edit-error').textContent='';
+  const ports=readTCPPorts($('node-tcp-ports'));
+  if(!ports)return;
   const addresses=[],comments=Object.create(null),channels=Object.create(null);
   for(const row of $('node-addresses').children){
     const target=row.querySelector('.address-input').value.trim(), field=row.querySelector('.comment-input');
@@ -1261,6 +1217,9 @@ $('node-form').addEventListener('submit',async event=>{
   const node={id,name:$('node-name').value.trim(),kind:$('node-kind').value.trim(),addresses,address_comments:comments,site,address_channels:channels,notes:$('node-notes').value,enabled:$('node-enabled').checked,allow_offline:$('node-allow-offline').checked,
     x:old?.x??(anchor?offset(anchor.x):view.x+view.w/2),y:old?.y??(anchor?offset(anchor.y):view.y+view.h/2)};
   node.netwatch=$('node-netwatch').checked;
+  const iperfPort=$('node-iperf-port').valueAsNumber;
+  if(iperfPort!==defaultIperfPort)node.iperf_port=iperfPort;
+  if(ports.length)node.tcp_ports=ports;
   if(!old){
     if(draftBase){node.x=draftBase.x;node.y=draftBase.y;}
     placeNode(node);
@@ -1377,6 +1336,9 @@ $('settings-form').addEventListener('submit',async event=>{
     g.name=$('settings-name').value.trim();
     g.settings.interval=Number($('settings-interval').value);
     g.settings.timeout=Number($('settings-timeout').value);
+    const iperf=readIperfFields('settings-iperf');
+    if(different(iperf,defaultIperf))g.settings.iperf=iperf;
+    else delete g.settings.iperf;
     g.settings.netwatch_recipient=$('settings-netwatch-recipient').value.trim();
     g.settings.netwatch_minutes=$('settings-netwatch-minutes').valueAsNumber;
   },Number(dialog.dataset.revision),null,submission)&&submission.isCurrent())dialog.close();
@@ -1784,6 +1746,7 @@ function drawImportPreview(preview){
     return [`${nodeLabel(after)} · ${changes.join(' · ')||tr("изменены свойства")}`,importFields(before,after,{
       name:tr("Название узла"),kind:tr("Тип"),x:'X',y:'Y',notes:tr("Заметки"),addresses:tr("Адреса"),
       address_comments:tr("Комментарии к адресам"),address_channels:tr("Канал"),site:tr("Площадка"),
+      iperf_port:tr("Порт iperf3"),tcp_ports:tr("TCP-порты"),
       enabled:tr("Опрос"),allow_offline:tr("Недоступность допускается"),netwatch:'Netwatch'
     })];
   }));
@@ -1802,7 +1765,10 @@ function drawImportPreview(preview){
   }));
   const settings={interval:tr("Период опроса, с"),timeout:tr("Тайм-аут ping, с"),concurrency:tr("Одновременные проверки"),
     netwatch_recipient:tr("Почта Netwatch"),netwatch_minutes:tr("Задержка Netwatch, мин.")};
-  list(tr("Настройки карты"),Object.entries(preview.settings).map(([key,{before,after}])=>`${settings[key]}: ${before} → ${after}`));
+  list(tr("Настройки карты"),Object.entries(preview.settings).map(([key,{before,after}])=>{
+    if(key==='iperf')return ['iperf3',importFields(before,after,iperfLabels)];
+    return `${settings[key]}: ${before} → ${after}`;
+  }));
   const metadata={name:tr("Название карты"),source:tr("Источник"),import_notes:tr("Заметки об импорте")};
   list(tr("Сведения о карте"),Object.entries(preview.metadata||{}).map(([key,{before,after}])=>
     `${metadata[key]}: ${Array.isArray(before)?before.join(' · '):before||tr("нет")} → ${Array.isArray(after)?after.join(' · '):after||tr("нет")}`));

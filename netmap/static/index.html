@@ -20,6 +20,7 @@
   <script src="static/i18n.js" defer></script>
   <script src="static/diagram.js" defer></script>
   <script src="static/app.js" defer></script>
+  <script src="static/diagnostics.js" defer></script>
   <script src="static/export.js" defer></script>
   <script src="static/history.js" defer></script>
   <script src="static/statistics.js" defer></script>
@@ -157,7 +158,23 @@
   <div id="toast" role="alert" hidden></div>
   <dialog id="diagnostic-dialog" aria-labelledby="diagnostic-title">
     <div class="dialog-title"><h2 id="diagnostic-title" data-i18n>Диагностика узла</h2><button type="button" data-close aria-label="Закрыть" data-i18n-attrs="aria-label">×</button></div>
-    <p id="diagnostic-target"></p><p class="muted" data-i18n>Запуск с сервера мониторинга. Ping: 10 пакетов; трассировка: до 20 переходов и 45 секунд.</p>
+    <p id="diagnostic-target"></p><p id="probe-help" class="muted" data-i18n>Запуск с сервера мониторинга. Ping: 10 пакетов; трассировка: до 20 переходов и 45 секунд.</p>
+    <form id="diagnostic-form" hidden>
+      <fieldset id="iperf-test" hidden disabled>
+        <div id="run-iperf" class="iperf-fields"></div>
+        <p class="muted" data-i18n>Прямой тест передаёт данные от сервера мониторинга к узлу, обратный — от узла к серверу мониторинга.</p>
+        <div class="dialog-actions">
+          <button type="submit" class="primary" value="iperf" data-i18n>Прямой тест</button>
+          <button type="submit" value="iperf-reverse" data-i18n>Обратный тест</button>
+        </div>
+      </fieldset>
+      <fieldset id="tcp-test" hidden disabled>
+        <label for="run-tcp-ports" data-i18n>TCP-порты через запятую</label>
+        <input id="run-tcp-ports" placeholder="22, 443" maxlength="160" required>
+        <p class="muted" data-i18n>Проверка с сервера мониторинга. Чтобы сохранить список портов, выберите «Изменить» в карточке узла.</p>
+        <div class="dialog-actions"><button type="submit" class="primary" value="tcp" data-i18n>Проверить порты</button></div>
+      </fieldset>
+    </form>
     <pre id="diagnostic-output" tabindex="0" aria-label="Вывод команды" data-i18n-attrs="aria-label"></pre>
     <p id="diagnostic-status" role="status"></p><div class="dialog-actions"><button type="button" id="diagnostic-stop" data-i18n>Остановить</button><button type="button" data-close data-i18n>Закрыть</button></div>
   </dialog>
@@ -304,6 +321,8 @@
     <label for="node-site" data-i18n>Площадка</label><input id="node-site" maxlength="100" list="site-options"><datalist id="site-options"></datalist>
     <div id="paste-preview" hidden></div>
     <div id="node-addresses"></div><button type="button" id="add-address" data-i18n>+ Адрес</button>
+    <label for="node-iperf-port" data-i18n>Порт iperf3</label><input id="node-iperf-port" type="number" min="1" max="65535" required>
+    <label for="node-tcp-ports" data-i18n>TCP-порты через запятую</label><input id="node-tcp-ports" placeholder="22, 443" maxlength="160">
     <label for="node-notes" data-i18n>Заметки</label><textarea id="node-notes" rows="3" maxlength="10000"></textarea>
     <label class="check"><input id="node-enabled" type="checkbox" checked> <span data-i18n>Мониторить этот узел</span></label>
     <label class="check"><input id="node-allow-offline" type="checkbox"> <span data-i18n>Допускается недоступность</span></label>
@@ -366,6 +385,14 @@
       <label for="settings-interval" data-i18n>Период опроса, секунд</label><input id="settings-interval" type="number" min="5" max="3600" step="any" required>
       <label for="settings-timeout" data-i18n>Тайм-аут одного ping, секунд</label><input id="settings-timeout" type="number" min="0.2" max="30" step="any" required>
       <p class="muted" data-i18n>Мониторинг работает постоянно, даже когда браузер закрыт. При большом количестве адресов цикл может длиться дольше заданного периода.</p>
+      <h3 data-i18n>Параметры iperf3 по умолчанию</h3>
+      <div id="settings-iperf" class="iperf-fields">
+        <label><span data-i18n>Протокол</span><select name="protocol"><option value="tcp">TCP</option><option value="udp">UDP</option></select></label>
+        <label><span data-i18n>Параллельные потоки</span><input name="streams" type="number" min="1" max="16" required></label>
+        <label><span data-i18n>Длительность, с</span><input name="duration" type="number" min="1" max="300" required></label>
+        <label><span data-i18n>Общий лимит, Мбит/с (0 — без лимита)</span><input name="bandwidth_mbps" type="number" min="0" max="1000000" step="any" required></label>
+        <label><span data-i18n>Размер блока TCP / пакета UDP, байт</span><input name="block_size" type="number" min="1" max="1048576" placeholder="Авто" data-i18n-attrs="placeholder"></label>
+      </div>
       <div data-netwatch-settings><h3>Netwatch</h3>
       <label for="settings-netwatch-recipient" data-i18n>Почта для уведомлений</label><input id="settings-netwatch-recipient" type="email" maxlength="254">
       <label for="settings-netwatch-minutes" data-i18n>Задержка уведомления об обрыве, минут</label><input id="settings-netwatch-minutes" type="number" min="1" max="525600" step="1" required>

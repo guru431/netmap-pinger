@@ -43,7 +43,7 @@ Netmap Pinger runs on your server and keeps checking devices when every browser 
 - Give a device multiple IPv4 addresses, IPv6 addresses and DNS names. Label each one by channel, such as WAN, LAN or VPN.
 - A node is **green** when all addresses reply, **yellow** when only some reply and **red** when checks confirm that none replied. DNS errors, missing samples, stale results and paused checks have separate states.
 - Mark devices that may be offline, such as laptops, to keep recording their history while excluding them from the **Need attention** filter.
-- Run a manual ping or traceroute from the monitoring server for a saved address. These checks leave scheduled measurements unchanged.
+- Run ping, traceroute, TCP port checks or forward and reverse iperf3 tests from the monitoring server. Save ports per node and override the map's iperf3 settings for a single test.
 
 ### Outages, latency and alerts
 
@@ -83,6 +83,7 @@ Click any image to open it at full size. The [gallery](docs/screenshots/README.m
 | --- | --- |
 | Server | Python 3.11 or later on Linux or Windows, with local disk space for SQLite. |
 | Monitoring and diagnostics | Linux uses `iputils-ping`, `traceroute` and `coreutils`. Windows uses the built-in `ping.exe` and `tracert.exe`. Hostnames are resolved with `getent` on Linux when available, otherwise with the system resolver. |
+| Optional throughput tests | Install `iperf3` on the monitoring server and run `iperf3 -s` on the target. For a custom port, use `iperf3 -s -p 5521` and set **iperf3 port** to `5521` in the node editor. |
 | Interface | A modern browser. No frontend build step is required. |
 
 Clone the [repository](https://github.com/guru431/netmap-pinger) and run the commands for your system from the repository root.
