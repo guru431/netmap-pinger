@@ -12,6 +12,10 @@ In Rust, [api.rs](../src/api.rs) checks the request origin, host and generation.
 
 [runtime.rs](../src/runtime.rs) holds the writer, the active maps and up to eight recently viewed paused maps. [monitor.rs](../src/monitor.rs) runs a separate collector for each active map. A policy or ownership change invalidates the collector. Revision checks also discard results from an earlier topology. The DNS cache is shared, but each map applies its policy to the resolved IP. Only map 1 writes [Netwatch](../src/netwatch.rs) events. Reports pin a read transaction before releasing the writer. [migrations.rs](../src/migrations.rs) upgrades legacy tables. Test changes with [rehearse](../src/rehearse.rs) on a disposable copy.
 
+[files.rs](../src/api/files.rs) handles conditional browser requests for embedded assets. It streams the Watch index after checking access to the initial map. History exports pin a SQLite read transaction on disk or copy an in-memory database with the Backup API before streaming. Both release the writer before waiting for a client. [dns.rs](../src/monitor/dns.rs) bounds outstanding system resolver calls, including ones whose callers timed out. The Rust mail worker keeps the outcomes of a batch until its SQLite transaction succeeds.
+
+On Linux [release.rs](../src/release.rs) installs the running executable after matching its [build inputs](../build.rs) against Git. [install.rs](../src/release/install.rs) controls the deployment marker and rollback. [backup.rs](../src/release/backup.rs) handles snapshots and optional encrypted archives. While the marker exists the systemd listener permits measurements and reads. User changes, mail delivery and retention wait until verification finishes. See the [release procedure](rust.ru.md#обновление-службы-на-rust).
+
 The following steps describe the corresponding Python handlers and shared browser contracts.
 
 1. The browser's [API helper](../netmap/static/app.js) calls `mapEndpoint()` in [access.js](../netmap/static/access.js).

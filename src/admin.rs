@@ -69,7 +69,19 @@ pub async fn route(
             ensure!(v == generation.as_ref(), conflict());
         }
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let result = write(&tx, &user, &method, &segments, &data, &generation, now)?;
+        let result = write(
+            &tx,
+            &user,
+            (&method, &segments),
+            &data,
+            &generation,
+            now,
+            |id| {
+                let runtime = c.maps.get_mut(&id)?;
+                let observed = runtime.now(now);
+                Some((observed, runtime.monitor.stale(&runtime.graph.settings)))
+            },
+        )?;
         tx.commit()?;
         if matches!(
             segments.as_slice(),
@@ -192,14 +204,14 @@ fn principal_error(error: rusqlite::Error) -> anyhow::Error {
 fn write(
     db: &Connection,
     user: &User,
-    method: &str,
-    path: &[&str],
+    route: (&str, &[&str]),
     data: &[u8],
     generation: &str,
     now: f64,
+    observation: impl FnMut(i64) -> Option<(f64, f64)>,
 ) -> Result<Value> {
     let actor = &user.username;
-    Ok(match (method, path) {
+    Ok(match route {
         ("POST", ["maps"]) => {
             #[derive(Deserialize)]
             #[serde(deny_unknown_fields)]
@@ -242,7 +254,7 @@ fn write(
                 archived: bool,
             }
             let body: Archive = parse(data)?;
-            accounts::archive(db, user, id(map)?, body.archived, now)?;
+            accounts::archive(db, user, id(map)?, body.archived, now, observation)?;
             json!({"archived":body.archived})
         }
         ("POST", ["admin", "groups"]) => {
@@ -278,7 +290,15 @@ fn write(
             }
             let body: State = parse(data)?;
             ensure!(body.transfer_to.is_none_or(|v| v > 0), bad());
-            accounts::set_disabled(db, user, id(uid)?, body.disabled, body.transfer_to, now)?;
+            accounts::set_disabled(
+                db,
+                user,
+                id(uid)?,
+                body.disabled,
+                body.transfer_to,
+                now,
+                observation,
+            )?;
             json!({"disabled":body.disabled})
         }
         ("PUT", ["admin", "groups", group, "members", uid]) => {

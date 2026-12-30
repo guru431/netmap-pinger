@@ -5,22 +5,22 @@ use crate::{
     runtime::Runtime,
     store::{Map, has_table},
 };
-use anyhow::{Result, ensure};
+use anyhow::Result;
 use futures_util::{StreamExt, stream};
 use ipnet::IpNet;
 use rusqlite::{OptionalExtension, params};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
+    cell::Cell,
     collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     net::IpAddr,
     sync::Arc,
     time::{Duration, Instant},
 };
 use tokio::{
-    sync::{Notify, OnceCell, Semaphore, watch},
+    sync::{Notify, Semaphore, watch},
     task::JoinSet,
-    time::timeout,
 };
 
 #[derive(Clone, Default, PartialEq)]
@@ -78,33 +78,8 @@ impl Policy {
     }
 }
 
-pub async fn resolve(name: &str, secs: f64, limit: Arc<Semaphore>) -> Option<IpAddr> {
-    if let Ok(ip) = name.parse() {
-        return Some(ip);
-    }
-    let name = name.to_owned();
-    // Keep the permit until the system resolver exits, even when the caller times out.
-    let permit = timeout(Duration::from_secs_f64(secs), limit.acquire_owned())
-        .await
-        .ok()?
-        .ok()?;
-    timeout(
-        Duration::from_secs_f64(secs),
-        tokio::task::spawn_blocking(move || {
-            use std::net::{SocketAddr, ToSocketAddrs};
-            let _slot = permit;
-            (name.as_str(), 0)
-                .to_socket_addrs()
-                .ok()?
-                .filter(|a| !matches!(a,SocketAddr::V6(v) if v.scope_id()!=0))
-                .min_by_key(|a| a.is_ipv6())
-                .map(|a| a.ip())
-        }),
-    )
-    .await
-    .ok()?
-    .ok()?
-}
+mod dns;
+pub use dns::{DnsCache, resolve};
 
 #[derive(Clone, Serialize)]
 pub struct Sample {
@@ -112,6 +87,8 @@ pub struct Sample {
     pub rtt_ms: Option<f64>,
     pub detail: String,
     pub checked_at: f64,
+    #[serde(skip)]
+    measured: Option<Instant>,
 }
 impl Sample {
     pub fn new(status: &str, rtt_ms: Option<f64>, detail: &str) -> Self {
@@ -120,6 +97,7 @@ impl Sample {
             rtt_ms,
             detail: detail.into(),
             checked_at: 0.,
+            measured: None,
         }
     }
     pub fn error(s: &str) -> Self {
@@ -129,49 +107,6 @@ impl Sample {
 
 pub const DENIED: &str = "Направление запрещено политикой опроса";
 pub const UNRESOLVED: &str = "Не удалось разрешить DNS-имя";
-// All maps can share the answer. Each map still applies its own policy to the resolved IP.
-type Answer = Arc<OnceCell<(Instant, Option<IpAddr>)>>;
-#[derive(Default)]
-pub struct DnsCache(tokio::sync::Mutex<HashMap<String, Answer>>);
-
-impl DnsCache {
-    pub async fn lookup(&self, name: &str, seconds: f64, limit: Arc<Semaphore>) -> Option<IpAddr> {
-        if let Ok(ip) = name.parse() {
-            return Some(ip);
-        }
-        let answer = {
-            let mut entries = self.0.lock().await;
-            let now = Instant::now();
-            if entries.len() >= 1024 {
-                entries.retain(|_, entry| {
-                    entry.get().is_some_and(|(expiry, _)| *expiry > now)
-                        || Arc::strong_count(entry) > 1
-                });
-            }
-            if entries
-                .get(name)
-                .and_then(|entry| entry.get())
-                .is_some_and(|(end, _)| *end <= now)
-            {
-                entries.remove(name);
-            }
-            if entries.len() < 1024 {
-                entries.entry(name.into()).or_default().clone()
-            } else {
-                entries.get(name).cloned().unwrap_or_default()
-            }
-        };
-        let request = answer.get_or_init(|| async {
-            let ip = resolve(name, seconds, limit).await;
-            let ttl = if ip.is_some() { 30 } else { 5 };
-            (Instant::now() + Duration::from_secs(ttl), ip)
-        });
-        timeout(Duration::from_secs_f64(seconds), request)
-            .await
-            .ok()?
-            .1
-    }
-}
 
 #[derive(Default)]
 struct Timing {
@@ -183,13 +118,15 @@ struct Timing {
 
 struct Pool {
     probes: Semaphore,
-    dns: Arc<Semaphore>,
+    dns: Semaphore,
+    resolver: Arc<Semaphore>,
 }
 impl Pool {
     fn new(probes: usize, dns: usize) -> Self {
         Self {
             probes: Semaphore::new(probes),
-            dns: Arc::new(Semaphore::new(dns)),
+            dns: Semaphore::new(dns),
+            resolver: Arc::new(Semaphore::new(dns)),
         }
     }
 }
@@ -226,6 +163,27 @@ impl Collector {
             lifetime: state.lifetime.subscribe(),
         }
     }
+
+    fn pool<'a>(&self, app: &'a App) -> &'a Pool {
+        match (self.id, &self.owner) {
+            (1, _) => &app.pools.initial,
+            (_, None) => &app.pools.shared,
+            _ => &app.pools.personal,
+        }
+    }
+
+    async fn local_ping(&self, app: &App, policy: &Policy, secs: f64) -> bool {
+        let ip = std::net::Ipv4Addr::LOCALHOST.into();
+        if !policy.permits(ip) {
+            return false;
+        }
+        let _owner = match &self.owner {
+            Some(limit) => Some(limit.probes.acquire().await.unwrap()),
+            None => None,
+        };
+        let _slot = self.pool(app).probes.acquire().await.unwrap();
+        matches!(self.lifetime.has_changed(), Ok(false)) && ping(ip, secs).await.status == "up"
+    }
 }
 
 async fn probe(
@@ -239,11 +197,7 @@ async fn probe(
     if policy.blocked() {
         return Sample::error(DENIED);
     }
-    let pool = match (collector.id, &collector.owner) {
-        (1, _) => &app.pools.initial,
-        (_, None) => &app.pools.shared,
-        _ => &app.pools.personal,
-    };
+    let pool = collector.pool(app);
     let ip = match target.parse::<IpAddr>() {
         Ok(ip) => ip,
         Err(_) => {
@@ -252,6 +206,11 @@ async fn probe(
                 Some(limit) => Some(limit.dns.acquire().await.unwrap()),
                 None => None,
             };
+            // Waiting for other maps is not part of this target's DNS timeout.
+            let _slot = pool.dns.acquire().await.unwrap();
+            if !matches!(collector.lifetime.has_changed(), Ok(false)) {
+                return Sample::error(DENIED);
+            }
             timing.dns_wait = Some(start.elapsed().as_secs_f64());
             let start = Instant::now();
             let dns_timeout = if collector.owner.is_some() {
@@ -261,7 +220,7 @@ async fn probe(
             };
             let answer = app
                 .cache
-                .lookup(target, dns_timeout, pool.dns.clone())
+                .lookup(target, dns_timeout, pool.resolver.clone())
                 .await;
             timing.dns = Some(start.elapsed().as_secs_f64());
             let Some(ip) = answer else {
@@ -340,7 +299,13 @@ impl Map<'_> {
         Ok(true)
     }
 
-    fn snapshot(self, g: &Graph, now: f64, stale: f64, paused: bool) -> Result<(Value, Value)> {
+    fn snapshot(
+        self,
+        g: &Graph,
+        now: f64,
+        stale: f64,
+        paused: bool,
+    ) -> Result<(Value, Value, Freshness)> {
         let mut probe = self
             .db
             .prepare("SELECT target,status,checked_at,rtt_ms,detail FROM probes WHERE map_id=?")?;
@@ -353,10 +318,22 @@ impl Map<'_> {
                         checked_at: r.get(2)?,
                         rtt_ms: r.get(3)?,
                         detail: r.get(4)?,
+                        measured: None,
                     },
                 ))
             })?
             .collect::<rusqlite::Result<HashMap<_, _>>>()?;
+        let mut freshness = Freshness {
+            last_stale: f64::NEG_INFINITY,
+            next_stale: f64::INFINITY,
+        };
+        for sample in samples.values() {
+            if now - sample.checked_at > stale {
+                freshness.last_stale = freshness.last_stale.max(sample.checked_at);
+            } else {
+                freshness.next_stale = freshness.next_stale.min(sample.checked_at);
+            }
+        }
         let mut memberships = self
             .db
             .prepare("SELECT node_id,target,observed_at FROM probe_memberships WHERE map_id=?")?;
@@ -394,8 +371,24 @@ impl Map<'_> {
             *counts.entry(state).or_insert(0) += 1;
             nodes[&n.id] = json!({"status":state,"addresses":items});
         }
-        Ok((nodes, json!(counts)))
+        Ok((nodes, json!(counts), freshness))
     }
+}
+
+#[derive(Clone, Copy)]
+struct Freshness {
+    last_stale: f64,
+    next_stale: f64,
+}
+
+#[derive(Clone, Copy)]
+struct Snapshot {
+    revision: i64,
+    changes: u64,
+    clock_error: bool,
+    paused: bool,
+    freshness: Freshness,
+    token: u128,
 }
 
 #[derive(Default, Serialize)]
@@ -436,6 +429,8 @@ pub struct Monitor {
     indexed_revision: Option<i64>,
     #[serde(skip)]
     members: BTreeMap<String, Vec<usize>>,
+    #[serde(skip)]
+    snapshot: Cell<Option<Snapshot>>,
 }
 
 impl Monitor {
@@ -527,20 +522,38 @@ impl Core {
         let m = &state.monitor;
         let gap = m.stale(&g.settings);
         let map = self.map(id);
-        let stale: i64 = map.db.query_row(
-            "SELECT count(*) FROM probes WHERE map_id=? AND checked_at<?",
-            (map.id, now - gap),
-            |r| r.get(0),
-        )?;
-        let token = format!(
-            "{:x}-{:x}-{:x}-{:x}-{:x}-{}-{}",
-            state.serial, g.revision, m.changes, stale, access.0, access.1, m.clock_error as u8
-        );
+        let paused = self.paused.contains_key(&id);
+        // A long round can increase the freshness window, so check both boundaries.
+        // A repeated poll inside the same window needs no probes or memberships query.
+        let cached = m.snapshot.get().filter(|s| {
+            s.revision == g.revision
+                && s.changes == m.changes
+                && s.paused == paused
+                && s.clock_error == m.clock_error
+                && now - s.freshness.last_stale > gap
+                && now - s.freshness.next_stale <= gap
+        });
+        let nonce = if let Some(snapshot) = cached {
+            snapshot.token
+        } else {
+            let mut random = [0; 16];
+            getrandom::fill(&mut random).map_err(|e| anyhow::anyhow!("{e}"))?;
+            u128::from_le_bytes(random)
+        };
+        let token = format!("{nonce:032x}-{:x}-{:x}", access.0, access.1);
         let mail_enabled = id == 1 && self.mail.enabled;
         let ready = mail_enabled && !g.settings.netwatch_recipient.is_empty();
         let mut out = json!({"revision":g.revision,"monitor":m,"server_time":now,"stale_after":gap,"state_version":token,"password_change":false,"netwatch_ready":ready});
-        if !known || version != Some(&token) {
-            let (nodes, counts) = map.snapshot(g, now, gap, self.paused.contains_key(&id))?;
+        if cached.is_none() || !known || version != Some(&token) {
+            let (nodes, counts, freshness) = map.snapshot(g, now, gap, paused)?;
+            m.snapshot.set(Some(Snapshot {
+                revision: g.revision,
+                changes: m.changes,
+                clock_error: m.clock_error,
+                paused,
+                freshness,
+                token: nonce,
+            }));
             out["nodes"] = nodes;
             out["counts"] = counts;
             out["history_since"] = json!(map.since()?);
@@ -587,14 +600,19 @@ impl Runtime {
         self.monitor.index(&self.graph);
         let gap = self.monitor.stale(&self.graph.settings);
         for (_, s) in batch.iter_mut() {
-            s.checked_at = self.tick(clock);
+            let measured_at = if s.measured.is_some() {
+                s.checked_at
+            } else {
+                clock()
+            };
+            s.checked_at =
+                self.tick(measured_at.max(self.monitor.round_started.unwrap_or(measured_at)));
             if s.status == "local_error" {
-                self.monitor.ping_error = true;
                 s.status = "error".into();
             }
         }
         let tx = map.db.unchecked_transaction()?;
-        for (t, s) in batch.iter() {
+        for (t, s) in batch.iter_mut() {
             let nodes: Vec<_> = self
                 .monitor
                 .members
@@ -603,15 +621,16 @@ impl Runtime {
                 .flatten()
                 .map(|&i| &self.graph.nodes[i])
                 .collect();
-            if !nodes.is_empty() {
-                map.sample(t, s, &nodes, gap)?;
+            if nodes.is_empty() || !map.sample(t, s, &nodes, gap)? {
+                // A rejected or obsolete address must not count towards a node observation.
+                s.measured = None;
             }
         }
         tx.commit()?;
         self.monitor.completed += batch.len();
         self.monitor.progress = Some(Instant::now());
         self.monitor.last_progress = Some(self.observed);
-        self.monitor.changes += 1;
+        self.monitor.changes += batch.len() as u64;
         Ok(true)
     }
 
@@ -620,15 +639,12 @@ impl Runtime {
         map: Map,
         clock: fn() -> f64,
         mail: &crate::netwatch::MailState,
-        revision: i64,
+        prune: bool,
         samples: HashMap<String, Sample>,
         phases: Value,
     ) -> Result<()> {
-        if self.graph.revision != revision {
-            return Ok(());
-        }
         let started = Instant::now();
-        let now = self.tick(clock);
+        let now = self.now(clock());
         let m = &mut self.monitor;
         let duration = Monitor::age(m.started).unwrap_or_default();
         let gap = m
@@ -642,53 +658,58 @@ impl Runtime {
             gap,
             zone: mail.zone,
             groups: Default::default(),
-            threshold: (map.id == 1
-                && mail.enabled
-                && !self.graph.settings.netwatch_recipient.is_empty()
-                && !m.clock_error)
+            threshold: (map.id == 1 && mail.enabled)
                 .then_some(self.graph.settings.netwatch_minutes),
         };
         let mut down_ticks = HashMap::new();
         for n in &self.graph.nodes {
-            let mut time = 0f64;
-            let states: Vec<_> = n
-                .addresses
-                .iter()
-                .filter_map(|t| samples.get(t))
-                .map(|s| {
-                    time = time.max(s.checked_at);
-                    s.status.as_str()
-                })
-                .collect();
-            if n.enabled && states.len() != n.addresses.len() {
+            let observations: Vec<_> = n.addresses.iter().filter_map(|t| samples.get(t)).collect();
+            if n.enabled && observations.len() != n.addresses.len() {
                 continue;
             }
+            let latest = observations
+                .iter()
+                .filter(|_| n.enabled)
+                .max_by(|a, b| a.checked_at.total_cmp(&b.checked_at));
+            let ts = latest.map_or(now, |s| s.checked_at);
+            let tick = latest.and_then(|s| s.measured).unwrap_or(started);
+            let states: Vec<_> = observations
+                .into_iter()
+                .map(|s| {
+                    if ts - s.checked_at > gap {
+                        "stale"
+                    } else {
+                        &s.status
+                    }
+                })
+                .collect();
             let status = status(n, &states);
-            let ts = if !n.enabled || time == 0. { now } else { time };
             map.record((&n.id, &n.name, ""), status, ts, gap, "")?;
             if map.id == 1 && n.watched() {
                 let elapsed = m
                     .down_ticks
                     .get(&n.id)
-                    .map(|t| started.duration_since(*t).as_secs_f64());
+                    .map(|t| tick.duration_since(*t).as_secs_f64());
                 watch.observe(n, status, ts, elapsed, m.clock_error)?;
                 if status == "down" {
-                    down_ticks.insert(n.id.clone(), started);
+                    down_ticks.insert(n.id.clone(), tick);
                 }
             }
         }
         if map.id == 1 {
             watch.group()?;
         }
-        if now >= m.next_prune {
+        let mut next_prune = m.next_prune;
+        if prune && now >= m.next_prune {
             let deleted = map.prune_stats(now)?;
             if map.id == 1 {
                 tx.execute("DELETE FROM netwatch_delivery_events WHERE delivered_at<?1
                 OR (delivered_at IS NULL AND queued_at<?1 AND message_id NOT IN (SELECT message_id FROM netwatch_outbox))",[now-30.*86400.])?;
             }
-            m.next_prune = now + if deleted >= 2000 { 60. } else { 3600. };
+            next_prune = now + if deleted >= 2000 { 60. } else { 3600. };
         }
         tx.commit()?;
+        m.next_prune = next_prune;
         m.down_ticks = down_ticks;
         m.finished = Some(Instant::now());
         m.last_completed = Some(now);
@@ -712,8 +733,7 @@ impl Runtime {
 
 async fn round(app: &App, collector: &Collector) -> Result<f64> {
     let (id, serial) = (collector.id, collector.serial);
-    ensure!(!app.guarded()?, "Проверка новой версии");
-    let (revision, settings, targets, policy, check_ping) = app
+    let (revision, settings, targets, policy, check_ping, clock) = app
         .work(move |c| {
             let clock = c.clock;
             let core = c.current(id, serial)?;
@@ -741,18 +761,14 @@ async fn round(app: &App, collector: &Collector) -> Result<f64> {
                 m.members.keys().cloned().collect::<Vec<_>>(),
                 core.policy.clone(),
                 check_ping,
+                clock,
             ))
         })
         .await?;
     let started = Instant::now();
     let policy = Arc::new(policy);
     let secs = settings.timeout;
-    if check_ping
-        && ping(std::net::Ipv4Addr::LOCALHOST.into(), secs)
-            .await
-            .status
-            != "up"
-    {
+    if check_ping && !collector.local_ping(app, &policy, secs).await {
         app.work(move |c| {
             let m = &mut c.current(id, serial)?.monitor;
             m.polling = false;
@@ -770,7 +786,9 @@ async fn round(app: &App, collector: &Collector) -> Result<f64> {
             async move {
                 let wait = started.elapsed().as_secs_f64();
                 let mut timing = Timing::default();
-                let result = probe(&t, secs, &policy, &app, collector, &mut timing).await;
+                let mut result = probe(&t, secs, &policy, &app, collector, &mut timing).await;
+                result.checked_at = clock();
+                result.measured = Some(Instant::now());
                 (t, result, wait, timing)
             }
         })
@@ -778,6 +796,7 @@ async fn round(app: &App, collector: &Collector) -> Result<f64> {
         .fuse();
     tokio::pin!(jobs);
     let mut samples = HashMap::new();
+    let mut local_failure = false;
     let mut timings: BTreeMap<&str, Vec<f64>> = BTreeMap::new();
     while let Some(first) = jobs.next().await {
         let deadline = tokio::time::Instant::now() + Duration::from_millis(200);
@@ -788,9 +807,9 @@ async fn round(app: &App, collector: &Collector) -> Result<f64> {
                 _ => break,
             }
         }
-        ensure!(!app.guarded()?, "Проверка новой версии");
         let mut batch = Vec::with_capacity(done.len());
         for (target, sample, wait, timing) in done {
+            local_failure |= sample.status == "local_error";
             timings.entry("worker_wait").or_default().push(wait);
             if let Some(d) = timing.dns_wait {
                 timings.entry("dns_wait").or_default().push(d);
@@ -828,16 +847,24 @@ async fn round(app: &App, collector: &Collector) -> Result<f64> {
             .entry("write")
             .or_default()
             .push(write.elapsed().as_secs_f64());
-        samples.extend(done);
+        samples.extend(done.into_iter().filter(|(_, s)| s.measured.is_some()));
     }
-    ensure!(!app.guarded()?, "Проверка новой версии");
+    // A single target can fail locally even when the host ICMP stack is healthy.
+    let ping_error = local_failure && !collector.local_ping(app, &policy, secs).await;
+    // The installer waits for a complete live round while the guard is in place.
+    // Defer retention and optimization until after activation.
+    let prune = !app.guarded()?;
     let phases = timings
         .into_iter()
         .map(|(key, data)| (key.to_owned(), Monitor::summary(data)))
         .collect();
     app.work(move |c| {
-        c.current(id, serial)?;
-        if id == 1 {
+        let state = c.current(id, serial)?;
+        if state.graph.revision != revision {
+            return Ok(());
+        }
+        state.monitor.ping_error = ping_error;
+        if id == 1 && prune {
             c.store.optimize((c.clock)())?;
         }
         let map = Map {
@@ -848,7 +875,7 @@ async fn round(app: &App, collector: &Collector) -> Result<f64> {
             map,
             c.clock,
             &c.mail,
-            revision,
+            prune,
             samples,
             Value::Object(phases),
         )
@@ -876,16 +903,18 @@ async fn run(app: App, collector: Collector) {
                     return;
                 }
                 eprintln!("Collector {id} failed: {err:#}");
-                let _ = app
+                let retry = app
                     .work(move |c| {
-                        let monitor = &mut c.current(id, serial)?.monitor;
+                        let runtime = c.current(id, serial)?;
+                        let monitor = &mut runtime.monitor;
+                        monitor.requested.remove(&monitor.round_number);
                         monitor.last_error = "Ошибка сборщика. Проверьте журнал сервиса.".into();
                         monitor.polling = false;
                         monitor.changes += 1;
-                        Ok(())
+                        Ok(runtime.graph.settings.interval.min(5.))
                     })
                     .await;
-                5.
+                retry.unwrap_or(5.)
             }
         };
         tokio::select! {
@@ -940,3 +969,6 @@ pub async fn initial_round(app: &App) -> Result<f64> {
     let collector = Collector::new(1, &app.core.lock().unwrap().maps[&1], None);
     round(app, &collector).await
 }
+
+#[cfg(test)]
+mod tests;

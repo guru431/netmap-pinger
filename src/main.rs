@@ -15,6 +15,8 @@ mod model;
 mod monitor;
 mod netwatch;
 mod rehearse;
+#[cfg(any(target_os = "linux", test))]
+mod release;
 mod runtime;
 mod statistics;
 mod store;
@@ -33,7 +35,7 @@ use std::{
     net::IpAddr,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use store::{Map, Store};
 use tokio::sync::{Notify, Semaphore};
@@ -41,10 +43,20 @@ use tokio::sync::{Notify, Semaphore};
 #[derive(clap::Subcommand)]
 enum Command {
     /// Transfer one map, including its history and probe statistics.
-    #[command(subcommand)]
     MapBackup(map_backup::Command),
     /// Enrich a map from local inventory, labels and comments.
     Enrich(enrich::Command),
+    /// Match inventory addresses using an offline DNS snapshot.
+    Inventory(enrich::Inventory),
+    /// Assign channel labels from SmokePing targets.
+    Labels(enrich::Labels),
+    /// Fill address comments from the inventory.
+    Comments(enrich::Comments),
+    /// Process one Netwatch SMTP worker request on stdin and acknowledge each accepted message.
+    SmtpSend,
+    /// Install this binary from a pinned Git commit or rehearse a restore (Linux/systemd).
+    #[cfg(target_os = "linux")]
+    Release(Box<release::Options>),
     /// Validate migration and compare measurements on a disposable database copy.
     Rehearse {
         #[arg(long)]
@@ -70,7 +82,7 @@ struct Args {
     host: String,
     #[arg(long, default_value_t = 55474)]
     port: u16,
-    /// Database file (default var/netmap-rust.sqlite for the server).
+    /// Database file for the server and administrator (NETMAP_DB or var/netmap-rust.sqlite).
     #[arg(long, conflicts_with = "output_json")]
     db: Option<PathBuf>,
     /// Copy an existing database via SQLite Backup to a new file.
@@ -136,14 +148,6 @@ impl App {
             filename.push(".deploying");
             PathBuf::from(filename)
         });
-        ensure!(
-            !guard
-                .as_deref()
-                .map(Path::try_exists)
-                .transpose()?
-                .unwrap_or(false),
-            "Идёт проверка новой версии"
-        );
         let mut random = [0u8; 16];
         getrandom::fill(&mut random).map_err(|e| anyhow::anyhow!("{e}"))?;
         let core = Core::new(
@@ -194,6 +198,12 @@ fn main() -> Result<()> {
         return match command {
             Command::MapBackup(cmd) => cmd.run(),
             Command::Enrich(cmd) => cmd.run(),
+            Command::Inventory(cmd) => cmd.run(),
+            Command::Labels(cmd) => cmd.run(),
+            Command::Comments(cmd) => cmd.run(),
+            Command::SmtpSend => netwatch::smtp_send::run(),
+            #[cfg(target_os = "linux")]
+            Command::Release(opts) => opts.execute(),
             Command::Rehearse { db } => rehearse::run(&db),
         };
     }
@@ -203,6 +213,11 @@ fn main() -> Result<()> {
     let db = args
         .db
         .clone()
+        .or_else(|| {
+            env::var_os("NETMAP_DB")
+                .filter(|p| !p.is_empty())
+                .map(PathBuf::from)
+        })
         .unwrap_or_else(|| PathBuf::from("var/netmap-rust.sqlite"));
     if args.accounts_cli.run(&db)? {
         return Ok(());
@@ -210,10 +225,13 @@ fn main() -> Result<()> {
     if let Some(path) = args.backup {
         return store::backup(&db, &path);
     }
-    serve(args, db)
+    let runtime = tokio::runtime::Runtime::new()?;
+    let result = runtime.block_on(serve(args, db));
+    // A timed-out operating system resolver may still be running in a blocking thread.
+    runtime.shutdown_timeout(Duration::from_secs(2));
+    result
 }
 
-#[tokio::main]
 async fn serve(args: Args, db: PathBuf) -> Result<()> {
     let host: IpAddr = if args.host == "localhost" {
         "127.0.0.1"
@@ -256,7 +274,12 @@ async fn serve(args: Args, db: PathBuf) -> Result<()> {
     } else {
         netwatch::Mailer::from_env()?
     };
-    let mut app = App::new(Store::open(&db)?, &db, !args.no_monitor, zone, mailer)?;
+    let store = if args.fd.is_some() {
+        Store::open_service(&db)?
+    } else {
+        Store::open(&db)?
+    };
+    let mut app = App::new(store, &db, !args.no_monitor, zone, mailer)?;
     app.proxy = args.fd.is_some();
     ensure!(
         app.proxy || !app.auth.password_change(),
@@ -306,28 +329,53 @@ async fn serve(args: Args, db: PathBuf) -> Result<()> {
         .clone()
         .map(|m| tokio::spawn(netwatch::worker(app.clone(), m, stop.clone())));
     let router = api::router(app);
-    match socket {
-        Listener::Tcp(listener) => {
-            println!("http://{}/", listener.local_addr()?);
-            axum::serve(listener, router)
-                .with_graceful_shutdown(shutdown())
-                .await?;
+    let draining = Arc::new(Notify::new());
+    let close = draining.clone().notified_owned();
+    let serving = async {
+        match socket {
+            Listener::Tcp(listener) => {
+                println!("http://{}/", listener.local_addr()?);
+                axum::serve(
+                    listener,
+                    router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+                )
+                .with_graceful_shutdown(close)
+                .await
+            }
+            #[cfg(unix)]
+            Listener::Unix(listener) => {
+                axum::serve(listener, router)
+                    .with_graceful_shutdown(close)
+                    .await
+            }
         }
-        #[cfg(unix)]
-        Listener::Unix(listener) => {
-            axum::serve(listener, router)
-                .with_graceful_shutdown(shutdown())
-                .await?;
+    };
+    tokio::pin!(serving);
+    let result = tokio::select! {
+        result = &mut serving => result,
+        _ = shutdown() => {
+            draining.notify_one();
+            tokio::time::timeout(Duration::from_secs(10), serving).await.unwrap_or_else(|_| {
+                eprintln!("Netmap: closing remaining requests after 10 seconds");
+                Ok(())
+            })
         }
-    }
+    };
     for task in [task, retention].into_iter().flatten() {
         task.abort();
         let _ = task.await;
     }
-    if let Some(delivery) = delivery {
+    if let Some(mut delivery) = delivery {
         stop.notify_one();
-        delivery.await?;
+        match tokio::time::timeout(Duration::from_secs(30), &mut delivery).await {
+            Ok(done) => done?,
+            Err(_) => {
+                delivery.abort();
+                eprintln!("Netwatch: shutdown timed out, undelivered messages remain queued");
+            }
+        }
     }
+    result?;
     Ok(())
 }
 

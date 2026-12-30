@@ -1,10 +1,10 @@
 use super::{
-    inventory::{Matches, ip, ip_fields, names, owners, special, values},
+    inventory::{Matches, ip, ip_fields, names, owners, special, text, truthy, values},
     labels::{Site, Sites, declared_site, explicit_site, global, target_sites},
 };
 use crate::model::Graph;
 use serde_json::{Value, json};
-use std::net::IpAddr;
+use std::{borrow::Cow, net::IpAddr};
 
 fn join(parts: &[&str]) -> String {
     parts
@@ -15,11 +15,10 @@ fn join(parts: &[&str]) -> String {
         .join(" · ")
 }
 
-fn purpose<'a>(fields: &'a Value, keys: [&str; 2], default: &'a str) -> &'a str {
+fn purpose<'a>(fields: &'a Value, keys: [&str; 2], default: &'a str) -> Cow<'a, str> {
     keys.into_iter()
-        .filter_map(|k| fields[k].as_str())
-        .find(|s| !s.is_empty())
-        .unwrap_or(default)
+        .find(|k| truthy(&fields[*k]))
+        .map_or(Cow::Borrowed(default), |key| text(&fields[key]))
 }
 
 fn reserved(ip: IpAddr) -> bool {
@@ -75,28 +74,35 @@ fn describe(
             }
             "bridge" => "Локальная сеть (bridge)",
             "wireguard" => "WireGuard",
-            _ => role,
+            _ => &role,
         };
         return (join(&[kind, name]), format!("interfaces/{name}"));
     }
     for (i, vpn) in values(&entry["vpn"]).iter().enumerate() {
         if ip_fields(vpn).any(|(_, a)| a == target) {
             let kind = purpose(vpn, ["type", "protocol"], "VPN");
-            return (join(&[kind, "адрес VPN-клиента"]), format!("vpn/{i}"));
+            return (join(&[&kind, "адрес VPN-клиента"]), format!("vpn/{i}"));
         }
     }
     if let Some(s) = site {
-        let provider = s.fields["wan_provider"].as_str().unwrap_or("");
-        let name = s.fields["name"].as_str().unwrap_or("");
+        let label = |key: &str| {
+            s.fields
+                .get(key)
+                .filter(|v| !v.is_null())
+                .map(text)
+                .unwrap_or_default()
+        };
+        let provider = label("wan_provider");
+        let name = label("name");
         if s.gateway.as_deref() == Some(target) {
             return (
-                join(&["Шлюз провайдера", provider, name]),
+                join(&["Шлюз провайдера", &provider, &name]),
                 format!("sites/{}/wan_gateway", s.key),
             );
         }
         if s.wan.as_deref() == Some(target) {
             return (
-                join(&["WAN", provider, name]),
+                join(&["WAN", &provider, &name]),
                 format!("sites/{}/wan_ip", s.key),
             );
         }
@@ -107,7 +113,7 @@ fn describe(
                 "Адрес сети"
             };
             return (
-                join(&[prefix, name, raw]),
+                join(&[prefix, &name, raw]),
                 format!("sites/{}/subnets/{raw}", s.key),
             );
         }

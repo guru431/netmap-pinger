@@ -17,16 +17,26 @@ use std::{
 struct Bundle {
     map: String,
     config: String,
-    source: Option<String>,
+    #[serde(default = "default_source")]
+    source: String,
     #[serde(default)]
     image_sizes: HashMap<String, [f64; 2]>,
+}
+
+fn default_source() -> String {
+    "Friendly Pinger".into()
 }
 
 fn sections(text: &str, config: bool) -> Result<Vec<(String, Value)>> {
     let mut list = Vec::<(String, Value)>::new();
     let mut names = HashSet::new();
     let mut nested = None;
-    for (i, line) in text.lines().enumerate() {
+    let lines = text.lines().flat_map(|line| {
+        line.split([
+            '\r', '\u{b}', '\u{c}', '\u{1c}', '\u{1d}', '\u{1e}', '\u{85}', '\u{2028}', '\u{2029}',
+        ])
+    });
+    for (i, line) in lines.enumerate() {
         let line = line.trim_end();
         let number = i + 1;
         if let Some(header) = line.trim_start().strip_prefix('[') {
@@ -35,11 +45,16 @@ fn sections(text: &str, config: bool) -> Result<Vec<(String, Value)>> {
                 .filter(|s| !s.is_empty() && !s.contains(']'))
                 .with_context(|| format!("Некорректная секция, строка {number}"))?;
             if line.starts_with('[') {
-                ensure!(names.insert(name), "Повтор секции, строка {number}");
+                ensure!(
+                    names.insert(name),
+                    "Повторяющиеся секции Friendly Pinger: {name}, строка {number}"
+                );
                 list.push((name.into(), json!({})));
                 nested = None;
             } else {
-                let (_, fields) = list.last_mut().context("Нет родительской секции")?;
+                let (section, fields) = list
+                    .last_mut()
+                    .with_context(|| format!("Нет родительской секции, строка {number}"))?;
                 ensure!(
                     fields.get(name).is_none()
                         && !matches!(
@@ -56,12 +71,12 @@ fn sections(text: &str, config: bool) -> Result<Vec<(String, Value)>> {
                                 | "PingTimeOut"
                         )
                         && !(name == "Name" && config),
-                    "Конфликт полей, строка {number}"
+                    "{section}: повтор или конфликт поля {name}, строка {number}"
                 );
                 fields[name] = json!({});
                 nested = Some(name);
             }
-        } else if let Some((_, section)) = list.last_mut()
+        } else if let Some((name, section)) = list.last_mut()
             && let Some((key, value)) = line.trim_start().split_once('=')
         {
             let fields = if let Some(name) =
@@ -71,7 +86,10 @@ fn sections(text: &str, config: bool) -> Result<Vec<(String, Value)>> {
             } else {
                 section
             };
-            ensure!(fields.get(key).is_none(), "Повтор поля, строка {number}");
+            ensure!(
+                fields.get(key).is_none(),
+                "{name}: повтор или конфликт поля {key}, строка {number}"
+            );
             fields[key] = json!(value);
         }
     }
@@ -142,7 +160,7 @@ fn convert(input: &str) -> Result<Graph> {
     let bundle: Bundle = serde_json::from_str(input.trim_start_matches('\u{feff}'))?;
     let raw = STANDARD.decode(bundle.map)?;
     ensure!(!raw.contains(&0x98), "Некорректная кодировка Windows-1251");
-    let (text, _, err) = encoding_rs::WINDOWS_1251.decode(&raw);
+    let (text, err) = encoding_rs::WINDOWS_1251.decode_without_bom_handling(&raw);
     ensure!(!err, "Некорректная кодировка Windows-1251");
     let source = sections(&text, false)?;
     let config = sections(&bundle.config, true)?;
@@ -159,7 +177,7 @@ fn convert(input: &str) -> Result<Graph> {
         let id = fields["ID"]
             .as_str()
             .filter(|v| !v.is_empty())
-            .context("Отсутствует ID устройства")?;
+            .with_context(|| format!("{key}: отсутствует ID устройства"))?;
         let ident = format!("fp-{id}");
         let kind = types
             .get(&fields["Group"].as_str())
@@ -215,13 +233,16 @@ fn convert(input: &str) -> Result<Graph> {
         let mut s = fields["Nodes"].as_str().unwrap_or("").trim_end();
         let mut points = vec![];
         while !s.is_empty() {
-            let m = coordinate
-                .captures(s)
-                .context("Повреждённые координаты линии")?;
+            let m = coordinate.captures(s).with_context(|| {
+                format!(
+                    "{key}: повреждённые координаты около {:?}",
+                    s.chars().take(40).collect::<String>()
+                )
+            })?;
             points.push([m[1].parse::<f64>()?, m[2].parse::<f64>()?]);
             s = &s[m[0].len()..];
         }
-        ensure!(points.len() >= 2, "Не удалось прочитать линию");
+        ensure!(points.len() >= 2, "{key}: не удалось прочитать линию");
         let from = endpoint(points[0]);
         let to = endpoint(points[points.len() - 1]);
         if from.is_none() || to.is_none() {
@@ -240,13 +261,25 @@ fn convert(input: &str) -> Result<Graph> {
         .map_or(&Value::Null, |(_, v)| v);
     Graph::parse(&serde_json::to_vec(
         &json!({"nodes":nodes,"edges":edges,"settings":{"interval":numeric(cfg,"PingPeriod","15")?,"timeout":numeric(cfg,"PingTimeOut","3")?},
-        "source":bundle.source.as_deref().unwrap_or("Friendly Pinger"),"import_notes":notes}),
+        "source":bundle.source,"import_notes":notes}),
     )?)
 }
 
 pub fn convert_file(bundle: &Path, db: Option<&Path>, json_path: Option<&Path>) -> Result<()> {
-    let mut graph = convert(&fs::read_to_string(bundle)?)?;
     let dest = db.or(json_path).context("Укажите --db или --output-json")?;
+    ensure!(
+        !dest.try_exists()? && !dest.is_symlink(),
+        "Импорт разрешён только в новый файл. Существующий файл не изменён"
+    );
+    let mut graph = convert(&fs::read_to_string(bundle)?)?;
+    #[cfg(unix)]
+    if let Some(parent) = dest.parent() {
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(parent)?;
+    }
     store::publish(dest, |staged| {
         if db.is_some() {
             let store = Store::open(staged)?;
@@ -266,4 +299,36 @@ pub fn convert_file(bundle: &Path, db: Option<&Path>, json_path: Option<&Path>) 
         json!({"nodes":graph.nodes.len(),"edges":graph.edges.len(),"addresses":graph.nodes.iter().map(|n|n.addresses.len()).sum::<usize>(),"import_notes":graph.import_notes})
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_line_breaks_and_nested_labels_survive_import() -> Result<()> {
+        let text = "[Device1]\r ID=test\r Address=192.0.2.3\r [Name]\r  Count=1\r  Item0=Узел %Address\r  Item1=Примечание\r";
+        let mut bundle =
+            json!({"config":"", "map":STANDARD.encode(encoding_rs::WINDOWS_1251.encode(text).0)});
+        let graph = convert(&bundle.to_string())?;
+        assert_eq!(graph.nodes[0].name, "Узел 192.0.2.3");
+        assert_eq!(graph.nodes[0].notes, "Примечание");
+        assert_eq!(graph.import_notes.len(), 1);
+        assert_eq!(graph.source, "Friendly Pinger");
+        bundle["source"] = Value::Null;
+        assert!(convert(&bundle.to_string()).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn refuses_existing_output_before_reading_the_bundle() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let output = temp.path().join("existing.json");
+        fs::write(&output, "original")?;
+        let error =
+            convert_file(&temp.path().join("missing.json"), None, Some(&output)).unwrap_err();
+        assert!(error.to_string().contains("новый файл"));
+        assert_eq!(fs::read_to_string(output)?, "original");
+        Ok(())
+    }
 }

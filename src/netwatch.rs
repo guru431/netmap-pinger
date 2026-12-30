@@ -1,4 +1,5 @@
 //! Durable FIFO notifications. Only the worker touches SMTP, never a SQLite transaction.
+pub mod smtp_send;
 use crate::{
     App, Core,
     api::{conflict, fail},
@@ -7,19 +8,51 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use lettre::{
-    AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor, message::Mailbox,
-    transport::smtp::authentication::Credentials,
+    Message,
+    message::Mailbox,
+    transport::smtp::{
+        self,
+        authentication::{Credentials, DEFAULT_MECHANISMS},
+        client::{AsyncSmtpConnection, TlsParameters},
+        extension::ClientId,
+    },
 };
 use rusqlite::{Connection, OptionalExtension};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, env, path::Path, sync::Arc, time::Duration};
-use tokio::{sync::Notify, time::timeout};
+use tokio::{
+    sync::Notify,
+    time::{Instant, timeout, timeout_at},
+};
+
+const SMTP_DEADLINE: Duration = Duration::from_secs(25);
+const MAIL_BATCH: usize = 10;
+const RETRY_SECONDS: u64 = 60;
 
 pub struct Mailer {
-    transport: AsyncSmtpTransport<Tokio1Executor>,
+    host: String,
+    port: u16,
+    secure: Option<(TlsParameters, Credentials)>,
+    starttls: bool,
+    test: tokio::sync::Mutex<Option<AsyncSmtpConnection>>,
     sender: Mailbox,
 }
-#[derive(Clone)]
+#[derive(serde::Deserialize)]
+struct SmtpSettings {
+    host: String,
+    sender: String,
+    port: u16,
+    password: String,
+    user: Option<String>,
+    #[serde(default)]
+    local: bool,
+    #[serde(default = "starttls")]
+    tls: String,
+}
+
+fn starttls() -> String {
+    "starttls".into()
+}
 struct Outgoing {
     id: String,
     recipient: String,
@@ -40,16 +73,9 @@ impl Mailer {
     pub fn from_env() -> Result<Option<Arc<Self>>> {
         let var = |name: &str| env::var(name).unwrap_or_default();
         let host = var("NETMAP_SMTP_HOST");
-        if host.is_empty() {
-            return Ok(None);
-        }
         let sender = var("NETMAP_SMTP_SENDER");
         let local = var("NETMAP_SMTP_LOCAL") == "1";
-        let tls = env::var("NETMAP_SMTP_TLS").unwrap_or_else(|_| "starttls".into());
-        ensure!(
-            matches!(tls.as_str(), "ssl" | "starttls"),
-            "NETMAP_SMTP_TLS"
-        );
+        let tls = env::var("NETMAP_SMTP_TLS").unwrap_or_else(|_| starttls());
         let default = if local {
             25
         } else if tls == "ssl" {
@@ -58,54 +84,106 @@ impl Mailer {
             587
         };
         let port = env::var("NETMAP_SMTP_PORT").map_or(Ok(default), |s| s.parse::<u16>())?;
+        let mut password = var("NETMAP_SMTP_PASSWORD");
+        if !local
+            && !host.is_empty()
+            && password.is_empty()
+            && let Some(dir) = env::var_os("CREDENTIALS_DIRECTORY")
+        {
+            password = std::fs::read_to_string(Path::new(&dir).join("smtp_password"))?
+                .trim_end_matches(['\r', '\n'])
+                .to_owned();
+        }
+        let settings = SmtpSettings {
+            host,
+            sender,
+            local,
+            tls,
+            port,
+            password,
+            user: env::var("NETMAP_SMTP_USER").ok(),
+        };
+        if settings.host.is_empty() && !local {
+            ensure!(
+                port > 0 && matches!(settings.tls.as_str(), "ssl" | "starttls"),
+                "NETMAP_SMTP_PORT or NETMAP_SMTP_TLS"
+            );
+            return Ok(None);
+        }
+        Ok(Some(Arc::new(Self::new(settings)?)))
+    }
+
+    fn new(settings: SmtpSettings) -> Result<Self> {
+        let SmtpSettings {
+            mut host,
+            sender,
+            port,
+            password,
+            user,
+            local,
+            tls,
+        } = settings;
         ensure!(port > 0, "NETMAP_SMTP_PORT");
-        type Smtp = AsyncSmtpTransport<Tokio1Executor>;
-        let builder = if local {
+        ensure!(
+            matches!(tls.as_str(), "ssl" | "starttls"),
+            "NETMAP_SMTP_TLS"
+        );
+        let secure = if local {
             ensure!(
                 matches!(host.as_str(), "127.0.0.1" | "::1" | "localhost"),
                 "Локальный SMTP требует loopback"
             );
-            Smtp::builder_dangerous(if host == "localhost" {
-                "127.0.0.1"
-            } else {
-                &host
-            })
-        } else {
-            let mut password = var("NETMAP_SMTP_PASSWORD");
-            if password.is_empty()
-                && let Some(dir) = env::var_os("CREDENTIALS_DIRECTORY")
-            {
-                password = std::fs::read_to_string(Path::new(&dir).join("smtp_password"))?
-                    .trim_end_matches(['\r', '\n'])
-                    .to_owned();
+            if host == "localhost" {
+                host = "127.0.0.1".into();
             }
-            ensure!(!password.is_empty(), "Не задан NETMAP_SMTP_PASSWORD");
-            let user = var("NETMAP_SMTP_USER");
+            None
+        } else {
+            ensure!(
+                !host.is_empty() && !password.is_empty(),
+                "Не заданы NETMAP_SMTP_HOST или NETMAP_SMTP_PASSWORD"
+            );
             let credentials = Credentials::new(
-                if user.is_empty() {
-                    sender.clone()
-                } else {
-                    user
-                },
+                user.filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| sender.clone()),
                 password,
             );
-            let secure = if tls == "ssl" {
-                Smtp::relay(&host)?
-            } else {
-                Smtp::starttls_relay(&host)?
-            };
-            secure.credentials(credentials)
+            Some((TlsParameters::new(host.clone())?, credentials))
         };
-        Ok(Some(Arc::new(Self {
-            transport: builder
-                .port(port)
-                .timeout(Some(Duration::from_secs(10)))
-                .build(),
+        Ok(Self {
+            host,
+            port,
+            secure,
+            starttls: tls == "starttls",
+            test: Default::default(),
             sender: sender.parse().context("NETMAP_SMTP_SENDER")?,
-        })))
+        })
     }
 
-    async fn send(&self, m: &Outgoing) -> Delivery {
+    async fn connect(&self) -> Result<AsyncSmtpConnection, smtp::Error> {
+        let hello = ClientId::default();
+        let implicit = self
+            .secure
+            .as_ref()
+            .filter(|_| !self.starttls)
+            .map(|(tls, _)| tls.clone());
+        let mut connection = AsyncSmtpConnection::connect_tokio1(
+            (self.host.as_str(), self.port),
+            Some(Duration::from_secs(10)),
+            &hello,
+            implicit,
+            None,
+        )
+        .await?;
+        if let Some((tls, credentials)) = &self.secure {
+            if self.starttls {
+                connection.starttls(tls.clone(), &hello).await?;
+            }
+            connection.auth(DEFAULT_MECHANISMS, credentials).await?;
+        }
+        Ok(connection)
+    }
+
+    async fn send(&self, session: &mut Option<AsyncSmtpConnection>, m: Outgoing) -> Delivery {
         let build = || -> Result<Message> {
             ensure!(
                 !m.id.contains(['\n', '\r']) && !m.subject.contains(['\n', '\r']),
@@ -114,35 +192,110 @@ impl Mailer {
             Ok(Message::builder()
                 .from(self.sender.clone())
                 .to(m.recipient.parse()?)
-                .message_id(Some(m.id.clone()))
+                .message_id(Some(m.id))
                 .subject(&m.subject)
-                .body(m.body.clone())?)
+                .body(m.body)?)
         };
         let Ok(message) = build() else {
             return Delivery::Rejected;
         };
-        match timeout(Duration::from_secs(25), self.transport.send(message)).await {
-            Ok(Ok(_)) => Delivery::Accepted,
-            Ok(Err(err)) if matches!(err.status().map(u16::from), Some(552 | 554)) => {
-                Delivery::Rejected
+        // A batch owns its connection. A cancellation or failure discards it immediately.
+        let send = async {
+            let mut conn = match session.take() {
+                Some(conn) => conn,
+                None => self.connect().await?,
+            };
+            conn.send(message.envelope(), &message.formatted()).await?;
+            Ok::<_, smtp::Error>(conn)
+        };
+        match send.await {
+            Ok(conn) => {
+                *session = Some(conn);
+                Delivery::Accepted
             }
-            _ => Delivery::Retry,
+            Err(error) if error.is_timeout() => Delivery::TimedOut,
+            Err(error) => Delivery::SmtpError(error.status().map(u16::from)),
         }
+    }
+
+    async fn test_message(&self, message: Outgoing) -> Delivery {
+        let mut session = self.test.lock().await;
+        if let Some(mut conn) = session.take()
+            && conn.test_connected().await
+        {
+            *session = Some(conn);
+        }
+        self.send(&mut session, message).await
     }
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 enum Delivery {
     Accepted,
     Rejected,
-    Retry,
+    TimedOut,
+    SmtpError(Option<u16>),
+}
+
+impl Delivery {
+    // SMTP text can contain addresses or server details. Only retain the category and code.
+    fn failure(self) -> Option<String> {
+        match self {
+            Self::Accepted => None,
+            Self::TimedOut => Some("TimeoutError".into()),
+            Self::SmtpError(Some(code)) => Some(format!("SMTPError {code}")),
+            _ => Some("SMTPError".into()),
+        }
+    }
+
+    fn retry(self, attempts: u32) -> bool {
+        attempts < 9
+            && matches!(self, Self::TimedOut | Self::SmtpError(_))
+            && !matches!(self, Self::SmtpError(Some(552 | 554)))
+    }
+}
+
+struct Receipt {
+    id: String,
+    attempts: u32,
+    outcome: Delivery,
+}
+
+// Keep accepted IDs even if a later send fails. The entire batch has one deadline.
+async fn send_batch<F: Future<Output = Delivery>>(
+    messages: Vec<Outgoing>,
+    guarded: impl Fn() -> bool,
+    send: impl Fn(Outgoing) -> F,
+) -> Vec<Receipt> {
+    let deadline = Instant::now() + SMTP_DEADLINE;
+    let mut receipts = Vec::with_capacity(messages.len());
+    for msg in messages {
+        if guarded() {
+            break;
+        }
+        let id = msg.id.clone();
+        let attempts = msg.attempts;
+        let outcome = timeout_at(deadline, send(msg))
+            .await
+            .unwrap_or(Delivery::TimedOut);
+        receipts.push(Receipt {
+            id,
+            attempts,
+            outcome,
+        });
+        if outcome != Delivery::Accepted {
+            break;
+        }
+    }
+    receipts
 }
 
 pub struct MailState {
     pub status: &'static str,
     pub enabled: bool,
     pub zone: chrono_tz::Tz,
-    inflight: Option<String>,
+    inflight: bool,
+    last_error: Option<String>,
 }
 impl MailState {
     pub fn new(enabled: bool, zone: chrono_tz::Tz) -> Self {
@@ -150,7 +303,8 @@ impl MailState {
             enabled,
             zone,
             status: if enabled { "idle" } else { "disabled" },
-            inflight: None,
+            inflight: false,
+            last_error: None,
         }
     }
 }
@@ -227,7 +381,7 @@ impl Round<'_> {
                 .filter(|_| episode.is_some())
                 .unwrap_or(ts - last);
             if ts - last > self.gap
-                || delta > self.gap
+                || !(0. ..=self.gap).contains(&delta)
                 || (clock_error && monotonic_delta.is_none())
             {
                 start = ts;
@@ -338,7 +492,7 @@ fn remove(db: &Connection, id: &str, reason: &str) -> Result<()> {
 impl Core {
     pub fn queue_size(&self, now: f64) -> Result<(usize, Option<f64>)> {
         Ok(self.store.db.query_row(
-            "SELECT count(*),min(queued_at) FROM netwatch_outbox",
+            "SELECT count(*),(SELECT queued_at FROM netwatch_outbox ORDER BY id LIMIT 1) FROM netwatch_outbox",
             [],
             |r| {
                 Ok((
@@ -361,76 +515,104 @@ impl Core {
         let events=rows(db,"SELECT node_id,node_name,event,queued_at,attempts,delivered_at,failure FROM netwatch_delivery_events
             WHERE queued_at>=?1 OR delivered_at>=?1 OR message_id IN (SELECT message_id FROM netwatch_outbox) ORDER BY queued_at DESC,rowid DESC LIMIT 100",[now-30.*86400.])?;
         let count:i64=db.query_row("SELECT count(*) FROM netwatch_delivery_events WHERE queued_at>=?1 OR delivered_at>=?1 OR message_id IN (SELECT message_id FROM netwatch_outbox)",[now-30.*86400.],|r|r.get(0))?;
-        Ok(
-            json!({"status":self.mail.status,"last_delivered":last,"head":head(db)?,"queued":queued,"oldest_age":oldest,"events":events,"events_total":count}),
-        )
+        let mut info = json!({"status":self.mail.status,"last_delivered":last,"head":head(db)?,"queued":queued,"oldest_age":oldest,"events":events,"events_total":count});
+        if let Some(reason) = &self.mail.last_error {
+            info["last_error"] = json!(reason);
+        }
+        Ok(info)
     }
     pub fn skip(&self, id: &str) -> Result<()> {
         let tx = self.store.db.unchecked_transaction()?;
         ensure!(
-            self.mail.inflight.is_none() && head(&tx)?.as_deref() == Some(id),
+            !self.mail.inflight && head(&tx)?.as_deref() == Some(id),
             fail(409, "Очередь уже изменилась или отправка выполняется")
         );
         remove(&tx, id, "skipped")?;
         tx.commit()?;
         Ok(())
     }
-    fn pending(&mut self) -> Result<Option<Outgoing>> {
-        let recipient = self.maps[&1].graph.settings.netwatch_recipient.clone();
-        let first=self.store.db.query_row("SELECT message_id,subject,body,attempts,retry_at FROM netwatch_outbox ORDER BY id LIMIT 1",[],
-            |r|Ok((Outgoing{id:r.get(0)?,recipient,subject:r.get(1)?,body:r.get(2)?,attempts:r.get(3)?},r.get::<_,f64>(4)?))).optional()?;
-        let Some((msg, retry_at)) = first else {
-            self.mail.status = "idle";
-            return Ok(None);
-        };
-        if msg.recipient.is_empty() {
-            self.mail.status = "waiting_for_recipient";
-            return Ok(None);
-        }
-        if retry_at > (self.clock)() {
-            self.mail.status = "smtp_error";
-            return Ok(None);
-        }
-        self.mail.inflight = Some(msg.id.clone());
-        self.mail.status = "sending";
-        Ok(Some(msg))
-    }
-    fn acknowledge(&mut self, msg: &Outgoing, outcome: Delivery) -> Result<()> {
-        let now = (self.clock)();
-        let tx = self.store.db.unchecked_transaction()?;
-        let id = &msg.id;
-        tx.execute(
-            "UPDATE netwatch_delivery_events SET attempts=attempts+1 WHERE message_id=?",
-            [id],
+    fn pending(&mut self) -> Result<Vec<Outgoing>> {
+        let recipient = &self.maps[&1].graph.settings.netwatch_recipient;
+        let mut stmt = self.store.db.prepare_cached(
+            "SELECT message_id,subject,body,attempts,retry_at FROM netwatch_outbox ORDER BY id LIMIT ?",
         )?;
-        match outcome {
-            Delivery::Accepted => {
+        let mut rows = stmt.query([MAIL_BATCH])?;
+        let mut batch = Vec::new();
+        while let Some(row) = rows.next()? {
+            if row.get::<_, f64>(4)? > (self.clock)() {
+                if batch.is_empty() {
+                    self.mail.status = "smtp_error";
+                    return Ok(batch);
+                }
+                break;
+            }
+            if recipient.is_empty() {
+                self.mail.status = "waiting_for_recipient";
+                return Ok(batch);
+            }
+            batch.push(Outgoing {
+                id: row.get(0)?,
+                recipient: recipient.clone(),
+                subject: row.get(1)?,
+                body: row.get(2)?,
+                attempts: row.get(3)?,
+            });
+        }
+        self.mail.inflight = !batch.is_empty();
+        self.mail.status = if self.mail.inflight {
+            "sending"
+        } else {
+            "idle"
+        };
+        Ok(batch)
+    }
+
+    fn acknowledge(&mut self, receipts: &[Receipt], now: f64) -> Result<()> {
+        let tx = self.store.db.unchecked_transaction()?;
+        let mut failure = None;
+        let mut accepted = false;
+        for receipt in receipts {
+            let id = &receipt.id;
+            let reason = receipt.outcome.failure();
+            tx.execute(
+                "UPDATE netwatch_delivery_events SET attempts=attempts+1 WHERE message_id=?",
+                [id],
+            )?;
+            if let Some(reason) = reason {
+                if receipt.outcome.retry(receipt.attempts) {
+                    let delay = (RETRY_SECONDS << receipt.attempts).min(3600);
+                    tx.execute(
+                        "UPDATE netwatch_outbox SET attempts=attempts+1,retry_at=? WHERE message_id=?",
+                        (now + delay as f64, id),
+                    )?;
+                } else {
+                    remove(&tx, id, &reason)?;
+                }
+                failure = Some(reason);
+            } else {
                 tx.execute("DELETE FROM netwatch_outbox WHERE message_id=?", [id])?;
                 tx.execute(
                     "UPDATE netwatch_delivery_events SET delivered_at=? WHERE message_id=?",
                     (now, id),
                 )?;
-                tx.execute(
-                    "INSERT OR REPLACE INTO netwatch_delivery VALUES(1,?)",
-                    [now],
-                )?;
+                accepted = true;
             }
-            Delivery::Retry if msg.attempts < 9 => {
-                let delay = (60u32 << msg.attempts).min(3600);
-                tx.execute(
-                    "UPDATE netwatch_outbox SET attempts=attempts+1,retry_at=? WHERE message_id=?",
-                    (now + delay as f64, id),
-                )?;
-            }
-            _ => remove(&tx, id, "SMTPError")?,
+        }
+        if accepted {
+            tx.execute(
+                "INSERT OR REPLACE INTO netwatch_delivery VALUES(1,?)",
+                [now],
+            )?;
         }
         tx.commit()?;
-        self.mail.inflight = None;
-        self.mail.status = if outcome == Delivery::Accepted {
-            "idle"
+        self.mail.inflight = false;
+        if let Some(reason) = failure {
+            eprintln!("Netwatch SMTP delivery failed ({reason})");
+            self.mail.last_error = Some(reason);
+            self.mail.status = "smtp_error";
         } else {
-            "smtp_error"
-        };
+            self.mail.status = "idle";
+        }
         Ok(())
     }
 }
@@ -442,12 +624,8 @@ pub async fn test(
 ) -> Result<Value> {
     let mailer = app
         .mailer
-        .as_ref()
+        .clone()
         .ok_or_else(|| fail(409, "Настройте SMTP"))?;
-    let _slot = app
-        .test_mail
-        .try_acquire()
-        .map_err(|_| fail(429, "Пробное письмо уже отправляется"))?;
     let recipient = app
         .work(move |c| {
             access.resolve(c, "POST", "/api/netwatch/test")?;
@@ -460,60 +638,103 @@ pub async fn test(
             Ok(g.settings.netwatch_recipient.clone())
         })
         .await?;
+    let slot = app
+        .test_mail
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| fail(429, "Пробное письмо уже отправляется"))?;
     let message = Outgoing {
         id: message_id()?,
-        recipient,
+        recipient: recipient.clone(),
         subject: "Netwatch · Пробное письмо".into(),
         body: "Проверка настроек Netwatch.".into(),
         attempts: 0,
     };
-    ensure!(
-        mailer.send(&message).await == Delivery::Accepted,
-        fail(503, "Не удалось отправить пробное письмо")
-    );
+    ensure!(!app.guarded()?, fail(503, "Проверка новой версии"));
+    // Dropping the HTTP request cannot release the slot while SMTP still owns the message.
+    let sent = tokio::spawn(async move {
+        let _slot = slot;
+        timeout(SMTP_DEADLINE, mailer.test_message(message))
+            .await
+            .unwrap_or(Delivery::TimedOut)
+    })
+    .await?;
+    if let Some(reason) = sent.failure() {
+        eprintln!("Netwatch test delivery failed ({reason})");
+        return Err(fail(
+            503,
+            "Не удалось отправить пробное письмо. Проверьте журнал сервиса",
+        ));
+    }
     Ok(if revision.is_some() {
-        json!({"sent":true,"recipient":message.recipient})
+        json!({"sent":true,"recipient":recipient})
     } else {
         json!({"sent":true})
     })
 }
 
 pub async fn worker(app: App, mailer: Arc<Mailer>, stop: Arc<Notify>) {
-    let mut pending_ack: Option<(Outgoing, Delivery)> = None;
+    let mut pending_ack: Option<(Arc<[Receipt]>, f64)> = None;
+    let mut stopping = None;
     loop {
-        let sent = pending_ack.clone();
-        let result = app
-            .work(move |c| {
-                if let Some((msg, result)) = sent {
-                    c.acknowledge(&msg, result)?;
-                }
-                Ok(())
-            })
-            .await;
-        if result.is_ok() {
-            pending_ack = None;
-            let can_send = matches!(app.guarded(), Ok(false));
-            tokio::select! {
-                biased;
-                _=stop.notified()=>break,
-                next=app.work(Core::pending),if can_send=>match next{
-                    Ok(Some(msg))=>{
-                        let result=mailer.send(&msg).await;
-                        pending_ack=Some((msg,result));
-                        continue;
+        if let Some((receipts, sent_at)) = pending_ack.clone() {
+            let committed = app
+                .work(move |c| {
+                    c.acknowledge(&receipts, sent_at)
+                        .inspect_err(|_| c.mail.status = "database_error")
+                })
+                .await;
+            if committed.is_err() {
+                eprintln!("Netwatch acknowledgement pending");
+                // Retain receipts across SQLite failures. During shutdown give a locked DB
+                // the remaining part of the 30 s grace period after the 25 s SMTP deadline.
+                if let Some(deadline) = stopping {
+                    if Instant::now() >= deadline {
+                        break;
                     }
-                    Ok(None)=>{},
-                    Err(_)=>eprintln!("Netwatch queue unavailable")
-                },
-                _=tokio::time::sleep(Duration::from_secs(2)),if !can_send=>continue,
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                } else {
+                    tokio::select! {
+                        _=stop.notified()=> stopping = Some(Instant::now() + Duration::from_secs(5)),
+                        _=tokio::time::sleep(Duration::from_secs(RETRY_SECONDS))=>{}
+                    }
+                }
+                continue;
             }
-        } else {
-            eprintln!("Netwatch acknowledgement pending")
+            pending_ack = None;
+            if stopping.is_some() {
+                break;
+            }
+        }
+        let guarded = || !matches!(app.guarded(), Ok(false));
+        let can_send = !guarded();
+        tokio::select! {
+            biased;
+            _=stop.notified()=>break,
+            next=app.work(|c| {
+                c.pending().map(|batch| (batch,c.clock)).inspect_err(|_| c.mail.status = "database_error")
+            }), if can_send=>match next {
+                Ok((messages, clock)) if !messages.is_empty()=>{
+                    let session = tokio::sync::Mutex::new(None);
+                    let receipts = send_batch(messages, guarded, |msg| async {
+                        let mut connection = session.lock().await;
+                        mailer.send(&mut connection, msg).await
+                    }).await;
+                    pending_ack = Some((receipts.into(), clock()));
+                    if let Some(mut conn) = session.into_inner() {
+                        let _ = timeout(Duration::from_secs(1), conn.quit()).await;
+                    }
+                    continue;
+                }
+                Ok(_)=>{},
+                Err(_)=>eprintln!("Netwatch queue unavailable")
+            },
+            _=tokio::time::sleep(Duration::from_secs(2)),if !can_send=>continue,
         }
         tokio::select! {
             _=stop.notified()=>break,
             _=app.mail_wake.notified()=>{},
-            _=tokio::time::sleep(Duration::from_secs(30))=>{}
+            _=tokio::time::sleep(Duration::from_secs(RETRY_SECONDS))=>{}
         }
     }
 }
@@ -521,6 +742,88 @@ pub async fn worker(app: App, mailer: Arc<Mailer>, stop: Arc<Notify>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn mail_fixture() -> Result<Core> {
+        let store = crate::Store::open(Path::new(":memory:"))?;
+        let mut c = Core::new(store, false, MailState::new(true, chrono_tz::UTC))?;
+        c.clock = || 1000.;
+        c.maps.get_mut(&1).unwrap().graph=crate::Graph::parse(serde_json::to_string(&json!({
+            "settings":{"netwatch_recipient":"fixture@example.invalid"},
+            "nodes":(1..=3).map(|id|json!({"id":id.to_string(),"name":"Fixture","site":"Lab","x":0,"y":0,"addresses":[format!("192.0.2.{id}")]})).collect::<Vec<_>>()
+        }))?.as_bytes())?;
+        Ok(c)
+    }
+
+    #[tokio::test]
+    async fn partial_batch_ack_retries_sqlite_and_never_resends_the_accepted_prefix() -> Result<()>
+    {
+        let mut c = mail_fixture()?;
+        for i in 0..12 {
+            let id = format!("fixture-{i}");
+            c.store.db.execute("INSERT INTO netwatch_outbox(message_id,subject,body,queued_at) VALUES(?,'test','test',?)", (&id,900-i))?;
+            c.store.db.execute("INSERT INTO netwatch_delivery_events(message_id,node_id,node_name,event,queued_at) VALUES(?,'n','fixture','outage',?)", (&id,900-i))?;
+        }
+        let batch = c.pending()?;
+        assert_eq!(batch.len(), 10);
+        assert_eq!(c.queue_size(1000.)?, (12, Some(100.)));
+        let receipts = send_batch(
+            batch,
+            || false,
+            async |msg| match msg.id.as_str() {
+                "fixture-0" => Delivery::Accepted,
+                "fixture-1" => Delivery::SmtpError(Some(554)),
+                _ => panic!("a failed message must end its batch"),
+            },
+        )
+        .await;
+        c.store.db.execute_batch("CREATE TRIGGER broken BEFORE DELETE ON netwatch_outbox BEGIN SELECT RAISE(ABORT,'test'); END;")?;
+        assert!(c.acknowledge(&receipts, 1000.).is_err());
+        assert!(c.skip("fixture-0").is_err());
+        assert_eq!(c.mail_info(1000.)?["queued"], 12);
+        c.store.db.execute_batch("DROP TRIGGER broken")?;
+        c.acknowledge(&receipts, 1000.)?;
+        let info = c.mail_info(1000.)?;
+        assert_eq!(info["head"], "fixture-2");
+        assert_eq!(info["last_error"], "SMTPError 554");
+        assert_eq!(info["events"][0]["delivered_at"], 1000.);
+        assert_eq!(info["events"][0]["attempts"], 1);
+        assert_eq!(info["events"][1]["failure"], "SMTPError 554");
+        assert_eq!(info["events"][2]["attempts"], 0);
+
+        // A release can be staged between messages. The unsent suffix stays untouched.
+        let guard = std::cell::Cell::new(false);
+        let receipts = send_batch(
+            c.pending()?,
+            || guard.get(),
+            async |msg| {
+                assert_eq!(msg.id, "fixture-2");
+                guard.set(true);
+                Delivery::Accepted
+            },
+        )
+        .await;
+        c.acknowledge(&receipts, 1001.)?;
+        assert_eq!(head(&c.store.db)?.unwrap(), "fixture-3");
+        let receipts = send_batch(c.pending()?, || false, async |_| Delivery::TimedOut).await;
+        c.acknowledge(&receipts, 1002.)?;
+        let info = c.mail_info(1002.)?;
+        assert_eq!(info["events"][3]["attempts"], 1);
+        assert_eq!(info["last_error"], "TimeoutError");
+        assert_eq!(info["events"][4]["attempts"], 0);
+        assert!(c.pending()?.is_empty());
+        c.clock = || 1062.;
+        c.maps
+            .get_mut(&1)
+            .unwrap()
+            .graph
+            .settings
+            .netwatch_recipient = "other@example.invalid".into();
+        let batch = c.pending()?;
+        assert_eq!(batch[0].id, "fixture-3");
+        assert_eq!(batch[0].recipient, "other@example.invalid");
+        Ok(())
+    }
+
     #[test]
     fn outage_threshold_uses_elapsed_probe_time_and_restarts_after_a_gap() -> Result<()> {
         let store = crate::Store::open(Path::new(":memory:"))?;
@@ -554,15 +857,9 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn maintenance_grouping_retry_and_recovery() -> Result<()> {
-        let store = crate::Store::open(Path::new(":memory:"))?;
-        let mut c = Core::new(store, false, MailState::new(true, chrono_tz::UTC))?;
-        c.clock = || 1000.;
-        c.maps.get_mut(&1).unwrap().graph=crate::Graph::parse(serde_json::to_string(&json!({
-            "settings":{"netwatch_recipient":"fixture@example.invalid"},
-            "nodes":(1..=3).map(|id|json!({"id":id.to_string(),"name":"Fixture","site":"Lab","x":0,"y":0,"addresses":[format!("192.0.2.{id}")]})).collect::<Vec<_>>()
-        }))?.as_bytes())?;
+    #[tokio::test]
+    async fn maintenance_grouping_retry_and_recovery() -> Result<()> {
+        let mut c = mail_fixture()?;
         c.store.db.execute("INSERT INTO maintenance_windows(map_id,site,since,until,reason,suppress_mail) VALUES(1,'Lab',900,970,'work',1)",[])?;
         let run = |c: &Core, status: &str, ts: f64| -> Result<()> {
             let tx = c.store.db.unchecked_transaction()?;
@@ -585,19 +882,22 @@ mod tests {
         assert_eq!(c.queue_size(960.)?.0, 0);
         run(&c, "down", 980.)?;
         assert_eq!(c.queue_size(1000.)?.0, 1);
-        let msg = c.pending()?.unwrap();
-        assert!(msg.subject.contains("обрыв · 3"));
-        assert!(c.skip(&msg.id).is_err());
-        c.acknowledge(&msg, Delivery::Retry)?;
-        assert!(c.pending()?.is_none());
+        let batch = c.pending()?;
+        assert!(batch[0].subject.contains("обрыв · 3"));
+        assert!(c.skip(&batch[0].id).is_err());
+        let failed = send_batch(batch, || false, async |_| Delivery::SmtpError(None)).await;
+        c.acknowledge(&failed, 1000.)?;
+        assert!(c.pending()?.is_empty());
         c.clock = || 1061.;
-        let retry = c.pending()?.unwrap();
-        assert_eq!(retry.id, msg.id);
-        c.acknowledge(&retry, Delivery::Accepted)?;
+        let retry = c.pending()?;
+        assert_eq!(retry[0].id, failed[0].id);
+        let sent = send_batch(retry, || false, async |_| Delivery::Accepted).await;
+        c.acknowledge(&sent, 1061.)?;
         run(&c, "partial", 1070.)?;
-        let recovery = c.pending()?.unwrap();
-        assert!(recovery.subject.contains("восстановление · 3"));
-        c.acknowledge(&recovery, Delivery::Rejected)?;
+        let recovery = c.pending()?;
+        assert!(recovery[0].subject.contains("восстановление · 3"));
+        let rejected = send_batch(recovery, || false, async |_| Delivery::Rejected).await;
+        c.acknowledge(&rejected, 1070.)?;
         let info = c.mail_info(1070.)?;
         assert_eq!(info["events_total"], 6);
         assert_eq!(info["queued"], 0);

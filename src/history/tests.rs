@@ -23,7 +23,13 @@ fn interval_selection_skips_unrelated_nodes_and_closed_periods() -> Result<()> {
     )?;
     for (node, since, expected) in [(Some("10"), 0., 1), (Some("10"), 29., 1), (None, 31., 0)] {
         let target = node.map(|_| "a.test");
-        let sql = intervals(node.is_some(), false, target.is_some(), "address");
+        let sql = intervals(
+            node.is_some(),
+            false,
+            target.is_some(),
+            "address",
+            Report::Events,
+        );
         let mut stmt = db.prepare(&sql)?;
         let result = stmt
             .query_map(
@@ -93,9 +99,19 @@ fn pages_search_unicode_and_removed_nodes_without_crossing_map_boundaries() -> R
     Ok(())
 }
 
-#[test]
-fn excessive_details_truncate_exports_at_batch_boundary_and_reject_pages() -> Result<()> {
-    let db = fixture()?;
+#[tokio::test]
+async fn excessive_details_truncate_exports_at_batch_boundary_and_reject_pages() -> Result<()> {
+    async fn export(store: &Store, text: &str) -> Result<Value> {
+        let reader = store.report_reader(1, 0)?;
+        let q = Query::parse(text);
+        let body =
+            stream(move |sink| (Map { db: &reader, id: 1 }).download(&q, 510., 45., "UTC", sink))
+                .await?;
+        let bytes = axum::body::to_bytes(body, crate::model::MAX_BODY).await?;
+        Ok(serde_json::from_slice(&bytes)?)
+    }
+    let store = Store::open(std::path::Path::new(":memory:"))?;
+    let db = &store.db;
     db.execute_batch(
         "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<501)
          INSERT INTO history(node_id,node_name,target,status,started_at,last_at,ended_at)
@@ -103,16 +119,23 @@ fn excessive_details_truncate_exports_at_batch_boundary_and_reject_pages() -> Re
          WITH RECURSIVE n(i) AS (SELECT 2 UNION ALL SELECT i+1 FROM n WHERE i<502)
          INSERT INTO history_detail SELECT 1,i,'changed' FROM n;",
     )?;
-    let map = Map { db: &db, id: 1 };
-    let graph = Graph::default();
-    let query = |text: &str| map.history(&Query::parse(text), &graph, 510., 45., false, "UTC");
-    assert!(query("node_id=1").is_err());
-    let export = query("download=True&cursor=invalid")?;
-    assert_eq!(export["truncated"], true);
-    assert_eq!(export["timezone"], "UTC");
-    assert_eq!(export["items"].as_array().unwrap().len(), 500);
+    let map = Map { db, id: 1 };
+    assert!(
+        map.history(
+            &Query::parse("node_id=1"),
+            &Graph::default(),
+            510.,
+            45.,
+            false
+        )
+        .is_err()
+    );
+    let result = export(&store, "download=True&cursor=invalid").await?;
+    assert_eq!(result["truncated"], true);
+    assert_eq!(result["timezone"], "UTC");
+    assert_eq!(result["items"].as_array().unwrap().len(), 500);
     db.execute("DELETE FROM history_detail WHERE observed_at=502", [])?;
-    let export = query("download=true&node_ids=1&node_ids=3")?;
+    let export = export(&store, "download=true&node_ids=1&node_ids=3").await?;
     assert!(export.get("truncated").is_none());
     assert_eq!(export["items"].as_array().unwrap().len(), 2);
     assert_eq!(
@@ -151,7 +174,6 @@ fn detail_baselines_and_clipped_maintenance_are_independent_of_page_filters() ->
             145.,
             45.,
             false,
-            "UTC",
         )
     };
     let report = query(116, 140)?;
@@ -168,5 +190,70 @@ fn detail_baselines_and_clipped_maintenance_are_independent_of_page_filters() ->
     );
     assert_eq!(query(102, 115)?["items"][0]["detail_changes"], json!([]));
     assert!(map.record(item, "invalid", 200., 45., "").is_err());
+    Ok(())
+}
+
+#[test]
+fn work_windows_follow_site_changes_deletions_and_legacy_membership() -> Result<()> {
+    let db = fixture()?;
+    let map = Map { db: &db, id: 1 };
+    let graph = Graph::parse(
+        br#"{"nodes":[
+        {"id":"old","name":"Existing","x":0,"y":0,"site":"A"},
+        {"id":"new","name":"Added","x":1,"y":0,"site":"A"}
+    ]}"#,
+    )?;
+    db.execute_batch(
+        "INSERT INTO topology SELECT 2,revision,body FROM topology WHERE id=1;
+         INSERT INTO node_context VALUES
+            (1,'old',100,'Old','A',0),(1,'old',120,'Old','B',0),
+            (1,'old',130,NULL,NULL,0),(1,'old',160,'Existing','A',1),
+            (1,'new',100,'Added','A',1);
+         INSERT INTO maintenance_windows(map_id,node_id,site,since,until,reason,suppress_mail) VALUES
+            (1,NULL,'A',10,170,'site A',0),
+            (1,NULL,'B',125,150,'site B',0),
+            (1,'old',NULL,128,140,'node',0),
+            (2,NULL,'A',150,200,'unrelated',0);"
+    )?;
+    assert_eq!(
+        map.work_spans("old", &graph, 75., 180.)?,
+        (vec![(75., 120.), (125., 140.), (160., 170.)], true)
+    );
+    assert_eq!(
+        map.work_spans("new", &graph, 75., 180.)?,
+        (vec![(100., 170.)], false)
+    );
+    assert_eq!(
+        map.work_spans("old", &graph, 125., 155.)?,
+        (vec![(125., 140.)], false)
+    );
+    Ok(())
+}
+
+#[test]
+fn site_overlap_counts_distinct_nodes_and_preserves_virtual_gaps() -> Result<()> {
+    let db = fixture()?;
+    let map = Map { db: &db, id: 1 };
+    let graph = Graph::parse(
+        br#"{"nodes":[
+        {"id":"a","name":"A","x":0,"y":0,"site":"HQ"},
+        {"id":"b","name":"B","x":1,"y":0,"site":"HQ"},
+        {"id":"c","name":"C","x":2,"y":0,"site":"HQ"}
+    ]}"#,
+    )?;
+    for (node, start, end) in [("a", 10., 35.), ("b", 15., 25.), ("c", 25., 40.)] {
+        map.record((node, node, ""), "down", start, 45., "")?;
+        map.record((node, node, ""), "up", end, 45., "")?;
+    }
+    let report = map.history(&Query::parse("since=0&until=110"), &graph, 110., 45., true)?;
+    let items = report["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0]["status"], "gap");
+    assert_eq!(items[0]["overlap_seconds"], 75.);
+    assert_eq!(items[0]["peak_nodes"], 3);
+    assert!(items[0]["members"][0]["id"].as_i64().unwrap() < 0);
+    assert_eq!(items[1]["status"], "down");
+    assert_eq!(items[1]["overlap_seconds"], 20.);
+    assert_eq!(items[1]["peak_nodes"], 2);
     Ok(())
 }

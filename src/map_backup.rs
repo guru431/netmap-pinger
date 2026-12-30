@@ -30,12 +30,19 @@ const CONTEXT: &str = "node_id,changed_at,name,site,added";
 const WORK: &str = "node_id,site,since,until,reason";
 const BINDINGS: &str = "node_id,target,bound_at";
 
+#[derive(clap::Args)]
+pub struct Command {
+    /// Full database path for export or restore (default NETMAP_DB).
+    #[arg(long, global = true)]
+    db: Option<PathBuf>,
+    #[command(subcommand)]
+    action: Action,
+}
+
 #[derive(clap::Subcommand)]
-pub enum Command {
+enum Action {
     /// Export one map and its measurements to a new SQLite file.
     Export {
-        #[arg(long)]
-        db: Option<PathBuf>,
         #[arg(long)]
         map_id: i64,
         #[arg(long)]
@@ -49,8 +56,6 @@ pub enum Command {
     /// Restore into a stopped account database as a new archived personal map.
     Restore {
         #[arg(long)]
-        db: Option<PathBuf>,
-        #[arg(long)]
         input: PathBuf,
         #[arg(long)]
         owner: String,
@@ -61,23 +66,27 @@ pub enum Command {
 
 impl Command {
     pub fn run(self) -> Result<()> {
-        let database = |db: Option<PathBuf>| {
-            db.or_else(|| env::var_os("NETMAP_DB").map(PathBuf::from))
+        let database = || {
+            self.db
+                .or_else(|| {
+                    env::var_os("NETMAP_DB")
+                        .filter(|p| !p.is_empty())
+                        .map(PathBuf::from)
+                })
                 .context("Укажите --db или NETMAP_DB")
         };
-        match self {
-            Self::Export { db, map_id, output } => export(&database(db)?, map_id, &output, wall),
-            Self::Verify { input } => {
+        match self.action {
+            Action::Export { map_id, output } => export(&database()?, map_id, &output, wall),
+            Action::Verify { input } => {
                 println!("{}", verify(&input)?);
                 Ok(())
             }
-            Self::Restore {
-                db,
+            Action::Restore {
                 input,
                 owner,
                 allow_owner_mismatch,
             } => {
-                let id = restore(&database(db)?, &input, &owner, allow_owner_mismatch)?;
+                let id = restore(&database()?, &input, &owner, allow_owner_mismatch)?;
                 println!("Restored archived map {id}");
                 Ok(())
             }

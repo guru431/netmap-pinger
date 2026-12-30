@@ -17,7 +17,7 @@
 
 <p align="center">
   <img alt="На своём сервере" src="https://img.shields.io/badge/self--hosted-your_server-c45100">
-  <img alt="FastAPI" src="https://img.shields.io/badge/backend-FastAPI-009688">
+  <img alt="Rust и FastAPI" src="https://img.shields.io/badge/backend-Rust%20%2F%20FastAPI-009688">
   <img alt="SQLite" src="https://img.shields.io/badge/storage-SQLite-356891">
   <img alt="ICMP · IPv4 / IPv6" src="https://img.shields.io/badge/ICMP-IPv4_%2F_IPv6-5265a2">
 </p>
@@ -57,7 +57,7 @@ Netmap Pinger работает на вашем сервере и продолж�
 - Импорт Friendly Pinger из подготовленного JSON создаёт новую базу. Файл по указанному пути ещё не должен существовать. При загрузке JSON-копии Netmap редактор покажет изменения и адреса, опрос которых прекратится.
 - Откройте пользователям или группам доступ к общей карте для просмотра или редактирования. Личную карту видит только владелец. У каждой карты свои топология, история и статистика.
 - При одновременной правке приложение сверяет ревизию карты. Перед массовой заменой оно сохраняет снимок топологии. Для просмотра и восстановления доступны пять последних снимков.
-- В JSON входят топология и настройки. Чтобы перенести карту вместе с историей и статистикой ICMP, используйте [`netmap.map_backup`](netmap/map_backup.py).
+- В JSON входят топология и настройки. Чтобы перенести карту вместе с историей и статистикой ICMP, используйте [`netmap-pinger map-backup`](docs/rust.ru.md#проверка-и-перенос-данных) или [`netmap.map_backup`](netmap/map_backup.py).
 
 ## Скриншоты
 
@@ -81,7 +81,9 @@ Netmap Pinger работает на вашем сервере и продолж�
 
 [Сервер на Rust](docs/rust.ru.md) работает без Python, включает веб-интерфейс и по умолчанию использует отдельный файл SQLite. Соберите его командой `cargo build --release --locked` и запустите `target/release/netmap-pinger --port 55474`. Для входа по паролю и работы с несколькими картами до запуска выполните `target/release/netmap-pinger --create-admin`. Команда `target/release/netmap-pinger rehearse --db var/netmap.sqlite` проверит переход с Python на временной копии базы.
 
-Ниже приведена инструкция для Python-сервера. Его по-прежнему использует штатный установщик релизов.
+В Linux команда `release` проверяет коммит Git, устанавливает бинарник, делает проверенную копию SQLite и выполняет откат при неудачном обновлении. См. [выкладку Rust](docs/rust.ru.md#обновление-службы-на-rust) и [настройку systemd](netmap/deploy/rust.conf). Перед запуском проверьте `NETMAP_DB`. Теперь оба сервера читают эту переменную, если пропустить `--db`.
+
+Далее приведена инструкция для Python-сервера с отдельным установщиком.
 
 | Компонент | Что потребуется |
 | --- | --- |
@@ -138,7 +140,7 @@ python -m pytest -q --durations=5
 ```mermaid
 flowchart LR
     UI["Браузер"] -->|HTTPS| Proxy["Apache"]
-    Proxy -->|Сокет Unix| API["FastAPI"]
+    Proxy -->|Сокет Unix| API["Rust (Axum) или FastAPI"]
     API --> Collector["Сборщик ICMP"]
     API <--> DB[("Локальная SQLite")]
     Collector -->|ping| Nodes["Устройства"]
@@ -147,7 +149,7 @@ flowchart LR
     Mail -->|STARTTLS| SMTP["SMTP-сервер"]
 ```
 
-На схеме показано развёртывание под Linux по примерам из репозитория. [FastAPI](netmap/app.py) обслуживает веб-интерфейс и запускает [сборщик](netmap/monitor.py). Если настроена почта, приложение также запускает [отправку уведомлений](netmap/netwatch.py). [Топология](netmap/store.py), [история](netmap/history.py) и [статистика](netmap/statistics.py) хранятся в одной базе SQLite.
+Оба сервера, на [Rust](src/main.rs) и [FastAPI](netmap/app.py), поддерживают эту схему размещения в Linux. Запускайте один сервер на базу. Он обслуживает веб-интерфейс, опрашивает узлы и при настроенной почте доставляет уведомления из очереди. Топология, история и статистика хранятся в одном локальном файле SQLite. См. [путеводитель по модулям обеих реализаций](docs/architecture.md).
 
 ## Документация
 

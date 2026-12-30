@@ -22,8 +22,8 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::{
-    io::{AsyncBufReadExt, BufReader},
-    process::Command,
+    io::{AsyncBufReadExt, AsyncReadExt, BufReader},
+    process::{Child, Command},
     sync::mpsc,
     time::timeout,
 };
@@ -66,7 +66,11 @@ fn ping_command(ip: IpAddr, count: &str, secs: f64) -> Command {
     if cfg!(windows) {
         cmd.args(["-n", count, "-w", &(secs * 1000.).ceil().to_string()]);
     } else {
-        cmd.args(["-n", "-c", count, "-W", &secs.ceil().to_string(), "--"]);
+        cmd.args(["-n", "-c", count]);
+        if count != "1" {
+            cmd.args(["-i", "1"]);
+        }
+        cmd.args(["-W", &secs.ceil().to_string(), "--"]);
     }
     cmd.arg(ip.to_string());
     cmd
@@ -99,7 +103,14 @@ pub async fn ping(ip: IpAddr, secs: f64) -> Sample {
     )
     .await
     {
-        Ok(Ok(out)) => parse_ping(out.status.code(), &decode(&out.stdout), secs),
+        Ok(Ok(out)) => {
+            let mut text = decode(&out.stdout);
+            if !out.stderr.is_empty() {
+                text.push('\n');
+                text.push_str(&decode(&out.stderr));
+            }
+            parse_ping(out.status.code(), &text, secs)
+        }
         Ok(Err(_)) => Sample::new("local_error", None, "Не удалось запустить ping на сервере"),
         Err(_) => Sample::error("Превышено время проверки ICMP/DNS"),
     }
@@ -111,8 +122,33 @@ struct Request {
     node_id: String,
     target: String,
     command: String,
-    ports: Option<Vec<u16>>,
+    // Explicit null means saved ports for TCP. Other commands forbid even a null field.
+    #[serde(default, deserialize_with = "present")]
+    ports: Option<Option<Vec<u16>>>,
+    #[serde(default, deserialize_with = "present")]
     options: Option<serde_json::Map<String, Value>>,
+}
+
+fn present<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
+    input: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(input).map(Some)
+}
+
+fn iperf_settings(options: serde_json::Map<String, Value>) -> Result<Iperf> {
+    let settings: Iperf = serde_json::from_value(Value::Object(options)).map_err(|_| bad())?;
+    if settings.protocol == "udp"
+        && settings
+            .block_size
+            .is_some_and(|b| !(16..=65507).contains(&b))
+    {
+        return Err(fail(
+            422,
+            "Размер пакета UDP должен быть от 16 до 65507 байт",
+        ));
+    }
+    settings.validate().map_err(|_| bad())?;
+    Ok(settings)
 }
 enum Job {
     Tcp(Vec<u16>),
@@ -125,8 +161,17 @@ async fn send(tx: &Sender, v: Value) -> io::Result<()> {
         .map_err(|_| io::ErrorKind::BrokenPipe.into())
 }
 async fn output(mut reader: impl tokio::io::AsyncBufRead + Unpin, tx: &Sender) -> io::Result<()> {
+    const LINE_LIMIT: u64 = 64 * 1024;
     let mut data = vec![];
-    while reader.read_until(b'\n', &mut data).await? > 0 {
+    while (&mut reader)
+        .take(LINE_LIMIT + 1)
+        .read_until(b'\n', &mut data)
+        .await?
+        > 0
+    {
+        if data.len() as u64 > LINE_LIMIT {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
         send(
             tx,
             json!({"type":"line","text":decode(&data).trim_end_matches(['\r','\n'])}),
@@ -136,7 +181,7 @@ async fn output(mut reader: impl tokio::io::AsyncBufRead + Unpin, tx: &Sender) -
     }
     Ok(())
 }
-async fn execute(job: Job, tx: &Sender, ip: IpAddr) -> io::Result<()> {
+async fn execute(job: Job, tx: &Sender, ip: IpAddr, running: &mut Option<Child>) -> io::Result<()> {
     match job {
         Job::Tcp(ports) => {
             let mut opened = 0;
@@ -152,6 +197,7 @@ async fn execute(job: Job, tx: &Sender, ip: IpAddr) -> io::Result<()> {
                         "open"
                     }
                     Err(_) => "timeout",
+                    Ok(Err(e)) if e.kind() == io::ErrorKind::TimedOut => "timeout",
                     Ok(Err(e)) if e.kind() == io::ErrorKind::ConnectionRefused => "refused",
                     _ => "error",
                 };
@@ -164,7 +210,7 @@ async fn execute(job: Job, tx: &Sender, ip: IpAddr) -> io::Result<()> {
             .await
         }
         Job::Process(mut cmd) => {
-            let mut child = cmd.spawn()?;
+            let child = running.insert(cmd.spawn()?);
             let stdout = BufReader::new(child.stdout.take().unwrap());
             let stderr = BufReader::new(child.stderr.take().unwrap());
             tokio::try_join!(output(stdout, tx), output(stderr, tx))?;
@@ -237,7 +283,7 @@ impl Limits {
         })
     }
 }
-pub async fn diagnostic(app: App, access: Access, body: &[u8]) -> Result<Response> {
+fn parse_request(body: &[u8]) -> Result<Request> {
     let mut req: Request = crate::model::parse_object(body).map_err(|_| bad())?;
     ensure!(
         (1..=100).contains(&req.node_id.chars().count())
@@ -251,14 +297,17 @@ pub async fn diagnostic(app: App, access: Access, body: &[u8]) -> Result<Respons
         bad()
     );
     ensure!(iperf || req.options.is_none(), bad());
-    if let Some(ports_to_check) = &mut req.ports {
+    if let Some(Some(ports_to_check)) = &mut req.ports {
         ports(ports_to_check).map_err(|_| bad())?;
     }
     if let Some(options) = &req.options {
-        let settings: Iperf =
-            serde_json::from_value(Value::Object(options.clone())).map_err(|_| bad())?;
-        settings.validate().map_err(|_| bad())?;
+        iperf_settings(options.clone())?;
     }
+    Ok(req)
+}
+
+pub async fn diagnostic(app: App, access: Access, body: &[u8]) -> Result<Response> {
+    let req = parse_request(body)?;
     let target = req.target.clone();
     let node = req.node_id.clone();
     let check = access.clone();
@@ -327,17 +376,16 @@ pub async fn diagnostic(app: App, access: Access, body: &[u8]) -> Result<Respons
             Job::Process(cmd)
         }
         "tcp" => {
-            let p = req.ports.unwrap_or(n.tcp_ports);
+            let p = req.ports.flatten().unwrap_or(n.tcp_ports);
             ensure!(!p.is_empty(), fail(422, "Укажите хотя бы один TCP-порт"));
             Job::Tcp(p)
         }
         "iperf" | "iperf-reverse" => {
-            let mut v = json!(settings);
-            v.as_object_mut()
-                .unwrap()
-                .extend(req.options.unwrap_or_default());
-            let s: Iperf = serde_json::from_value(v).map_err(|_| bad())?;
-            s.validate().map_err(|_| bad())?;
+            let Value::Object(mut v) = json!(settings) else {
+                unreachable!()
+            };
+            v.extend(req.options.unwrap_or_default());
+            let s = iperf_settings(v)?;
             let rate = if s.bandwidth_mbps == 0. {
                 0
             } else {
@@ -376,21 +424,35 @@ pub async fn diagnostic(app: App, access: Access, body: &[u8]) -> Result<Respons
         }
         _ => return Err(bad()),
     };
+    let failure = if matches!(req.command.as_str(), "iperf" | "iperf-reverse") {
+        "Не удалось запустить iperf3. Проверьте установку на сервере мониторинга."
+    } else {
+        "Не удалось запустить команду на сервере. Проверьте установку ping/traceroute/coreutils."
+    };
     let (tx, rx) = mpsc::channel(16);
     tokio::spawn(async move {
         let _slot = permit;
         if send(&tx, start).await.is_err() {
             return;
         }
+        let mut running = None;
         let err = tokio::select! {
-            _=tx.closed()=>return,
-            result=timeout(Duration::from_secs(deadline),execute(job,&tx,ip))=>match result{
+            _=tx.closed()=>None,
+            result=timeout(Duration::from_secs(deadline),execute(job,&tx,ip,&mut running))=>match result{
                 Ok(Ok(()))=>return,
-                Ok(Err(_))=>json!("Не удалось запустить команду на сервере."),
-                Err(_)=>json!({"message":"Остановлено по лимиту {0} с","params":[deadline]})
+                Ok(Err(_))=>Some(json!(failure)),
+                Err(_)=>Some(json!({"message":"Остановлено по лимиту {0} с","params":[deadline]}))
             }
         };
-        let _ = send(&tx, json!({"type":"error","text":err})).await;
+        // Keep the reservation until the child is reaped, including after a disconnect.
+        if let Some(mut child) = running
+            && child.id().is_some()
+        {
+            let _ = child.kill().await;
+        }
+        if let Some(err) = err {
+            let _ = send(&tx, json!({"type":"error","text":err})).await;
+        }
     });
     let events = stream::unfold(rx, |mut rx| async move {
         rx.recv().await.map(|s| (Ok::<_, io::Error>(s), rx))
@@ -408,6 +470,64 @@ pub async fn diagnostic(app: App, access: Access, body: &[u8]) -> Result<Respons
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn command_fields_and_saved_protocol_are_validated_before_launch() -> Result<()> {
+        let parse = |command: &str, field: &str, value: Value| {
+            let mut request = json!({"command":command,"node_id":"fixture","target":"192.0.2.1"});
+            request[field] = value;
+            parse_request(request.to_string().as_bytes())
+        };
+        assert!(parse("tcp", "ports", Value::Null)?.ports.unwrap().is_none());
+        assert_eq!(
+            parse("tcp", "ports", json!([80, 443, 80]))?.ports.flatten(),
+            Some(vec![80, 443])
+        );
+        for (command, key, value) in [
+            ("ping", "ports", Value::Null),
+            ("tcp", "options", Value::Null),
+            ("iperf", "options", Value::Null),
+            ("iperf-reverse", "ports", json!([443])),
+            ("iperf", "options", json!({"streams":true})),
+            ("iperf", "options", json!({"args":["-s"]})),
+            ("tcp", "ports", json!(["22"])),
+        ] {
+            assert!(parse(command, key, value).is_err());
+        }
+        let mut options = parse("iperf", "options", json!({"block_size":65508}))?
+            .options
+            .unwrap();
+        options.insert("protocol".into(), json!("udp"));
+        let err = iperf_settings(options).unwrap_err();
+        assert!(err.to_string().contains("UDP"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn diagnostic_output_stops_at_the_line_limit_or_on_disconnect() -> Result<()> {
+        let (tx, mut rx) = mpsc::channel(2);
+        output(&b"first\r\nlast"[..], &tx).await?;
+        assert_eq!(
+            serde_json::from_str::<Value>(&rx.recv().await.unwrap())?["text"],
+            "first"
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(&rx.recv().await.unwrap())?["text"],
+            "last"
+        );
+        let long = vec![b'x'; 65_537];
+        assert_eq!(
+            output(&long[..], &tx).await.unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        drop(rx);
+        assert_eq!(
+            output(&b"line\n"[..], &tx).await.unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+        Ok(())
+    }
+
     #[test]
     fn distinguishes_rtt_from_unreachable() {
         assert_eq!(
@@ -415,6 +535,7 @@ mod tests {
             Some(0.5)
         );
         assert_eq!(parse_ping(Some(0), "time=1,25 ms", 2.).rtt_ms, Some(1.25));
+        assert_eq!(parse_ping(Some(0), "time=750 ms", 0.5).status, "down");
         assert_eq!(
             parse_ping(Some(0), "Destination host unreachable", 2.).status,
             "down"

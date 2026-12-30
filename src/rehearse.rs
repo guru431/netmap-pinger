@@ -37,7 +37,7 @@ fn sidecar(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(name)
 }
 
-fn fingerprint(path: &Path) -> Result<Option<(u64, SystemTime)>> {
+pub(crate) fn fingerprint(path: &Path) -> Result<Option<(u64, SystemTime)>> {
     let info = match path.symlink_metadata() {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         other => other?,
@@ -120,7 +120,7 @@ fn snapshot(path: &Path, scratch: &Path) -> Result<Connection> {
     Ok(copy)
 }
 
-fn check(db: &Connection) -> Result<()> {
+pub(crate) fn check(db: &Connection) -> Result<()> {
     ensure!(
         db.query_row("PRAGMA quick_check", [], |r| r.get::<_, String>(0))? == "ok",
         "SQLite quick_check failed"
@@ -132,7 +132,7 @@ fn check(db: &Connection) -> Result<()> {
     Ok(())
 }
 
-fn schema(db: &Connection) -> Result<String> {
+pub(crate) fn schema(db: &Connection) -> Result<String> {
     // Match hashlib.sha256(json.dumps([user_version, rows]).encode()) for the same SQLite file,
     // including Python's spaces after commas and ASCII escaping of SQL identifiers.
     let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;

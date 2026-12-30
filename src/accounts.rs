@@ -60,7 +60,7 @@ pub(crate) fn init_at(db: &mut Connection, now: f64) -> Result<()> {
         // Existing personal maps keep the old local address policy.
         update_usage(&tx, id, &(Map { db: &tx, id }).graph()?, false)?;
     }
-    sync_pauses(&tx, None, now)?;
+    sync_pauses(&tx, None, now, |_| None)?;
     tx.pragma_update(None, "user_version", 2)?;
     tx.commit()?;
     Ok(())
@@ -363,7 +363,12 @@ fn recorded_pauses(db: &Connection) -> Result<HashMap<i64, &'static str>> {
     Ok(previous)
 }
 
-fn sync_pauses(db: &Connection, before: Option<&HashMap<i64, &str>>, now: f64) -> Result<()> {
+fn sync_pauses(
+    db: &Connection,
+    before: Option<&HashMap<i64, &str>>,
+    now: f64,
+    mut observation: impl FnMut(i64) -> Option<(f64, f64)>,
+) -> Result<()> {
     let recorded;
     let before = if let Some(before) = before {
         before
@@ -379,13 +384,17 @@ fn sync_pauses(db: &Connection, before: Option<&HashMap<i64, &str>>, now: f64) -
         if before.get(&id) == after.get(&id) {
             continue;
         }
-        let gap: f64 = db.query_row(
-            "SELECT coalesce(json_extract(body,'$.settings.interval'),15)*3
-                                   FROM topology WHERE id=?",
-            [id],
-            |r| r.get(0),
-        )?;
-        change_pause(Map { db, id }, after.get(&id).copied(), now, gap)?;
+        // A slow round or a clock rollback can extend the live collector's freshness window.
+        let (stamp, gap) = if let Some(pair) = observation(id) {
+            pair
+        } else {
+            let gap = db.query_row(
+                "SELECT coalesce(json_extract(body,'$.settings.interval'),15)*3 FROM topology WHERE id=?",
+                [id], |r| r.get(0),
+            )?;
+            (now, gap)
+        };
+        change_pause(Map { db, id }, after.get(&id).copied(), stamp, gap)?;
         db.execute("DELETE FROM probes WHERE map_id=?", [id])?;
     }
     Ok(())
@@ -414,10 +423,19 @@ pub fn saved(map: Map, graph: &Graph, now: f64, gap: f64) -> Result<()> {
     check_quota(db, owner, Some(graph), Some(id))?;
     update_usage(db, id, graph, true)?;
     check_storage(db, owner, previous)?;
-    sync_pauses(db, Some(&before), now)
+    sync_pauses(db, Some(&before), now, |mid| {
+        (id == mid).then_some((now, gap))
+    })
 }
 
-pub fn archive(db: &Connection, user: &User, id: i64, archived: bool, now: f64) -> Result<()> {
+pub fn archive(
+    db: &Connection,
+    user: &User,
+    id: i64,
+    archived: bool,
+    now: f64,
+    observation: impl FnMut(i64) -> Option<(f64, f64)>,
+) -> Result<()> {
     let current = db
         .query_row(
             "SELECT a.map_id IS NOT NULL FROM map_owners o LEFT JOIN map_archives a USING(map_id)
@@ -440,7 +458,7 @@ pub fn archive(db: &Connection, user: &User, id: i64, archived: bool, now: f64) 
         check_quota(db, user.id, None, None)?;
         "restore_private_map"
     };
-    sync_pauses(db, Some(&before), now)?;
+    sync_pauses(db, Some(&before), now, observation)?;
     audit(
         db,
         &user.username,
@@ -460,6 +478,7 @@ pub fn set_disabled(
     disabled: bool,
     transfer: Option<i64>,
     now: f64,
+    observation: impl FnMut(i64) -> Option<(f64, f64)>,
 ) -> Result<()> {
     let admin = db
         .query_row("SELECT admin FROM users WHERE id=?", [id], |r| {
@@ -514,7 +533,7 @@ pub fn set_disabled(
     if disabled {
         db.execute("DELETE FROM sessions WHERE user_id=?", [id])?;
     }
-    sync_pauses(db, Some(&before), now)?;
+    sync_pauses(db, Some(&before), now, observation)?;
     audit(
         db,
         &actor.username,

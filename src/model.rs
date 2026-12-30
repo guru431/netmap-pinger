@@ -40,26 +40,62 @@ pub fn parse_object<'de, T: Deserialize<'de>>(data: &'de [u8]) -> Result<T> {
 }
 
 #[derive(Debug)]
-enum AddressError {
-    Invalid(usize, usize, String),
+enum Validation {
+    Field(Vec<Value>, String),
     Conflict(String),
 }
-impl std::fmt::Display for AddressError {
+impl std::fmt::Display for Validation {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         match self {
-            Self::Invalid(_, _, message) => f.write_str(message),
+            Self::Field(_, message) => f.write_str(message),
             Self::Conflict(_) => f.write_str("Конфликт строк адреса"),
         }
     }
 }
-impl std::error::Error for AddressError {}
+impl std::error::Error for Validation {}
+
+fn field(path: impl Into<Vec<Value>>, message: impl ToString) -> anyhow::Error {
+    Validation::Field(path.into(), message.to_string()).into()
+}
+
+fn decode_graph(data: &[u8]) -> Result<Graph> {
+    use serde_path_to_error::{Segment, Track};
+    let mut input = serde_json::Deserializer::from_slice(data);
+    let mut track = Track::new();
+    let result = object(serde_path_to_error::Deserializer::new(
+        &mut input, &mut track,
+    ))
+    .and_then(|graph| input.end().map(|_| graph));
+    result.map_err(|error| {
+        // Never put serde's raw error into a response. It can include a private value.
+        let mut path: Vec<_> = track
+            .path()
+            .iter()
+            .filter_map(|s| match s {
+                Segment::Seq { index } => Some(json!(index)),
+                Segment::Map { key } => Some(json!(key.chars().take(100).collect::<String>())),
+                _ => None,
+            })
+            .collect();
+        let text = error.to_string();
+        if let Some(key) = text
+            .strip_prefix("missing field `")
+            .and_then(|s| s.split_once('`'))
+        {
+            path.push(json!(key.0));
+        }
+        field(path, "Проверьте значения полей")
+    })
+}
 
 pub fn validation_detail(error: &anyhow::Error) -> Option<Value> {
-    Some(match error.downcast_ref::<AddressError>()? {
-        AddressError::Invalid(node, row, message) => json!([{
-            "loc":["body","nodes",node,"addresses",row],"type":"value_error","msg":message
-        }]),
-        AddressError::Conflict(rows) => json!({
+    Some(match error.downcast_ref::<Validation>()? {
+        Validation::Field(path, message) => {
+            let mut location = vec![json!("body")];
+            location.extend(path.iter().cloned());
+            json!([{"loc":location,"type":"value_error","msg":message.chars().take(512).collect::<String>()}])
+        }
+        Validation::Conflict(rows) => json!({
             "message":"Эти строки адресов обозначают одну цель: {0}", "params":[rows]
         }),
     })
@@ -127,12 +163,11 @@ pub fn address(raw: &str) -> Result<String> {
 }
 
 pub fn text(s: &str, max: usize, multiline: bool) -> Result<()> {
+    ensure!(s.chars().count() <= max, "Проверьте значения полей");
     ensure!(
-        s.chars().count() <= max
-            && !s
-                .bytes()
-                .any(|c| c < 32 && !(multiline && matches!(c, 9 | 10))),
-        "Недопустимый символ или длина текста"
+        !s.bytes()
+            .any(|c| c < 32 && !(multiline && matches!(c, 9 | 10))),
+        "Недопустимый управляющий символ"
     );
     Ok(())
 }
@@ -208,24 +243,35 @@ impl Node {
     }
 
     fn validate(&mut self, node: usize) -> Result<()> {
-        check_id(&self.id)?;
-        ensure!(
-            !self.name.is_empty()
-                && self.x.abs() <= 1e7
-                && self.y.abs() <= 1e7
-                && self.iperf_port > 0,
-            "Проверьте параметры узла"
-        );
-        text(&self.name, 500, false)?;
-        text(&self.site, 100, false)?;
-        text(&self.kind, 100, false)?;
-        text(&self.notes, 10000, true)?;
+        let at = |key: &str| [json!("nodes"), json!(node), json!(key)];
+        check_id(&self.id).map_err(|e| field(at("id"), e))?;
+        for (key, valid) in [
+            ("name", !self.name.is_empty()),
+            ("x", self.x.abs() <= 1e7),
+            ("y", self.y.abs() <= 1e7),
+            ("iperf_port", self.iperf_port > 0),
+        ] {
+            ensure!(valid, field(at(key), "Проверьте значения полей"));
+        }
+        for (key, value, max) in [
+            ("name", &self.name, 500),
+            ("site", &self.site, 100),
+            ("kind", &self.kind, 100),
+            ("notes", &self.notes, 10000),
+        ] {
+            text(value, max, key == "notes").map_err(|e| field(at(key), e))?;
+        }
         self.site = self.site.trim().into();
-        ports(&mut self.tcp_ports)?;
+        ports(&mut self.tcp_ports).map_err(|e| field(at("tcp_ports"), e))?;
         let mut seen = HashMap::new();
         let mut clean = vec![];
         for (row, raw) in self.addresses.iter().enumerate() {
-            let key = address(raw).map_err(|e| AddressError::Invalid(node, row, e.to_string()))?;
+            let key = address(raw).map_err(|e| {
+                field(
+                    [json!("nodes"), json!(node), json!("addresses"), json!(row)],
+                    e,
+                )
+            })?;
             let comment = self
                 .address_comments
                 .get(raw)
@@ -238,7 +284,7 @@ impl Node {
             if let Some(&(first, old)) = seen.get(&key) {
                 ensure!(
                     old == (comment, channel),
-                    AddressError::Conflict(format!("{first}, {raw}"))
+                    Validation::Conflict(format!("{first}, {raw}"))
                 );
             } else {
                 seen.insert(key.clone(), (raw, (comment, channel)));
@@ -251,17 +297,26 @@ impl Node {
             (&mut self.address_comments, false),
             (&mut self.address_channels, true),
         ] {
+            let name = if channels {
+                "address_channels"
+            } else {
+                "address_comments"
+            };
             let mut out = BTreeMap::new();
             for (raw, v) in fields.iter() {
-                let key = address(raw)?;
-                text(v, 1000, true)?;
+                let key = address(raw).map_err(|e| field(at(name), e))?;
+                ensure!(
+                    channels || v.chars().count() <= 1000,
+                    field(at(name), "Комментарий к адресу — не более 1000 символов")
+                );
+                text(v, 1000, true).map_err(|e| field(at(name), e))?;
                 ensure!(
                     !channels || CHANNELS.contains(&v.as_str()),
-                    "Неизвестный канал"
+                    field(at(name), "Неизвестный канал")
                 );
                 let v = v.trim();
                 if let Some(&(first, old)) = out.get(&key) {
-                    ensure!(old == v, AddressError::Conflict(format!("{first}, {raw}")));
+                    ensure!(old == v, Validation::Conflict(format!("{first}, {raw}")));
                 } else {
                     out.insert(key, (raw, v));
                 }
@@ -338,9 +393,10 @@ impl Iperf {
             "Проверьте параметры iperf3"
         );
         if let Some(b) = self.block_size {
+            ensure!((1..=1048576).contains(&b), "Проверьте значения полей");
             ensure!(
-                (1..=1048576).contains(&b) && (self.protocol != "udp" || (16..=65507).contains(&b)),
-                "Некорректный размер блока"
+                self.protocol != "udp" || (16..=65507).contains(&b),
+                "Размер пакета UDP должен быть от 16 до 65507 байт"
             );
         }
         Ok(())
@@ -375,15 +431,21 @@ impl Default for Settings {
 }
 impl Settings {
     fn validate(&mut self) -> Result<()> {
-        ensure!(
-            (5.0..=3600.).contains(&self.interval)
-                && (0.2..=30.).contains(&self.timeout)
-                && (1..=64).contains(&self.concurrency)
-                && (1..=525600).contains(&self.netwatch_minutes),
-            "Проверьте настройки опроса"
-        );
-        self.iperf.validate()?;
-        text(&self.netwatch_recipient, 254, false)?;
+        let at = |key: &str| [json!("settings"), json!(key)];
+        for (key, valid) in [
+            ("interval", (5.0..=3600.).contains(&self.interval)),
+            ("timeout", (0.2..=30.).contains(&self.timeout)),
+            ("concurrency", (1..=64).contains(&self.concurrency)),
+            (
+                "netwatch_minutes",
+                (1..=525600).contains(&self.netwatch_minutes),
+            ),
+        ] {
+            ensure!(valid, field(at(key), "Проверьте значения полей"));
+        }
+        self.iperf.validate().map_err(|e| field(at("iperf"), e))?;
+        text(&self.netwatch_recipient, 254, false)
+            .map_err(|e| field(at("netwatch_recipient"), e))?;
         let mail = self.netwatch_recipient.trim_matches(' ');
         if !mail.is_empty() {
             let (user, host) = mail.split_once('@').unwrap_or_default();
@@ -395,7 +457,10 @@ impl Settings {
                             && p.bytes().all(|b| b.is_ascii_alphanumeric()
                                 || b"!#$%&'*+/=?^_`{|}~-".contains(&b)))
                     && host.split('.').all(|s| valid_label(s, false)),
-                "Укажите один почтовый адрес"
+                field(
+                    at("netwatch_recipient"),
+                    "Укажите один почтовый адрес без имени и списка получателей"
+                )
             );
         }
         self.netwatch_recipient = mail.into();
@@ -432,7 +497,7 @@ impl Default for Graph {
 }
 impl Graph {
     pub fn parse(body: &[u8]) -> Result<Self> {
-        Self::validate(parse_object(body)?)
+        Self::validate(decode_graph(body)?)
     }
 
     /// Old SQLite rows can contain characters and scoped IPv6 addresses
@@ -502,13 +567,17 @@ impl Graph {
 
     fn validate(mut g: Self) -> Result<Self> {
         ensure!(
-            g.revision >= 0 && g.revision < i64::MAX && !g.name.is_empty(),
-            "Проверьте название и версию карты"
+            (0..i64::MAX).contains(&g.revision),
+            field([json!("revision")], "Проверьте значения полей")
         );
-        text(&g.name, 200, false)?;
-        text(&g.source, 1000, false)?;
+        ensure!(
+            !g.name.is_empty(),
+            field([json!("name")], "Проверьте значения полей")
+        );
+        text(&g.name, 200, false).map_err(|e| field([json!("name")], e))?;
+        text(&g.source, 1000, false).map_err(|e| field([json!("source")], e))?;
         for note in &g.import_notes {
-            text(note, MAX_BODY, false)?
+            text(note, MAX_BODY, false).map_err(|e| field([json!("import_notes")], e))?
         }
         g.settings.validate()?;
         let mut ids = HashSet::new();
@@ -516,31 +585,38 @@ impl Graph {
             n.validate(index)?;
             ensure!(
                 ids.insert(n.id.as_str()),
-                "Повторяющийся идентификатор узла"
+                field([], "Повторяющиеся идентификаторы узлов или связей")
             );
         }
         let mut edges = HashSet::new();
-        for e in &g.edges {
-            check_id(&e.id)?;
-            text(&e.label, 500, false)?;
+        for (index, e) in g.edges.iter().enumerate() {
+            let at = |key: &str| [json!("edges"), json!(index), json!(key)];
+            check_id(&e.id).map_err(|e| field(at("id"), e))?;
+            text(&e.label, 500, false).map_err(|e| field(at("label"), e))?;
             ensure!(
-                edges.insert(&e.id)
-                    && e.color.len() == 7
-                    && e.color.starts_with('#')
-                    && e.color[1..].bytes().all(|b| b.is_ascii_hexdigit()),
-                "Проверьте идентификатор и цвет линии"
+                edges.insert(&e.id),
+                field([], "Повторяющиеся идентификаторы узлов или связей")
             );
             ensure!(
-                e.points.iter().flatten().all(|v| v.abs() <= 1e7)
-                    && (e.points.len() >= 2 || e.from_id.is_some() && e.to_id.is_some()),
-                "Некорректные координаты линии"
+                e.color.len() == 7
+                    && e.color.starts_with('#')
+                    && e.color[1..].bytes().all(|b| b.is_ascii_hexdigit()),
+                field(at("color"), "Проверьте значения полей")
+            );
+            ensure!(
+                e.points.iter().flatten().all(|v| v.abs() <= 1e7),
+                field(at("points"), "Некорректные координаты линии")
             );
             for id in [&e.from_id, &e.to_id].into_iter().flatten() {
                 ensure!(
                     ids.contains(id.as_str()),
-                    "Связь ссылается на отсутствующий узел"
+                    field([], "Связь ссылается на отсутствующий узел")
                 )
             }
+            ensure!(
+                e.points.len() >= 2 || e.from_id.is_some() && e.to_id.is_some(),
+                field([], "У линии нужны два узла или исходные координаты")
+            );
         }
         Ok(g)
     }
@@ -698,6 +774,41 @@ mod tests {
             let body = data.to_string();
             assert!(Graph::parse(body.as_bytes()).is_err(), "{body}");
             assert!(Graph::stored(body.as_bytes()).is_err(), "{body}");
+        }
+    }
+
+    #[test]
+    fn editor_gets_the_field_but_no_private_values() {
+        for (data, path) in [
+            (
+                json!({"nodes":[{"id":"a","name":"A","x":0,"y":0,"tcp_ports":[80,"private"]}]}),
+                json!(["body", "nodes", 0, "tcp_ports", 1]),
+            ),
+            (
+                json!({"nodes":[{"id":"a","name":"private","y":0}]}),
+                json!(["body", "nodes", 0, "x"]),
+            ),
+            (
+                json!({"nodes":[{"id":"a","name":"A","x":0,"y":0,"notes":"private\u{0001}"}]}),
+                json!(["body", "nodes", 0, "notes"]),
+            ),
+            (
+                json!({"settings":{"netwatch_recipient":"private"}}),
+                json!(["body", "settings", "netwatch_recipient"]),
+            ),
+            (
+                json!({"settings":{"iperf":{"block_size":65508,"protocol":"udp"}}}),
+                json!(["body", "settings", "iperf"]),
+            ),
+            (
+                json!({"edges":[{"id":"e","points":[[0,0],[0,1e8]]}]}),
+                json!(["body", "edges", 0, "points"]),
+            ),
+        ] {
+            let err = Graph::parse(data.to_string().as_bytes()).unwrap_err();
+            let info = validation_detail(&err).unwrap();
+            assert_eq!(info[0]["loc"], path);
+            assert!(!info.to_string().contains("private"));
         }
     }
 

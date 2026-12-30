@@ -1,4 +1,4 @@
-use crate::store::private_file;
+use crate::{model::CHANNELS, store::private_file};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::Value;
 use std::{
@@ -16,22 +16,57 @@ pub(super) fn text(path: &Path) -> Result<String> {
     Ok(value)
 }
 
-pub(super) fn mapping(path: &Path, json_only: bool) -> Result<Value> {
+fn document(path: &Path, json_only: bool) -> Result<serde_yaml_ng::Value> {
     let input = text(path)?;
     let value = if json_only
         || path
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
     {
-        serde_json::from_str::<Value>(&input).with_context(|| path.display().to_string())?
+        serde_json::from_str(&input).with_context(|| path.display().to_string())?
     } else {
         let mut yaml: serde_yaml_ng::Value =
             serde_yaml_ng::from_str(&input).with_context(|| path.display().to_string())?;
         yaml.apply_merge()?;
-        serde_json::to_value(yaml)?
+        yaml
     };
-    ensure!(value.is_object(), "{}: expected an object", path.display());
+    ensure!(value.is_mapping(), "{}: expected an object", path.display());
     Ok(value)
+}
+
+pub(super) fn mapping(path: &Path, json_only: bool) -> Result<Value> {
+    Ok(serde_json::to_value(document(path, json_only)?)?)
+}
+
+pub(super) fn groups(path: Option<&Path>) -> Result<Vec<(String, String)>> {
+    let Some(path) = path else {
+        return Ok([
+            ("Sites", "sites-vpn"),
+            ("VPN-OVPN", "openvpn"),
+            ("VPN-WG-My", "wg-my"),
+            ("VPN-WG-Work", "wg-work"),
+            ("LAN", "lan"),
+            ("WAN", "wan"),
+            ("Internet", "internet"),
+        ]
+        .map(|(group, channel)| (group.to_owned(), channel.to_owned()))
+        .into());
+    };
+    // Validate raw YAML keys before JSON can coerce them into strings. The first
+    // group for a channel supplies its evidence in the report, so keep input order.
+    let doc = document(path, false)?;
+    let mut groups = vec![];
+    for (group, channel) in doc.as_mapping().unwrap() {
+        let Some((group, channel)) = group.as_str().zip(channel.as_str()) else {
+            bail!("Invalid SmokePing group or channel");
+        };
+        ensure!(
+            CHANNELS.contains(&channel),
+            "Invalid SmokePing group or channel"
+        );
+        groups.push((group.to_owned(), channel.to_owned()));
+    }
+    Ok(groups)
 }
 
 fn parent(path: &Path) -> &Path {
@@ -46,10 +81,13 @@ pub(super) fn distinct_paths<'a>(paths: impl Iterator<Item = &'a PathBuf>) -> Re
         let exists = path.try_exists()?;
         let file = if exists {
             path.canonicalize()?
-        } else {
+        } else if parent(path).try_exists()? {
             parent(path)
                 .canonicalize()?
                 .join(path.file_name().context("Missing file name")?)
+        } else {
+            // A dry run may name planned destinations in a directory not yet created.
+            std::path::absolute(path)?
         };
         for other in &resolved {
             #[cfg(windows)]
@@ -76,7 +114,13 @@ struct Artifact<'a> {
 
 impl<'a> Artifact<'a> {
     fn prepare((path, text): (&'a Path, &str)) -> Result<Self> {
-        let scratch = tempfile::tempdir_in(parent(path))?;
+        let mut builder = tempfile::Builder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            builder.permissions(fs::Permissions::from_mode(0o700));
+        }
+        let scratch = builder.prefix(".netmap-").tempdir_in(parent(path))?;
         let mut temporary = private_file(&scratch.path().join("new"))?;
         temporary.write_all(text.as_bytes())?;
         temporary.sync_all()?;
@@ -85,6 +129,12 @@ impl<'a> Artifact<'a> {
             ensure!(
                 metadata.is_file(),
                 "{} is not a regular file",
+                path.display()
+            );
+            #[cfg(windows)]
+            ensure!(
+                !metadata.permissions().readonly(),
+                "Read-only output: {}",
                 path.display()
             );
             let old = scratch.path().join("old");

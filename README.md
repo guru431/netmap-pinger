@@ -17,7 +17,7 @@
 
 <p align="center">
   <img alt="Self-hosted" src="https://img.shields.io/badge/self--hosted-your_server-c45100">
-  <img alt="FastAPI" src="https://img.shields.io/badge/backend-FastAPI-009688">
+  <img alt="Rust and FastAPI" src="https://img.shields.io/badge/backend-Rust%20%2F%20FastAPI-009688">
   <img alt="SQLite" src="https://img.shields.io/badge/storage-SQLite-356891">
   <img alt="ICMP · IPv4 / IPv6" src="https://img.shields.io/badge/ICMP-IPv4_%2F_IPv6-5265a2">
 </p>
@@ -57,7 +57,7 @@ Netmap Pinger runs on your server and keeps checking devices when every browser 
 - Import a prepared Friendly Pinger JSON bundle into a new database file. The file must not already exist. Preview changes before loading a Netmap JSON export, including which addresses will stop being checked.
 - Give users or groups view or edit access to shared maps. Personal maps are visible only to their owners. Each map has its own topology, history and statistics.
 - Concurrent edits are checked against the map revision. Preview and restore one of the last five topology snapshots saved before bulk replacements.
-- Export topology and settings as JSON. Use [`netmap.map_backup`](netmap/map_backup.py) to transfer a map with its history and ICMP statistics.
+- Export topology and settings as JSON. To transfer a map with its history and ICMP statistics use [`netmap-pinger map-backup`](docs/rust.ru.md#проверка-и-перенос-данных) or [`netmap.map_backup`](netmap/map_backup.py).
 
 ## Screenshots
 
@@ -81,7 +81,9 @@ Click any image to open it at full size. The [gallery](docs/screenshots/README.m
 
 The [Rust server](docs/rust.ru.md) embeds the web UI and runs without Python. Build with `cargo build --release --locked` and start `target/release/netmap-pinger --port 55474`. It defaults to a separate local SQLite file. For multiple maps and sign-in, run `target/release/netmap-pinger --create-admin` before starting the server. To check a Python database without upgrading the original, run `target/release/netmap-pinger rehearse --db var/netmap.sqlite`.
 
-The following instructions cover the Python server, which is still used by the supplied release installer.
+For Linux installations the native `release` command checks a pinned Git commit, stages the executable, verifies a SQLite backup and rolls back a failed upgrade. See the [Rust deployment guide](docs/rust.ru.md#обновление-службы-на-rust) and the [systemd drop-in](netmap/deploy/rust.conf). Check `NETMAP_DB` before running either server. Both now read this variable when you omit `--db`.
+
+The following instructions cover the Python server and its separate release installer.
 
 | Component | Requirement |
 | --- | --- |
@@ -136,7 +138,7 @@ Run `python -m pytest -q -m "not manual" --timeout=300` to include integration t
 ```mermaid
 flowchart LR
     UI["Browser"] -->|HTTPS| Proxy["Apache"]
-    Proxy -->|Unix socket| API["FastAPI"]
+    Proxy -->|Unix socket| API["Rust (Axum) or FastAPI"]
     API --> Collector["ICMP collector"]
     API <--> DB[("Local SQLite")]
     Collector -->|ping| Nodes["Devices"]
@@ -145,7 +147,7 @@ flowchart LR
     Mail -->|STARTTLS| SMTP["SMTP server"]
 ```
 
-The diagram shows the supplied Linux deployment. [FastAPI](netmap/app.py) serves the browser interface and starts the [collector](netmap/monitor.py) and optional [mail worker](netmap/netwatch.py). [Topology](netmap/store.py), [history](netmap/history.py) and [statistics](netmap/statistics.py) share one SQLite database.
+The [Rust](src/main.rs) and [FastAPI](netmap/app.py) servers share this Linux deployment model. Run one server per database. It serves the web UI, schedules measurements and delivers queued notifications when mail is configured. Topology, history and statistics share one local SQLite file. The [module guide](docs/architecture.md) covers both implementations.
 
 ## Documentation
 

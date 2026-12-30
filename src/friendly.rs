@@ -1,6 +1,7 @@
 use crate::{
     api::{bad, conflict, fail},
     model::Graph,
+    store::casefold,
 };
 use anyhow::{Result, ensure};
 use serde::Deserialize;
@@ -17,7 +18,8 @@ pub struct Layout {
 }
 
 fn device(kind: &str) -> (i32, i32, i32) {
-    let key = kind.to_lowercase().replace([' ', '_', '(', ')', '-'], "");
+    let mut key = casefold(kind);
+    key.retain(|c| !c.is_whitespace() && !matches!(c, '_' | '(' | ')' | '-'));
     let has = |words: &[&str]| words.iter().any(|w| key.contains(w));
     if has(&["accesspoint", "wirelessap", "точкадоступа", "радиомодем"]) {
         return (36, 36, 48);
@@ -100,19 +102,20 @@ fn cp1251(text: &str) -> Vec<u8> {
 pub fn export(g: &Graph, layout: Option<Layout>) -> Result<Vec<u8>> {
     if let Some(l) = &layout {
         ensure!(
+            l.revision >= 0
+                && l.positions
+                    .values()
+                    .chain(l.captions.values())
+                    .chain(l.bends.values().flatten())
+                    .flatten()
+                    .all(|v| *v <= 10000000),
+            bad()
+        );
+        ensure!(
             l.revision == g.revision
                 && l.positions.len() == g.nodes.len()
                 && g.nodes.iter().all(|n| l.positions.contains_key(&n.id)),
             conflict()
-        );
-        ensure!(
-            l.positions
-                .values()
-                .chain(l.captions.values())
-                .chain(l.bends.values().flatten())
-                .flatten()
-                .all(|v| *v <= 10000000),
-            bad()
         );
     }
     ensure!(
@@ -175,12 +178,12 @@ pub fn export(g: &Graph, layout: Option<Layout>) -> Result<Vec<u8>> {
             if !rest.is_empty() {
                 lines.push(format!(" Addresses={}", rest.join(";")))
             }
-            let name = n
-                .name
-                .replace("%Address", first)
-                .trim()
-                .trim_end_matches('.')
-                .to_lowercase();
+            let name = casefold(
+                n.name
+                    .replace("%Address", first)
+                    .trim()
+                    .trim_end_matches('.'),
+            );
             let mut labels: Vec<_> = n
                 .addresses
                 .iter()
@@ -233,4 +236,39 @@ pub fn export(g: &Graph, layout: Option<Layout>) -> Result<Vec<u8>> {
     }
     lines.push(String::new());
     Ok(cp1251(&lines.join("\r\n")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn friendly_names_and_device_types_follow_unicode_matching() -> Result<()> {
+        let graph = Graph::parse(
+            r#"{"nodes":[{"id":"a","name":"Straße.","x":12,"y":12,
+            "kind":"WorkStation\u00a0(small)","addresses":["strasse"]}]}"#
+                .as_bytes(),
+        )?;
+        assert_eq!(
+            String::from_utf8(export(&graph, None)?)?,
+            "[Device0]\r\n Left=4\r\n Top=4\r\n Group=3\r\n ID=0\r\n Address=strasse\r\n Name=Stra?e.\r\n"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_layout_is_distinct_from_a_stale_revision() -> Result<()> {
+        let graph = Graph::parse(br#"{"nodes":[{"id":"a","name":"A","x":0,"y":0}]}"#)?;
+        for (revision, x, expected) in [(-1, 0, 422), (1, 10_000_001, 422), (1, 0, 409)] {
+            let layout = Layout {
+                revision,
+                positions: BTreeMap::from([("a".to_owned(), [x, 0])]),
+                captions: BTreeMap::new(),
+                bends: BTreeMap::new(),
+            };
+            let error = export(&graph, Some(layout)).unwrap_err();
+            assert_eq!(crate::api::status(&error), Some(expected));
+        }
+        Ok(())
+    }
 }

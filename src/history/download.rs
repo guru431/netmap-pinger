@@ -1,5 +1,5 @@
 //! Stream complete JSON records from a pinned, read-only snapshot.
-use super::{BATCH, Filters, MAX_ROWS, Map, Query, bad, row_json};
+use super::{BATCH, Filters, MAX_ROWS, Map, Query, Report, bad, row_json};
 use anyhow::{Result, ensure};
 use axum::body::{Body, Bytes};
 use futures_util::{
@@ -106,7 +106,7 @@ impl Map<'_> {
         }))?;
         chunk.pop();
         chunk.extend_from_slice(br#","items":["#);
-        filters.query(self, now, stale, false, |names, mut cursor| {
+        filters.query(self, now, stale, Report::Events, |names, mut cursor| {
             let mut sent = 0;
             let mut count = 0;
             let mut batch = Vec::with_capacity(BATCH);
@@ -172,17 +172,24 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn streamed_and_in_memory_exports_have_the_same_rows_and_metadata() -> Result<()> {
+    async fn streamed_exports_match_the_page_rows_and_metadata() -> Result<()> {
         let db = samples()?;
         let query = Query::parse("since=15&until=25&download=true");
-        let expected =
-            (Map { db: &db, id: 1 }).history(&query, &Graph::default(), 40., 45., false, "UTC")?;
+        let map = Map { db: &db, id: 1 };
+        let page = Query::parse("since=15&until=25&limit=500");
+        let expected = map.history(&page, &Graph::default(), 40., 45., false)?;
         let body =
             stream(move |sink| (Map { db: &db, id: 1 }).download(&query, 40., 45., "UTC", sink))
                 .await?;
         let bytes = axum::body::to_bytes(body, crate::model::MAX_BODY).await?;
         assert!(bytes.len() > 2 * CHUNK);
-        assert_eq!(serde_json::from_slice::<Value>(&bytes)?, expected);
+        let result = serde_json::from_slice::<Value>(&bytes)?;
+        for key in ["since", "until", "server_time", "recorded_since"] {
+            assert_eq!(result[key], expected[key]);
+        }
+        let items = result["items"].as_array().unwrap();
+        assert_eq!(items.len(), 560);
+        assert_eq!(&items[..500], expected["items"].as_array().unwrap());
         let error = stream(|_| Err(bad())).await.unwrap_err();
         assert_eq!(crate::api::status(&error), Some(422));
         Ok(())

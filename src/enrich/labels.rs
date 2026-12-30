@@ -1,21 +1,28 @@
 use super::inventory::{
     Index, Matches, Record, Set, entries, interface, ip, names, owners, special, truthy, values,
 };
-use crate::model::{Graph, Node, address};
+use crate::{
+    model::{Graph, Node, address},
+    store::casefold,
+};
 use anyhow::{Context, Result};
 use ipnet::IpNet;
 use regex::Regex;
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, net::IpAddr, sync::LazyLock};
 
-pub(super) fn smokeping_targets(config: &str, groups: &Value, probes: &[String]) -> Index {
+pub(super) fn smokeping_targets(
+    config: &str,
+    groups: &[(String, String)],
+    probes: &[String],
+) -> Index {
     let heading = Regex::new(r"^(\++)\s+(\S+)$").unwrap();
     let mut active = true;
     let mut sections = vec![BTreeMap::new()];
     let (mut defaults, mut group, mut current) = (0, 0, 0);
     let mut channel = None;
     let mut targets = vec![];
-    for raw in config.lines() {
+    for raw in config.split(['\r', '\n']) {
         let line = raw.split('#').next().unwrap().trim();
         if line.starts_with("***") && line.ends_with("***") {
             active = line
@@ -32,7 +39,10 @@ pub(super) fn smokeping_targets(config: &str, groups: &Value, probes: &[String])
                 match captures[1].len() {
                     1 => {
                         group = current;
-                        channel = groups[&captures[2]].as_str();
+                        channel = groups
+                            .iter()
+                            .find(|(key, _)| key == &captures[2])
+                            .map(|(_, value)| value.as_str());
                     }
                     2 => {
                         if let Some(channel) = channel {
@@ -208,11 +218,8 @@ pub(super) fn declared_site(
 }
 
 pub(super) fn explicit_site<'a>(label: &str, sites: &Sites<'a>) -> Option<&'a str> {
-    let label = label.trim().to_lowercase();
-    let mut matches = sites
-        .keys()
-        .copied()
-        .filter(|key| key.to_lowercase() == label);
+    let label = casefold(label.trim());
+    let mut matches = sites.keys().copied().filter(|key| casefold(key) == label);
     let first = matches.next()?;
     matches.next().is_none().then_some(first)
 }
@@ -258,7 +265,7 @@ pub(super) fn annotate(
     matches: &Matches,
     sites: &Sites,
     targets: &Index,
-    groups: &Value,
+    groups: &[(String, String)],
 ) -> Value {
     let mut missing = json!({});
     let mut ambiguous = json!({});
@@ -329,9 +336,7 @@ pub(super) fn annotate(
                 continue;
             }
             let (channel, mut evidence) = if let Some(channel) = configured.first() {
-                let group = entries(groups)
-                    .find(|(_, v)| v.as_str() == Some(channel))
-                    .map(|(k, _)| k);
+                let group = groups.iter().find(|(_, v)| v == channel).map(|(k, _)| k);
                 (
                     channel.as_str(),
                     json!({"source":"SmokePing","group":group}),

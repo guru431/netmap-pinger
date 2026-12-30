@@ -155,6 +155,78 @@ async fn map_boundary_and_conflicts() {
     assert_eq!(version["revision"], 2);
     assert_eq!(version["nodes"], saved.2["nodes"]);
 }
+
+#[tokio::test]
+async fn maintenance_changes_check_both_generation_and_window_version() {
+    let app = fixture();
+    let generation = Some(app.generation.as_ref());
+    assert_eq!(
+        request(&app, "PUT", "/api/map", graph(), generation)
+            .await
+            .0,
+        200
+    );
+    let window = json!({"site":"HQ","since":1400,"until":1600,"reason":"  work  "});
+    let created = request(&app, "POST", "/api/maintenance", window, generation).await;
+    assert_eq!(created.0, 201);
+    let path = format!("/api/maintenance/{}", created.2["id"]);
+    let mail = format!("{path}/mail");
+    let mute = json!({"suppress_mail":true, "version":0});
+    assert_eq!(
+        request(&app, "PUT", &mail, mute.clone(), Some("old"))
+            .await
+            .0,
+        409
+    );
+    assert_eq!(
+        request(&app, "PUT", &mail, mute.clone(), generation)
+            .await
+            .0,
+        200
+    );
+    assert_eq!(request(&app, "PUT", &mail, mute, generation).await.0, 409);
+    assert_eq!(
+        request(
+            &app,
+            "DELETE",
+            &format!("{path}?version=0"),
+            Value::Null,
+            generation
+        )
+        .await
+        .0,
+        409
+    );
+    let list = request(
+        &app,
+        "GET",
+        "/api/maintenance?since=0&until=100&upcoming=true",
+        Value::Null,
+        None,
+    )
+    .await
+    .2;
+    assert_eq!(list["generation"], app.generation.as_ref());
+    assert_eq!(list["items"][0]["reason"], "work");
+    assert_eq!(list["items"][0]["suppress_mail"], 1);
+    assert_eq!(list["items"][0]["version"], 1);
+    assert_eq!(
+        request(
+            &app,
+            "DELETE",
+            &format!("{path}?version=1"),
+            Value::Null,
+            generation
+        )
+        .await
+        .0,
+        204
+    );
+    let missing = request(&app, "DELETE", &path, Value::Null, generation).await;
+    assert_eq!(missing.0, 404);
+    assert_eq!(missing.2["detail"], "Окно работ не найдено");
+}
+
 #[test]
 fn validates_before_normalization() {
     assert_eq!(
@@ -184,6 +256,38 @@ fn validates_before_normalization() {
     let mut v = graph();
     v["settings"] = json!({"iperf":{"protocol":"udp","block_size":65508}});
     assert!(Graph::parse(v.to_string().as_bytes()).is_err());
+}
+#[tokio::test]
+async fn reports_take_logical_time_from_their_sqlite_snapshot() -> Result<()> {
+    let app = fixture();
+    let generation = Some(app.generation.as_ref());
+    assert_eq!(
+        request(&app, "PUT", "/api/map", graph(), generation)
+            .await
+            .0,
+        200
+    );
+    {
+        let c = app.core.lock().unwrap();
+        let map = c.map(1);
+        map.record(("a", "A", "192.0.2.1"), "up", 1600., 45., "")?;
+        map.aggregate("192.0.2.1", "up", 1600., Some(1.))?;
+    }
+    // The test clock is still at 1200. Both reports include the last real sample.
+    let history = request(&app, "GET", "/api/history?download=true", Value::Null, None).await;
+    assert_eq!(history.0, 200);
+    assert!(
+        history.1["content-disposition"]
+            .to_str()?
+            .contains("netmap-history.json")
+    );
+    assert_eq!(history.2["until"], 1600_f64.next_up());
+    assert_eq!(history.2["items"][0]["status"], "up");
+    let stats = request(&app, "GET", "/api/statistics", Value::Null, None).await;
+    assert_eq!(stats.0, 200);
+    assert_eq!(stats.2["until"], history.2["until"]);
+    assert_eq!(stats.2["items"][0]["summary"]["sent"], 1);
+    Ok(())
 }
 #[test]
 fn atomic_probes_gaps_and_reassignment() -> Result<()> {
@@ -217,7 +321,7 @@ fn atomic_probes_gaps_and_reassignment() -> Result<()> {
     let stats = map.statistics(&g, &query, 1300., false)?;
     assert_eq!(stats["items"][0]["summary"]["loss"], 50.);
     assert_eq!(stats["items"][0]["summary"]["rtt_ms"]["p95"], 24.);
-    let history = map.history(&query, &g, 1300., 45., false, "UTC")?;
+    let history = map.history(&query, &g, 1300., 45., false)?;
     // At a tie the measured point (positive id) precedes its projected gap (negative id).
     assert_eq!(history["items"][0]["status"], "down");
     assert_eq!(history["items"][1]["status"], "gap");
@@ -312,7 +416,7 @@ fn shared_address_has_one_series_and_two_histories() -> Result<()> {
         let query = Query::parse(&format!("since=1190&until=1220&node_id={id}&limit=1"));
         let history = c
             .map(1)
-            .history(&query, &c.maps[&1].graph, 1220., 45., false, "UTC")?;
+            .history(&query, &c.maps[&1].graph, 1220., 45., false)?;
         assert_eq!(history["items"][0]["status"], "up");
         let more = Query::parse(&format!(
             "since=1190&until=1220&node_id={id}&cursor={}",
@@ -320,7 +424,7 @@ fn shared_address_has_one_series_and_two_histories() -> Result<()> {
         ));
         assert_eq!(
             c.map(1)
-                .history(&more, &c.maps[&1].graph, 1220., 45., false, "UTC")?["items"][0]["status"],
+                .history(&more, &c.maps[&1].graph, 1220., 45., false)?["items"][0]["status"],
             "down"
         );
     }
@@ -344,11 +448,11 @@ fn site_overlap_retention_and_history_details() -> Result<()> {
         map.record((node, node, ""), "up", ts + 10., 45., "")?;
     }
     let q = Query::parse("since=1090&until=1120");
-    let group = map.history(&q, &g, 1120., 45., true, "UTC")?;
+    let group = map.history(&q, &g, 1120., 45., true)?;
     assert_eq!(group["items"][0]["overlap_seconds"], 5.);
     assert_eq!(group["items"][0]["peak_nodes"], 2);
     let q = Query::parse("since=1101&until=1104&level=node&node_id=a");
-    let past = map.history(&q, &g, 1120., 45., false, "UTC")?;
+    let past = map.history(&q, &g, 1120., 45., false)?;
     assert_eq!(past["items"][0]["detail"], "initial");
     map.prune_history(1116.)?;
     assert_eq!(map.since()?, Some(1110.));

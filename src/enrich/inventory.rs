@@ -4,6 +4,7 @@ use ipnet::IpNet;
 use regex::Regex;
 use serde_json::{Value, json};
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     net::{IpAddr, Ipv4Addr},
     sync::LazyLock,
@@ -70,6 +71,16 @@ pub(super) fn truthy(v: &Value) -> bool {
         Value::String(s) => !s.is_empty(),
         Value::Array(items) => !items.is_empty(),
         Value::Object(obj) => !obj.is_empty(),
+    }
+}
+
+pub(super) fn text(value: &Value) -> Cow<'_, str> {
+    match value {
+        Value::String(s) => Cow::Borrowed(s),
+        Value::Null => Cow::Borrowed("None"),
+        Value::Bool(true) => Cow::Borrowed("True"),
+        Value::Bool(false) => Cow::Borrowed("False"),
+        _ => Cow::Owned(value.to_string()),
     }
 }
 
@@ -148,8 +159,8 @@ fn retired(entry: &Value) -> bool {
     static RETIRED: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"\b(?:удал[её]н[аоы]?|removed|retired|decommissioned)\b").unwrap()
     });
-    let status = entry["status"].as_str().unwrap_or("").trim().to_lowercase();
-    if !status.is_empty() {
+    let status = text(&entry["status"]).trim().to_lowercase();
+    if truthy(&entry["status"]) && !status.is_empty() {
         return status == "decommission"
             || RETIRED.find(&status).is_some_and(|m| m.as_str() == status);
     }
@@ -441,13 +452,10 @@ impl<'a> Registry<'a> {
                 if let Some(addr) = ip(value) {
                     valid.insert(addr);
                 } else {
-                    let text = match value {
-                        Value::String(s) => s.clone(),
-                        Value::Null => "None".to_owned(),
-                        Value::Bool(b) => if *b { "True" } else { "False" }.to_owned(),
-                        _ => value.to_string(),
-                    };
-                    excluded.entry(alias.clone()).or_default().insert(text);
+                    excluded
+                        .entry(alias.clone())
+                        .or_default()
+                        .insert(text(value).into_owned());
                 }
             }
         }

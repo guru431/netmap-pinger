@@ -4,12 +4,45 @@ use crate::{
     store::Map,
 };
 use anyhow::{Result, ensure};
-use rusqlite::{OptionalExtension, Row, params};
+use rusqlite::{OptionalExtension, Row, functions::Context, params};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet};
 
+#[cfg(test)]
+mod tests;
+
 pub(crate) const RETENTION: [(i64, i64); 3] = [(300, 2), (3600, 32), (86400, 367)];
 type Histogram = BTreeMap<i32, i64>;
+
+// Keep the read/modify/write inside SQLite. The conflict clause skips this
+// function entirely for retries or samples older than the current bucket.
+pub(crate) fn merge_histograms(ctx: &Context<'_>) -> rusqlite::Result<String> {
+    let previous = ctx.get::<String>(0)?;
+    let sample = ctx.get::<String>(1)?;
+    if sample == "{}" {
+        return Ok(previous);
+    }
+    let invalid = |e| rusqlite::Error::UserFunctionError(Box::new(e));
+    let mut counts: Histogram = serde_json::from_str(&previous).map_err(invalid)?;
+    for (code, count) in serde_json::from_str::<Histogram>(&sample).map_err(invalid)? {
+        let value = counts.entry(code).or_default();
+        *value = value
+            .checked_add(count)
+            .ok_or(rusqlite::Error::IntegralValueOutOfRange(1, count))?;
+    }
+    serde_json::to_string(&counts).map_err(invalid)
+}
+
+fn round_rtt(value: f64) -> f64 {
+    // Multiplication by 1000 can turn a near tie into an exact midpoint.
+    // Decimal formatting in that case matches Python's round(value, 3).
+    let scaled = value * 1000.;
+    if scaled.fract() == 0.5 {
+        format!("{value:.3}").parse().unwrap()
+    } else {
+        scaled.round_ties_even() / 1000.
+    }
+}
 
 #[derive(Default)]
 struct Measures {
@@ -50,7 +83,6 @@ impl Measures {
         let mut rtt = Value::Null;
         let count = self.histogram.values().sum::<i64>() as f64;
         if count > 0. {
-            let round = |x: f64| (x * 1000.).round_ties_even() / 1000.;
             let mean = self.total / count;
             let quantile = |p: f64| {
                 let rank = p * (count - 1.);
@@ -67,13 +99,13 @@ impl Measures {
                         .min(self.max.unwrap_or_default());
                     let low = *lower.get_or_insert(value);
                     if n > rank.ceil() as i64 {
-                        return round(low + (value - low) * rank.fract());
+                        return round_rtt(low + (value - low) * rank.fract());
                     }
                 }
                 0.
             };
-            rtt = json!({"min":self.min,"max":self.max,"mean":round(mean),"median":quantile(0.5),"p95":quantile(0.95),
-                "stddev":round((self.squares/count-mean*mean).max(0.).sqrt())});
+            rtt = json!({"min":self.min,"max":self.max,"mean":round_rtt(mean),"median":quantile(0.5),"p95":quantile(0.95),
+                "stddev":round_rtt((self.squares/count-mean*mean).max(0.).sqrt())});
         }
         json!({"sent":self.sent,"received":self.received,"errors":self.errors,"first_at":self.first,"last_at":self.last,"rtt_ms":rtt,
             "loss":(self.sent>0).then(||100.*(self.sent-self.received) as f64/self.sent as f64)})
@@ -111,34 +143,29 @@ impl Map<'_> {
     }
 
     pub fn aggregate(self, target: &str, status: &str, ts: f64, rtt: Option<f64>) -> Result<()> {
-        self.db.execute(
-            "DELETE FROM released_bindings WHERE map_id=? AND target=?",
-            (self.id, target),
-        )?;
+        self.db
+            .prepare_cached("DELETE FROM released_bindings WHERE map_id=? AND target=?")?
+            .execute((self.id, target))?;
         let sent = matches!(status, "up" | "down");
         let received = status == "up";
         let rtt = rtt.filter(|v| received && *v >= 0. && v.is_finite());
         let val = rtt.unwrap_or_default();
-        let mut read=self.db.prepare_cached("SELECT histogram FROM probe_statistics WHERE map_id=? AND target=? AND resolution=? AND bucket=?")?;
+        let histogram = if rtt.is_some() {
+            let code = (val.ln_1p() * 16.).round_ties_even() as i32;
+            format!(r#"{{"{code}":1}}"#)
+        } else {
+            "{}".to_owned()
+        };
         let mut write=self.db.prepare_cached("INSERT INTO probe_statistics VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
             ON CONFLICT(map_id,target,resolution,bucket) DO UPDATE SET
                 sent=sent+excluded.sent, received=received+excluded.received, errors=errors+excluded.errors,
                 minimum=coalesce(min(minimum,excluded.minimum),minimum,excluded.minimum),
                 maximum=coalesce(max(maximum,excluded.maximum),maximum,excluded.maximum),
                 total=total+excluded.total, squares=squares+excluded.squares,
-                histogram=excluded.histogram, last_at=excluded.last_at
+                histogram=merge_rtt_histograms(histogram,excluded.histogram), last_at=excluded.last_at
             WHERE excluded.last_at > probe_statistics.last_at")?;
         for (step, _) in RETENTION {
             let bucket = (ts / step as f64).floor() as i64 * step;
-            let raw = read
-                .query_row((self.id, target, step, bucket), |r| r.get::<_, String>(0))
-                .optional()?;
-            let mut hist: Histogram = serde_json::from_str(raw.as_deref().unwrap_or("{}"))?;
-            if rtt.is_some() {
-                *hist
-                    .entry((val.ln_1p() * 16.).round_ties_even() as i32)
-                    .or_default() += 1
-            }
             write.execute(params![
                 self.id,
                 target,
@@ -151,7 +178,7 @@ impl Map<'_> {
                 rtt,
                 val,
                 val * val,
-                serde_json::to_string(&hist)?,
+                histogram,
                 ts,
                 ts
             ])?;
@@ -163,7 +190,7 @@ impl Map<'_> {
         for (step, days) in RETENTION {
             removed+=self.db.execute("DELETE FROM probe_statistics WHERE map_id=?1 AND (target,resolution,bucket) IN
                 (SELECT target,resolution,bucket FROM probe_statistics WHERE map_id=?1 AND resolution=?2 AND bucket<?3 ORDER BY bucket LIMIT 2000)",
-                (self.id,step,(ts as i64-days*86400).div_euclid(step)*step))?;
+                (self.id,step,((ts - (days * 86400) as f64) / step as f64).floor() as i64 * step))?;
         }
         Ok(removed)
     }
@@ -173,21 +200,23 @@ impl Map<'_> {
         let boundary = self.boundary(&n.id, t)?;
         let mut overall = Measures::default();
         let mut buckets = BTreeMap::<i64, Measures>::new();
-        let mut query=self.db.prepare_cached("SELECT * FROM probe_statistics WHERE map_id=?1 AND target=?2 AND resolution=?3
+        if !t.is_empty() {
+            let mut query=self.db.prepare_cached("SELECT * FROM probe_statistics WHERE map_id=?1 AND target=?2 AND resolution=?3
           AND bucket>=?4 AND bucket<?5 AND last_at<=?5 AND (?6 IS NULL OR first_at>=?6) ORDER BY bucket")?;
-        let mut rows = query.query((self.id, t, resolution, since, now, boundary))?;
-        while let Some(row) = rows.next()? {
-            let hist = serde_json::from_str(&row.get::<_, String>("histogram")?)?;
-            let bucket = row.get::<_, i64>("bucket")?.div_euclid(step) * step;
-            buckets.entry(bucket).or_default().add(row, &hist)?;
-            overall.add(row, &hist)?;
+            let mut rows = query.query((self.id, t, resolution, since, now, boundary))?;
+            while let Some(row) = rows.next()? {
+                let hist = serde_json::from_str(&row.get::<_, String>("histogram")?)?;
+                let bucket = row.get::<_, i64>("bucket")?.div_euclid(step) * step;
+                buckets.entry(bucket).or_default().add(row, &hist)?;
+                overall.add(row, &hist)?;
+            }
         }
         let points: Vec<_> = buckets
             .into_iter()
             .map(|(bucket, m)| {
                 let mut item = m.summary();
                 item["time"] = json!(bucket);
-                item["since"] = json!((bucket as f64).max(boundary.unwrap_or_default()));
+                item["since"] = json!(boundary.map_or(bucket as f64, |b| b.max(bucket as f64)));
                 item["until"] = json!(((bucket + step) as f64).min(now));
                 item
             })
@@ -199,7 +228,6 @@ impl Map<'_> {
         )
     }
     pub fn statistics(self, g: &Graph, q: &Query, now: f64, compare: bool) -> Result<Value> {
-        q.lengths(&[("node_id", 100), ("site", 100), ("target", 253)])?;
         let (duration, step) = match q.get("period").unwrap_or("3h") {
             "3h" => (10800, 300),
             "1d" => (86400, 300),
@@ -213,16 +241,17 @@ impl Map<'_> {
         let mut items = vec![];
         if compare {
             let series = q.all("series");
+            ensure!((2..=4).contains(&series.len()), bad());
             ensure!(
-                (2..=4).contains(&series.len())
-                    && series.iter().collect::<HashSet<_>>().len() == series.len(),
-                bad()
+                series.iter().collect::<HashSet<_>>().len() == series.len(),
+                fail(422, "Выберите разные адреса для сравнения")
             );
             for binding in series {
-                let (id, t) = binding.split_once(':').ok_or_else(bad)?;
+                let invalid = || fail(422, "Укажите узел и адрес");
+                let (id, t) = binding.split_once(':').ok_or_else(invalid)?;
                 ensure!(
                     !t.is_empty() && id.chars().count() <= 100 && t.chars().count() <= 253,
-                    bad()
+                    invalid()
                 );
                 let n = g
                     .nodes
@@ -232,6 +261,7 @@ impl Map<'_> {
                 items.push(self.series(n, t, since, now, step)?);
             }
         } else {
+            q.lengths(&[("node_id", 100), ("site", 100), ("target", 253)])?;
             let page = q.number("page", 1usize)?;
             ensure!(
                 (1..=1000000).contains(&page)

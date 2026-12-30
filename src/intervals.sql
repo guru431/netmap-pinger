@@ -1,33 +1,30 @@
 -- Project a stopped collector's unobserved tail as a gap without changing the last sample.
+-- Leave names and details out of the sort. Load them only for the selected page.
 WITH observations AS (
-    SELECT *, 0 AS interrupted FROM history INDEXED BY /*closed_index*/
+    SELECT id,node_id,target,status,started_at,last_at,ended_at,0 AS interrupted
+    FROM history INDEXED BY /*closed_index*/
     WHERE map_id=?1 AND ended_at>=?4 AND started_at<=min(?2,?5) /*objects*/
     UNION ALL
-    SELECT *, (status NOT IN ('paused','unmonitored','unknown','gap') AND last_at<?2-?3)
+    SELECT id,node_id,target,status,started_at,last_at,ended_at,
+           (status NOT IN ('paused','unmonitored','unknown','gap') AND last_at<?2-?3)
     FROM history INDEXED BY history_open
     WHERE map_id=?1 AND ended_at IS NULL AND started_at<=min(?2,?5) /*objects*/
 ), intervals AS (
-    SELECT id,node_id,node_name,target,status,started_at,last_at,
+    SELECT id,node_id,target,status,started_at,last_at,
            CASE WHEN interrupted THEN last_at ELSE ended_at END AS ended_at,
-           initial,detail,interrupted FROM observations
+           interrupted FROM observations
     UNION ALL
-    SELECT -id,node_id,node_name,target,'gap',last_at,?2,NULL,0,
-           'Нет измерений после последнего замера',0 FROM observations WHERE interrupted
+    SELECT -id,node_id,target,'gap',last_at,?2,NULL,0 FROM observations WHERE interrupted
+), page AS (
+    SELECT intervals.*, max(started_at,?4) AS display_start, min(coalesce(ended_at,?2),?5,?2) AS display_end
+    FROM intervals
+    WHERE ((started_at<min(?2,?5) AND coalesce(ended_at,?2)>max(started_at,?4)) OR
+           (last_at=started_at AND coalesce(ended_at,?2)=started_at AND started_at BETWEEN ?4 AND ?2
+            AND started_at<?5 AND status IN ('up','down','partial','error')))
+      AND (target='')=(?8='node')
+      AND (NOT ?10 OR status IN ('down','partial','error','gap','stale'))
+      AND (?11 IS NULL OR status=?11)
+      AND (?12 IS NULL OR (started_at,id)<(?12,?13))
+    ORDER BY started_at DESC, id DESC LIMIT ?14
 )
-SELECT intervals.*, max(started_at,?4) AS display_start, min(coalesce(ended_at,?2),?5,?2) AS display_end,
-       max(0,coalesce(ended_at,?2)-started_at) AS duration,
-       max(0,min(coalesce(ended_at,?2),?5,?2)-max(started_at,?4)) AS display_duration,
-       CASE WHEN interrupted THEN 'gap' WHEN id>0 AND ended_at IS NOT NULL THEN (
-           SELECT h.status FROM history h WHERE h.map_id=?1 AND h.node_id=intervals.node_id
-             AND h.target=intervals.target AND h.started_at=intervals.ended_at
-             AND h.id>intervals.id ORDER BY h.id LIMIT 1
-       ) END AS next_status
-FROM intervals
-WHERE ((started_at<min(?2,?5) AND coalesce(ended_at,?2)>max(started_at,?4)) OR
-       (last_at=started_at AND coalesce(ended_at,?2)=started_at AND started_at BETWEEN ?4 AND ?2
-        AND started_at<?5 AND status IN ('up','down','partial','error')))
-  AND (target='')=(?8='node')
-  AND (NOT ?10 OR status IN ('down','partial','error','gap','stale'))
-  AND (?11 IS NULL OR status=?11)
-  AND (?12 IS NULL OR (started_at,id)<(?12,?13))
-ORDER BY started_at DESC, id DESC LIMIT ?14
+/*report*/

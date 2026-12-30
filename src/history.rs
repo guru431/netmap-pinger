@@ -17,9 +17,16 @@ pub use download::stream;
 const MAX_ROWS: usize = 10_000;
 const BATCH: usize = 500;
 
+#[derive(Clone, Copy)]
+enum Report {
+    Events,
+    Summary,
+    Sites,
+}
+
 // Limit both branches before SQLite materializes the observations shared
 // by the real intervals and virtual gaps. Only static fragments enter the SQL.
-fn intervals(node: bool, group: bool, target: bool, level: &str) -> String {
+fn intervals(node: bool, group: bool, target: bool, level: &str, report: Report) -> String {
     let index = match (node || group, target, level) {
         (true, true, _) | (true, _, "node") => "history_node_end",
         (true, false, _) => "history_node_time",
@@ -43,6 +50,12 @@ fn intervals(node: bool, group: bool, target: bool, level: &str) -> String {
     include_str!("intervals.sql")
         .replace("/*closed_index*/", index)
         .replace("/*objects*/", &format!("{by_node}{by_target}"))
+        .replace("/*report*/", match report {
+            Report::Events => include_str!("history/events.sql"),
+            Report::Summary => "SELECT id,status,display_start,display_end FROM page ORDER BY started_at DESC,id DESC",
+            Report::Sites => "SELECT p.id,p.node_id,p.started_at,p.last_at,p.status,p.display_start,p.display_end,h.node_name
+                              FROM page p JOIN history h ON h.id=abs(p.id) AND h.map_id=?1",
+        })
 }
 
 fn overflow() -> anyhow::Error {
@@ -161,7 +174,7 @@ impl<'a> Filters<'a> {
         map: Map,
         now: f64,
         stale: f64,
-        summary: bool,
+        report: Report,
         read: impl FnOnce(&[String], rusqlite::Rows<'_>) -> Result<T>,
     ) -> Result<T> {
         let sql = intervals(
@@ -169,7 +182,9 @@ impl<'a> Filters<'a> {
             self.filter.is_some(),
             self.target.is_some(),
             self.level,
+            report,
         );
+        let summary = matches!(report, Report::Summary);
         let mut stmt = map.db.prepare_cached(&sql)?;
         let names = stmt
             .column_names()
@@ -372,20 +387,11 @@ impl Map<'_> {
         Ok(true)
     }
 
-    pub fn history(
-        self,
-        q: &Query,
-        g: &Graph,
-        now: f64,
-        stale: f64,
-        sites: bool,
-        zone: &str,
-    ) -> Result<Value> {
+    pub fn history(self, q: &Query, g: &Graph, now: f64, stale: f64, sites: bool) -> Result<Value> {
         let filters = Filters::new(q, now, sites)?;
         let Filters {
             since,
             until,
-            download,
             limit,
             node,
             level,
@@ -393,67 +399,43 @@ impl Map<'_> {
             before,
             ..
         } = filters;
-        let select = |summary: bool| -> Result<Vec<Value>> {
-            let result = filters.query(self, now, stale, summary, |names, mut cursor| {
-                let mut result = Vec::new();
-                while let Some(row) = cursor.next()? {
-                    result.push(row_json(row, names)?);
-                }
-                Ok(result)
-            })?;
-            ensure!(!(summary || sites) || result.len() <= MAX_ROWS, overflow());
-            Ok(result)
-        };
-        let mut items = select(false)?;
+        ensure!(!filters.download, bad());
         if sites {
-            return Ok(coincident(g, items));
+            return filters.query(self, now, stale, Report::Sites, |_, cursor| {
+                coincident(g, cursor)
+            });
         }
+        let mut items = filters.query(self, now, stale, Report::Events, |names, mut cursor| {
+            let mut page = Vec::new();
+            while let Some(row) = cursor.next()? {
+                page.push(row_json(row, names)?);
+            }
+            Ok(page)
+        })?;
         let next = paginate(&mut items, limit);
-        let mut out =
-            json!({"since":since,"until":until,"server_time":now,"recorded_since":self.since()?});
-        if download {
-            out["timezone"] = json!(zone);
-        }
-        let mut bytes = serde_json::to_vec(&out)?.len() + 32;
-        let mut count = 0;
-        'batches: for batch in items.chunks_mut(BATCH) {
-            if !self.details(batch, since, until, now)? {
-                ensure!(download, overflow());
-                break;
-            }
-            for item in batch {
-                bytes += serde_json::to_vec(item)?.len() + 1;
-                if bytes > crate::model::MAX_BODY {
-                    ensure!(download, overflow());
-                    break 'batches;
-                }
-                count += 1;
-            }
-        }
-        if download {
-            if !next.is_null() || count < items.len() {
-                out["truncated"] = json!(true);
-                items.truncate(count);
-            }
-        } else {
-            out["next_cursor"] = next;
-            out["summary"] = Value::Null;
-            if let Some(n) = node.filter(|_| {
-                before.is_none() && (level == "node" || target.is_some_and(|s| !s.is_empty()))
-            }) {
-                let end = until.min(now).max(since);
-                let (spans, legacy) = self.work_spans(n, g, since, end)?;
-                let mut timeline = vec![];
-                let mut durations = BTreeMap::<String, f64>::new();
-                let mut during = BTreeMap::<String, f64>::new();
-                for row in select(true)? {
-                    let left = row["display_start"].as_f64().unwrap();
-                    let right = row["display_end"].as_f64().unwrap();
+        ensure!(self.details(&mut items, since, until, now)?, overflow());
+        let mut out = json!({"since":since,"until":until,"server_time":now,
+            "recorded_since":self.since()?,"next_cursor":next,"summary":null});
+        if let Some(n) = node.filter(|_| {
+            before.is_none() && (level == "node" || target.is_some_and(|s| !s.is_empty()))
+        }) {
+            let end = until.min(now).max(since);
+            let (spans, legacy) = self.work_spans(n, g, since, end)?;
+            let mut timeline = vec![];
+            let mut durations = BTreeMap::<String, f64>::new();
+            let mut during = BTreeMap::<String, f64>::new();
+            filters.query(self, now, stale, Report::Summary, |_, mut cursor| {
+                let mut count = 0;
+                while let Some(row) = cursor.next()? {
+                    count += 1;
+                    ensure!(count <= MAX_ROWS, overflow());
+                    let left: f64 = row.get("display_start")?;
+                    let right: f64 = row.get("display_end")?;
                     if left >= right {
                         continue;
                     }
-                    let state = row["status"].as_str().unwrap();
-                    timeline.push(json!([left, right, state, row["id"]]));
+                    let state = row.get_ref("status")?.as_str()?;
+                    timeline.push(json!([left, right, state, row.get::<_, i64>("id")?]));
                     *durations.entry(state.into()).or_default() += right - left;
                     for &(a, b) in &spans[spans.partition_point(|&(_, b)| b <= left)..] {
                         if a >= right {
@@ -462,16 +444,17 @@ impl Map<'_> {
                         *during.entry(state.into()).or_default() += right.min(b) - left.max(a);
                     }
                 }
-                let observed = ["up", "down", "partial"]
-                    .iter()
-                    .filter_map(|s| durations.get(*s))
-                    .sum::<f64>();
-                let maintenance = spans.iter().map(|(a, b)| b - a).sum::<f64>();
-                out["summary"] = json!({"duration":end-since,"states":durations,"observed":observed,"maintenance":maintenance,"states_during_maintenance":during});
-                out["timeline"] = Value::Array(timeline);
-                out["work_spans"] = json!(spans);
-                out["legacy_site"] = json!(legacy);
-            }
+                Ok(())
+            })?;
+            let observed = ["up", "down", "partial"]
+                .iter()
+                .filter_map(|s| durations.get(*s))
+                .sum::<f64>();
+            let maintenance = spans.iter().map(|(a, b)| b - a).sum::<f64>();
+            out["summary"] = json!({"duration":end-since,"states":durations,"observed":observed,"maintenance":maintenance,"states_during_maintenance":during});
+            out["timeline"] = Value::Array(timeline);
+            out["work_spans"] = json!(spans);
+            out["legacy_site"] = json!(legacy);
         }
         out["items"] = Value::Array(items);
         Ok(out)
@@ -487,55 +470,66 @@ impl Map<'_> {
         if end <= since {
             return Ok((vec![], false));
         }
-        let current = g.index().get(id).map(|n| n.site.as_str());
-        let changes = rows(
-            self.db,
+        let current = g
+            .nodes
+            .iter()
+            .find(|node| node.id == id)
+            .map(|n| n.site.as_str());
+        let mut contexts = self.db.prepare_cached(
             "SELECT changed_at,site,added FROM node_context WHERE map_id=? AND node_id=? ORDER BY changed_at,rowid LIMIT 10001",
-            (self.id, id),
         )?;
+        let changes = contexts
+            .query_map((self.id, id), |r| {
+                Ok((
+                    r.get::<_, f64>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, bool>(2)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
         ensure!(changes.len() <= MAX_ROWS, overflow());
-        let time = |i: usize| {
-            changes
-                .get(i)
-                .and_then(|c| c["changed_at"].as_f64())
-                .unwrap_or(end)
-        };
+        // A renamed or removed node can have many site changes. Index its
+        // actual membership once, then intersect only the matching windows.
+        let mut membership = HashMap::<_, Vec<_>>::new();
+        for (i, (start, name, _)) in changes.iter().enumerate() {
+            let stop = changes.get(i + 1).map_or(end, |c| c.0).min(end);
+            if let Some(site) = name.as_deref().filter(|s| !s.is_empty())
+                && *start < stop
+                && stop > since
+            {
+                membership.entry(site).or_default().push((*start, stop));
+            }
+        }
+        let (first, migrated) = changes.first().map_or((end, true), |c| (c.0, !c.2));
         let mut spans = vec![];
         let mut legacy = false;
-        for w in rows(
-            self.db,
+        let mut windows = self.db.prepare_cached(
             "SELECT since,until,site FROM maintenance_windows WHERE map_id=? AND (node_id=? OR site IS NOT NULL) AND since<? AND until>?",
-            (self.id, id, end, since),
-        )? {
-            let left = since.max(w["since"].as_f64().unwrap());
-            let right = end.min(w["until"].as_f64().unwrap());
+        )?;
+        let mut windows = windows.query((self.id, id, end, since))?;
+        while let Some(w) = windows.next()? {
+            let left = since.max(w.get(0)?);
+            let right = end.min(w.get(1)?);
             if left >= right {
                 continue;
             }
-            if w["site"].is_null() {
+            let Some(site) = w.get_ref(2)?.as_str_or_null()?.filter(|s| !s.is_empty()) else {
                 spans.push((left, right));
                 continue;
-            }
-            if left < time(0)
-                && (changes.is_empty() || changes[0]["added"] == 0)
-                && w["site"].as_str() == current
-            {
+            };
+            if left < first && migrated && Some(site) == current {
                 legacy = true;
-                spans.push((left, right.min(time(0))));
+                spans.push((left, right.min(first)));
             }
-            let first = changes
-                .partition_point(|c| c["changed_at"].as_f64().unwrap() <= left)
-                .saturating_sub(1);
-            for (i, change) in changes.iter().enumerate().skip(first) {
-                if time(i) >= right {
+            let Some(periods) = membership.get(site) else {
+                continue;
+            };
+            for &(a, b) in &periods[periods.partition_point(|&(_, stop)| stop <= left)..] {
+                if a >= right {
                     break;
                 }
-                let a = left.max(time(i));
-                let b = right.min(time(i + 1));
-                if change["site"] == w["site"] && a < b {
-                    spans.push((a, b));
-                    ensure!(spans.len() <= MAX_ROWS, overflow());
-                }
+                spans.push((left.max(a), right.min(b)));
+                ensure!(spans.len() <= MAX_ROWS, overflow());
             }
         }
         spans.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -551,54 +545,77 @@ impl Map<'_> {
     }
 }
 
-fn coincident(g: &Graph, items: Vec<Value>) -> Value {
+fn coincident(g: &Graph, mut cursor: rusqlite::Rows<'_>) -> Result<Value> {
+    #[derive(serde::Serialize)]
+    struct Member<'a> {
+        id: i64,
+        node_id: &'a str,
+        node_name: String,
+        started_at: f64,
+        last_at: f64,
+        display_start: f64,
+        display_end: f64,
+    }
+
     let index = g.index();
     let mut groups = BTreeMap::<_, Vec<_>>::new();
-    for row in items {
-        let Some(n) = index.get(row["node_id"].as_str().unwrap()) else {
+    let mut count = 0;
+    while let Some(row) = cursor.next()? {
+        count += 1;
+        ensure!(count <= MAX_ROWS, overflow());
+        let Some(n) = index.get(row.get_ref("node_id")?.as_str()?) else {
             continue;
         };
-        if n.site.is_empty() || !matches!(row["status"].as_str(), Some("down" | "error" | "gap")) {
+        let status = row.get_ref("status")?.as_str()?;
+        if n.site.is_empty() || !matches!(status, "down" | "error" | "gap") {
             continue;
         }
-        let (a, b) = (
-            row["display_start"].as_f64().unwrap(),
-            row["display_end"].as_f64().unwrap(),
-        );
+        let a: f64 = row.get("display_start")?;
+        let b: f64 = row.get("display_end")?;
         if a < b {
             groups
-                .entry((&n.site, row["status"].as_str().unwrap().to_owned()))
+                .entry((&n.site, status.to_owned()))
                 .or_default()
-                .push((a, b, row));
+                .push(Member {
+                    id: row.get("id")?,
+                    node_id: &n.id,
+                    node_name: row.get("node_name")?,
+                    started_at: row.get("started_at")?,
+                    last_at: row.get("last_at")?,
+                    display_start: a,
+                    display_end: b,
+                });
         }
     }
     let mut combined = vec![];
     for ((site, status), mut list) in groups {
         list.sort_by(|a, b| {
-            a.0.total_cmp(&b.0)
-                .then(a.1.total_cmp(&b.1))
-                .then(a.2["id"].as_i64().cmp(&b.2["id"].as_i64()))
+            a.display_start
+                .total_cmp(&b.display_start)
+                .then(a.display_end.total_cmp(&b.display_end))
+                .then(a.id.cmp(&b.id))
         });
         let mut left = 0;
         while left < list.len() {
-            let mut end = list[left].1;
+            let mut end = list[left].display_end;
             let mut right = left + 1;
-            while right < list.len() && list[right].0 < end {
-                end = end.max(list[right].1);
+            while right < list.len() && list[right].display_start < end {
+                end = end.max(list[right].display_end);
                 right += 1;
             }
-            let mut events = vec![];
-            let mut members = vec![];
-            for (a, b, v) in &list[left..right] {
-                let id = v["node_id"].as_str().unwrap();
-                events.extend([(*a, 1, id), (*b, -1, id)]);
-                members.push(json!({"id":v["id"],"node_id":id,"node_name":v["node_name"],"started_at":v["started_at"],"last_at":v["last_at"],"display_start":a,"display_end":b}));
+            let members = &list[left..right];
+            let mut events = Vec::with_capacity(members.len() * 2);
+            for m in members {
+                events.extend([
+                    (m.display_start, 1, m.node_id),
+                    (m.display_end, -1, m.node_id),
+                ]);
             }
             events.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
             let mut active = HashMap::new();
             let mut peak = 0;
             let mut overlap = 0.;
-            let mut prev = list[left].0;
+            let mut prev = list[left].display_start;
             for (ts, delta, id) in events {
                 if active.len() >= 2 {
                     overlap += ts - prev
@@ -612,7 +629,7 @@ fn coincident(g: &Graph, items: Vec<Value>) -> Value {
                 prev = ts;
             }
             if peak > 1 {
-                combined.push(json!({"site":site,"status":status,"since":list[left].0,"until":end,"members":members,"overlap_seconds":overlap,"peak_nodes":peak}));
+                combined.push(json!({"site":site,"status":status,"since":list[left].display_start,"until":end,"members":members,"overlap_seconds":overlap,"peak_nodes":peak}));
             }
             left = right;
         }
@@ -623,5 +640,5 @@ fn coincident(g: &Graph, items: Vec<Value>) -> Value {
             .unwrap()
             .total_cmp(&a["since"].as_f64().unwrap())
     });
-    json!({"items":combined})
+    Ok(json!({"items":combined}))
 }

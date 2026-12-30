@@ -33,7 +33,7 @@ const SESSION_AGE: u32 = 12 * 60 * 60;
 #[derive(clap::Args)]
 pub struct Cli {
     /// Create the first Netmap administrator, then exit.
-    #[arg(long, conflicts_with_all = ["backup", "import_friendly"])]
+    #[arg(long, conflicts_with_all = ["backup", "import_friendly", "fd"])]
     create_admin: bool,
     /// Initial administrator login (default admin).
     #[arg(long, requires = "create_admin")]

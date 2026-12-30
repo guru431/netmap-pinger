@@ -6,7 +6,7 @@ mod labels;
 #[cfg(test)]
 mod tests;
 
-use crate::model::{CHANNELS, Graph, MAX_BODY};
+use crate::model::{Graph, MAX_BODY};
 use anyhow::{Result, ensure};
 use serde_json::{Value, json};
 use std::{collections::HashMap, path::PathBuf};
@@ -19,25 +19,13 @@ enum Step {
 }
 
 #[derive(clap::Args)]
-pub struct Command {
+struct Files {
     /// Exported graph in Netmap JSON format.
     #[arg(long)]
     map: PathBuf,
     /// Offline network registry (YAML or JSON).
     #[arg(long)]
     network: PathBuf,
-    /// Optional JSON mapping of names to confirmed IP addresses.
-    #[arg(long)]
-    dns: Option<PathBuf>,
-    #[arg(long)]
-    smokeping_targets: Option<PathBuf>,
-    /// Optional SmokePing group to channel mapping (YAML or JSON).
-    #[arg(long)]
-    group_map: Option<PathBuf>,
-    #[arg(long, default_value = "FPing,FPing6", value_delimiter = ',')]
-    probes: Vec<String>,
-    #[arg(long, num_args = 1.., default_values = ["inventory", "labels", "comments"])]
-    steps: Vec<Step>,
     /// Print the report without modifying files.
     #[arg(long)]
     dry_run: bool,
@@ -47,15 +35,114 @@ pub struct Command {
     report: Option<PathBuf>,
 }
 
+#[derive(clap::Args, Default)]
+struct Channels {
+    /// Optional SmokePing group to channel mapping (YAML or JSON).
+    #[arg(long)]
+    group_map: Option<PathBuf>,
+    #[arg(long, default_value = "FPing,FPing6", value_delimiter = ',')]
+    probes: Vec<String>,
+}
+
+#[derive(clap::Args)]
+pub struct Command {
+    #[command(flatten)]
+    files: Files,
+    /// Optional JSON mapping of names to confirmed IP addresses.
+    #[arg(long)]
+    dns: Option<PathBuf>,
+    #[arg(long)]
+    smokeping_targets: Option<PathBuf>,
+    #[command(flatten)]
+    channels: Channels,
+    #[arg(long, num_args = 1.., default_values = ["inventory", "labels", "comments"])]
+    steps: Vec<Step>,
+}
+
+#[derive(clap::Args)]
+pub struct Inventory {
+    #[command(flatten)]
+    files: Files,
+    /// JSON mapping of names to confirmed IP addresses.
+    #[arg(long)]
+    dns: PathBuf,
+}
+
+#[derive(clap::Args)]
+pub struct Labels {
+    #[command(flatten)]
+    files: Files,
+    #[arg(long)]
+    smokeping_targets: PathBuf,
+    #[command(flatten)]
+    channels: Channels,
+}
+
+#[derive(clap::Args)]
+pub struct Comments {
+    #[command(flatten)]
+    files: Files,
+}
+
+impl Inventory {
+    pub fn run(self) -> Result<()> {
+        self.files.process(
+            Some(self.dns),
+            None,
+            Channels::default(),
+            &[Step::Inventory],
+            false,
+        )
+    }
+}
+
+impl Labels {
+    pub fn run(self) -> Result<()> {
+        self.files.process(
+            None,
+            Some(self.smokeping_targets),
+            self.channels,
+            &[Step::Labels],
+            false,
+        )
+    }
+}
+
+impl Comments {
+    pub fn run(self) -> Result<()> {
+        self.files
+            .process(None, None, Channels::default(), &[Step::Comments], false)
+    }
+}
+
 impl Command {
     pub fn run(self) -> Result<()> {
+        self.files.process(
+            self.dns,
+            self.smokeping_targets,
+            self.channels,
+            &self.steps,
+            true,
+        )
+    }
+}
+
+impl Files {
+    fn process(
+        self,
+        dns: Option<PathBuf>,
+        targets: Option<PathBuf>,
+        channels: Channels,
+        steps: &[Step],
+        combined: bool,
+    ) -> Result<()> {
         files::distinct_paths(
             [
                 Some(&self.map),
                 Some(&self.network),
-                self.dns.as_ref(),
-                self.smokeping_targets.as_ref(),
-                self.group_map.as_ref(),
+                dns.as_ref(),
+                targets.as_ref(),
+                channels.group_map.as_ref(),
                 self.output.as_ref(),
                 self.report.as_ref(),
             ]
@@ -65,42 +152,43 @@ impl Command {
         let mut graph = Graph::parse(files::text(&self.map)?.as_bytes())?;
         let network = files::mapping(&self.network, false)?;
         let registry = inventory::Registry::read(&network)?;
-        let dns = match self.dns {
+        let dns = match dns {
             Some(path) => files::mapping(&path, true)?,
             None => json!({}),
         };
-        let groups = match self.group_map {
-            Some(path) => files::mapping(&path, false)?,
-            None => json!({"Sites":"sites-vpn","VPN-OVPN":"openvpn","VPN-WG-My":"wg-my",
-                "VPN-WG-Work":"wg-work","LAN":"lan","WAN":"wan","Internet":"internet"}),
-        };
-        ensure!(
-            inventory::entries(&groups)
-                .all(|(_, v)| v.as_str().is_some_and(|s| CHANNELS.contains(&s))),
-            "Invalid SmokePing group or channel"
-        );
-        let targets = match self.smokeping_targets {
+        let groups = files::groups(channels.group_map.as_deref())?;
+        let targets = match targets {
             Some(path) => {
                 let targets =
-                    labels::smokeping_targets(&files::text(&path)?, &groups, &self.probes);
+                    labels::smokeping_targets(&files::text(&path)?, &groups, &channels.probes);
                 ensure!(!targets.is_empty(), "No matching SmokePing targets");
                 targets
             }
             None => Default::default(),
         };
-        let mut reports = json!({});
-        if self.steps.contains(&Step::Inventory) {
-            reports["inventory"] = registry.enrich(&mut graph, &dns)?;
+        let mut details = json!({});
+        // Standalone commands emit their original per-step report, including on dry runs.
+        let mut record = |name: &str, data: Value| {
+            if combined {
+                details[name] = data;
+            } else {
+                details = data;
+            }
+        };
+        if steps.contains(&Step::Inventory) {
+            record("inventory", registry.enrich(&mut graph, &dns)?);
         }
-        if self.steps.contains(&Step::Labels) || self.steps.contains(&Step::Comments) {
+        if steps.contains(&Step::Labels) || steps.contains(&Step::Comments) {
             let sites = labels::sites(&network)?;
             let matches = registry.match_nodes(&graph);
-            if self.steps.contains(&Step::Labels) {
-                reports["labels"] =
-                    labels::annotate(&mut graph, &matches, &sites, &targets, &groups);
+            if steps.contains(&Step::Labels) {
+                record(
+                    "labels",
+                    labels::annotate(&mut graph, &matches, &sites, &targets, &groups),
+                );
             }
-            if self.steps.contains(&Step::Comments) {
-                reports["comments"] = comments::annotate(&mut graph, &matches, &sites);
+            if steps.contains(&Step::Comments) {
+                record("comments", comments::annotate(&mut graph, &matches, &sites));
             }
         }
         // Check the completed graph with exactly the same rules as the save API.
@@ -112,7 +200,10 @@ impl Command {
                 eprintln!("Warning: {mode} JSON exceeds the 16 MiB request limit");
             }
         }
-        let summary = serde_json::to_string_pretty(&report(&graph, reports))? + "\n";
+        if combined {
+            details = report(&graph, details);
+        }
+        let summary = serde_json::to_string_pretty(&details)? + "\n";
         if self.dry_run {
             print!("{summary}");
         } else if let (Some(output), Some(report)) = (self.output, self.report) {

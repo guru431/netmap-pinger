@@ -233,6 +233,8 @@ def test_native_http_surface_against_fastapi(binary, tmp_path, monkeypatch):
 def test_systemd_socket_https_origin_cookie_and_shutdown(binary, tmp_path):
     database = tmp_path / "synthetic.sqlite"
     managed_database(database)
+    guard = database.with_name(database.name + ".deploying")
+    guard.touch()
     endpoint = str(tmp_path / "site.sock")
     host = "netmap.example.invalid"
     env = dict(ENV, NETMAP_HOSTS=host, NETMAP_ACCOUNTS="1", NETMAP_METRICS="1")
@@ -269,6 +271,8 @@ os.execv(sys.argv[2], sys.argv[2:])
                          "Content-Type": "application/json"}
                 request("/api/metrics", 403, proxy)
                 login = json.dumps({"username": "admin", "password": "fixture-only-secret"})
+                request("/api/login", 503, proxy, login)
+                guard.unlink()
                 request("/api/login", 403, {**proxy, "Origin": "http://" + host}, login)
                 headers, _ = request("/api/login", 200, proxy, login)
                 cookie = SimpleCookie(headers["Set-Cookie"])["__Secure-netmap_session"]
@@ -409,7 +413,8 @@ def test_native_policy_defaults_quota_and_rollback(binary, tmp_path):
         call(f"api/admin/maps/{private}/probe-policy/preview", defaults, status=404, **admin)
         quota = call("api/maps", **member)["quota"]
         host = {"id": "test", "name": "Device", "x": 1, "y": 2, "addresses": ["198.51.100.1"]}
-        call("api/map", {"nodes": [host]}, "PUT", 422, **member)
+        refused = call("api/map", {"nodes": [host]}, "PUT", 422, **member)
+        assert refused["detail"] == {"message": "Адрес {0} запрещён политикой опроса", "params": ["198.51.100.1"]}
         host["addresses"] = [f"test{i}.invalid" for i in range(quota["target_limit"] + 1)]
         preview = call("api/map/preview", {"nodes": [host]}, **member)
         assert preview["quota"]["blocked"]
@@ -473,7 +478,8 @@ def test_loopback_tcp_diagnostics_and_external_writer(binary, tmp_path):
             request("api/map", {"revision": 1}, "PUT", 503)
 
 
-def test_netwatch_local_smtp_fixture(binary, tmp_path):
+@pytest.mark.parametrize("standalone", [False, True])
+def test_netwatch_local_smtp_fixture(binary, tmp_path, standalone):
     # This fixture implements only an in-memory sink. It cannot deliver or forward mail.
     received = []
 
@@ -493,6 +499,9 @@ def test_netwatch_local_smtp_fixture(binary, tmp_path):
                     while (chunk := stream.readline()) not in (b".\r\n", b""):
                         received.append(chunk)
                     accepted += 1
+                    if standalone and accepted == 2:
+                        client.sendall(b"554 private server response\r\n")
+                        return
                 client.sendall(b"250 OK\r\n")
                 if accepted == 2:
                     return
@@ -508,12 +517,33 @@ def test_netwatch_local_smtp_fixture(binary, tmp_path):
         worker.start()
         env = dict(ENV, NETMAP_SMTP_HOST="127.0.0.1", NETMAP_SMTP_PORT=str(server.getsockname()[1]),
                    NETMAP_SMTP_LOCAL="1", NETMAP_SMTP_SENDER="sender@example.invalid")
-        with serve(binary, db, monitor=True, env=env) as request:
-            request("api/netwatch/test?revision=0", {}, status=409)
-            assert request("api/netwatch/test?revision=1", {}) == {"sent": True, "recipient": "recipient@example.invalid"}
-            # The second delivery reuses the same connection. No second accept() is available.
-            assert request("api/netwatch/test", {}) == {"sent": True}
+        if standalone:
+            batch = {"local": True, "port": server.getsockname()[1], "host": "localhost",
+                     "recipient": "recipient@example.invalid", "sender": "sender@example.invalid",
+                     "password": "private", "messages": [[f"<{n}@netmap.invalid>", "test", "sample"] for n in range(3)]}
+            result = subprocess.run([binary, "smtp-send"], input=json.dumps(batch).encode(), cwd=tmp_path,
+                                    env=ENV, capture_output=True, timeout=10)
+            assert result.returncode == 1
+            assert result.stdout.splitlines() == [b'{"sent":true}']
+            assert json.loads(result.stderr) == {"code": 554, "error": "SMTPError"}
+        else:
+            with serve(binary, db, monitor=True, env=env) as request:
+                request("api/netwatch/test?revision=0", {}, status=409)
+                assert request("api/netwatch/test?revision=1", {}) == {"sent": True, "recipient": "recipient@example.invalid"}
+                # The second delivery reuses the same connection. No second accept() is available.
+                assert request("api/netwatch/test", {}) == {"sent": True}
         worker.join(timeout=5)
         assert not worker.is_alive()
     assert b"recipient@example.invalid" in b"".join(received)
     assert b"".join(received).count(b"@netmap.invalid>") == 2
+
+
+def test_native_smtp_worker_rejects_bad_batches_without_disclosing_fields(binary, tmp_path):
+    base = {"local": True, "port": 25, "sender": "private@example.invalid",
+            "recipient": "recipient@example.invalid", "password": "fixture-only-secret"}
+    for host, count in [("localhost", 0), ("localhost", 11), ("example.invalid", 1)]:
+        batch = dict(base, host=host, messages=[["<id@netmap.invalid>", "test", "sensitive"]] * count)
+        result = subprocess.run([binary, "smtp-send"], input=json.dumps(batch).encode(), cwd=tmp_path,
+                                env=ENV, capture_output=True, timeout=10)
+        assert result.returncode == 1 and not result.stdout
+        assert json.loads(result.stderr) == {"error": "ValueError", "code": None}

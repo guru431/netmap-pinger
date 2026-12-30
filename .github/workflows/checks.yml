@@ -28,6 +28,7 @@ jobs:
           cargo fmt --check
           cargo clippy --locked --all-targets -- -D warnings
           cargo test --locked
+          cargo test --locked release:: -- --ignored
           cargo build --locked
       - run: python -m pytest -q --durations=5
       - name: Test Linux release, restore and Rust interoperability

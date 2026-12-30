@@ -3,7 +3,7 @@ use crate::{
     access::{Access, Scope},
     accounts, admin, auth, friendly,
     model::{self, Graph, MAX_BODY},
-    store::{Map, Store, rows},
+    store::{Map, rows},
 };
 use anyhow::{Result, ensure};
 use axum::{
@@ -13,11 +13,12 @@ use axum::{
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
 };
-use include_dir::{Dir, include_dir};
 use rusqlite::{OptionalExtension, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{fmt, net::IpAddr, str::FromStr, time::Duration};
+
+mod files;
 
 #[derive(Debug)]
 struct Problem(u16, String, Option<&'static str>);
@@ -140,26 +141,6 @@ impl Query {
         }
     }
 }
-static STATIC: Dir<'_> = include_dir!("$CARGO_MANIFEST_DIR/netmap/static");
-
-fn asset(path: &str) -> Result<Response> {
-    let name = if path == "/" {
-        "index.html"
-    } else {
-        path.strip_prefix("/static/").ok_or_else(missing)?
-    };
-    let mime = match name.rsplit('.').next() {
-        Some("html") => "text/html; charset=utf-8",
-        Some("js") => "text/javascript; charset=utf-8",
-        Some("css") => "text/css; charset=utf-8",
-        Some("png") => "image/png",
-        Some("webmanifest") => "application/manifest+json",
-        _ => return Err(missing()),
-    };
-    let data = STATIC.get_file(name).ok_or_else(missing)?.contents();
-    Ok(([(header::CONTENT_TYPE, mime)], data).into_response())
-}
-
 pub fn router(app: App) -> Router {
     Router::new().fallback(handle).with_state(app)
 }
@@ -267,10 +248,13 @@ async fn dispatch(app: App, req: Request) -> Result<Response> {
     let path = parts.uri.path().to_owned();
     let method = parts.method;
     let write = !matches!(method.as_str(), "GET" | "HEAD");
+    if !path.starts_with("/api/") {
+        boundary(&mut parts.headers, write, &app, &path)?;
+        return files::asset(&path, &method, &parts.headers);
+    }
     let q = Query::parse(parts.uri.query().unwrap_or(""));
     let preflight = async {
         boundary(&mut parts.headers, write, &app, &path)?;
-        ensure!(!path.starts_with("//"), missing());
         let requested = q
             .get("map_id")
             .map(|s| s.parse::<i64>().ok().filter(|v| *v > 0).ok_or_else(bad))
@@ -309,8 +293,8 @@ async fn dispatch(app: App, req: Request) -> Result<Response> {
             return Err(err);
         }
     };
-    if !write && !path.starts_with("/api/") {
-        return asset(&path);
+    if method == "GET" && path == "/api/watch" {
+        return files::watch(&app, access, &parts.headers).await;
     }
     if path == "/api/history" && q.flag("download")? {
         ensure!(
@@ -328,14 +312,31 @@ async fn dispatch(app: App, req: Request) -> Result<Response> {
         _ => 4096,
     };
     let data = if write {
-        tokio::time::timeout(Duration::from_secs(30), to_bytes(body, limit))
+        let bytes = tokio::time::timeout(Duration::from_secs(30), to_bytes(body, limit))
             .await
             .map_err(|_| fail(408, "Превышено время запроса"))?
-            .map_err(|_| fail(413, "Размер запроса превышает допустимый объём"))?
+            .map_err(|_| fail(413, "Размер запроса превышает допустимый объём"))?;
+        // The installer can set the marker while a client is still uploading a map.
+        ensure!(
+            !app.guarded()?,
+            fail(503, "Идёт проверка новой версии. Повторите позже.")
+        );
+        bytes
     } else {
         Bytes::new()
     };
     if auth::handles(method.as_str(), &path) {
+        // The boundary has already discarded forwarding headers supplied over TCP.
+        // Preserve the actual peer for rate limits and the account audit, as on FastAPI.
+        if !app.proxy
+            && let Some(peer) = parts
+                .extensions
+                .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        {
+            parts
+                .headers
+                .insert("x-forwarded-for", peer.0.ip().to_string().parse()?);
+        }
         return auth::route(&app, method.as_str(), &path, &parts.headers, &data).await;
     }
     if admin::handles(method.as_str(), &path) {
@@ -360,7 +361,7 @@ async fn dispatch(app: App, req: Request) -> Result<Response> {
         }
         let input: Target = parse(&data)?;
         ensure!((1..=253).contains(&input.target.chars().count()), bad());
-        let name = model::address(&input.target).map_err(|_| bad())?;
+        let name = model::address(&input.target).map_err(|e| fail(422, &e.to_string()))?;
         let check = access.clone();
         let (scope, policy, timeout) = app
             .work(move |c| {
@@ -413,19 +414,8 @@ async fn dispatch(app: App, req: Request) -> Result<Response> {
         if path == "/api/history" && q.flag("download")? {
             let body = crate::history::stream(move |sink| {
                 let _slot = slot;
-                snapshot(&app, &access, &path, |map, now, gap, disk| {
-                    if disk {
-                        map.download(&q, now, gap, zone, sink)
-                    } else {
-                        Ok(serde_json::to_vec(&map.history(
-                            &q,
-                            &map.graph()?,
-                            now,
-                            gap,
-                            false,
-                            zone,
-                        )?)?)
-                    }
+                snapshot(&app, &access, &path, |map, now, gap| {
+                    map.download(&q, now, gap, zone, sink)
                 })
             })
             .await?;
@@ -433,8 +423,8 @@ async fn dispatch(app: App, req: Request) -> Result<Response> {
         }
         return tokio::task::spawn_blocking(move || {
             let _slot = slot;
-            snapshot(&app, &access, &path, |map, now, gap, _| {
-                report(map, &path, &q, now, gap, zone)
+            snapshot(&app, &access, &path, |map, now, gap| {
+                report(map, &path, &q, now, gap)
             })
         })
         .await?;
@@ -450,7 +440,7 @@ fn snapshot<T>(
     app: &App,
     access: &Access,
     path: &str,
-    read: impl FnOnce(Map, f64, f64, bool) -> Result<T>,
+    read: impl FnOnce(Map, f64, f64) -> Result<T>,
 ) -> Result<T> {
     let mut core = app
         .core
@@ -458,35 +448,30 @@ fn snapshot<T>(
         .map_err(|_| anyhow::anyhow!("Database unavailable"))?;
     core.check_writer()?;
     let id = access.resolve(&mut core, "GET", path)?.id;
-    let now = core.now(id).next_up();
+    let now = core.now(id);
     let state = &core.maps[&id];
     let gap = state.monitor.stale(&state.graph.settings);
-    let Some(file) = core.store.db.path().filter(|s| !s.is_empty()) else {
-        return read(core.map(id), now, gap, false);
-    };
-    // Pin a WAL snapshot before releasing the writer. Long reports must not stall polling.
-    let mut db =
-        rusqlite::Connection::open_with_flags(file, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    db.pragma_update(None, "trusted_schema", false)?;
-    Store::register(&db)?;
-    let tx = db.transaction()?;
-    let revision: i64 = tx.query_row("SELECT revision FROM topology WHERE id=?", [id], |r| {
-        r.get(0)
-    })?;
-    ensure!(revision == state.graph.revision, conflict());
+    let db = core.store.report_reader(id, state.graph.revision)?;
     core.check_writer()?;
     drop(core);
-    read(Map { db: &tx, id }, now, gap, true)
+    let map = Map { db: &db, id };
+    // Edits can create history after the last collector tick. When the wall
+    // clock moves back, keep those rows inside the report's half-open period.
+    let now = map
+        .latest()?
+        .filter(|&t| t >= now)
+        .map_or(now, f64::next_up);
+    read(map, now, gap)
 }
 
-fn report(map: Map, path: &str, q: &Query, now: f64, stale: f64, zone: &str) -> Result<Response> {
+fn report(map: Map, path: &str, q: &Query, now: f64, stale: f64) -> Result<Response> {
     let result = match path {
         "/api/statistics" | "/api/statistics/compare" => {
             map.statistics(&map.graph()?, q, now, path.ends_with("/compare"))?
         }
         "/api/history/objects" => map.search(q, now)?,
         "/api/history" | "/api/history/sites" => {
-            map.history(q, &map.graph()?, now, stale, path.ends_with("/sites"), zone)?
+            map.history(q, &map.graph()?, now, stale, path.ends_with("/sites"))?
         }
         _ => return Err(missing()),
     };
@@ -573,18 +558,6 @@ impl Core {
                 }
                 scope.state(app, self, &mut out);
                 out
-            }
-            ("GET", ["api", "watch"]) => {
-                let file = app
-                    .watch
-                    .as_deref()
-                    .filter(|p| scope.user.is_some() && id == 1 && p.is_file())
-                    .ok_or_else(|| fail(404, "Индекс watch недоступен"))?;
-                return Ok((
-                    [(header::CONTENT_TYPE, "application/json")],
-                    std::fs::read(file)?,
-                )
-                    .into_response());
             }
             ("GET", ["api", "health"]) => {
                 let mut info = runtime.monitor.health(&g.settings);
@@ -725,13 +698,21 @@ impl Core {
                 ensure!(proposed.revision == g.revision, conflict());
                 scope.preserve(&mut proposed, g);
                 let prior = g.targets();
-                for &t in proposed.targets().difference(&prior) {
-                    if let Ok(ip) = t.parse::<IpAddr>() {
-                        ensure!(
-                            runtime.policy.permits(ip)
-                                || (scope.personal && runtime.policy.blocked()),
-                            fail(422, "Адрес запрещён политикой опроса")
-                        );
+                for t in proposed
+                    .nodes
+                    .iter()
+                    .filter(|n| n.enabled)
+                    .flat_map(|n| &n.addresses)
+                {
+                    if !prior.contains(t.as_str())
+                        && let Ok(ip) = t.parse::<IpAddr>()
+                        && !(runtime.policy.permits(ip)
+                            || (scope.personal && runtime.policy.blocked()))
+                    {
+                        return Ok((
+                            StatusCode::UNPROCESSABLE_ENTITY,
+                            Json(json!({"detail":{"message":"Адрес {0} запрещён политикой опроса","params":[t]}})),
+                        ).into_response());
                     }
                 }
                 let mut updated = proposed.clone();
@@ -858,11 +839,15 @@ impl Core {
                 for value in [&w.node_id, &w.site].into_iter().flatten() {
                     model::text(value, 100, false).map_err(|_| bad())?;
                 }
-                ensure!(!w.suppress_mail || scope.netwatch(), mail_forbidden());
                 let node = w.node_id.filter(|v| !v.is_empty());
                 let site = w.site.filter(|v| !v.is_empty());
-                ensure!(node.is_some()!=site.is_some() && g.nodes.iter().any(|n|node.as_ref()==Some(&n.id)||site.as_ref()==Some(&n.site)),bad());
-                ensure!(w.since >= -62135596800. && w.until <= 253402214400., bad());
+                ensure!(node.is_some()!=site.is_some() && g.nodes.iter().any(|n|node.as_ref()==Some(&n.id)||site.as_ref()==Some(&n.site)),
+                        fail(422, "Выберите узел или площадку"));
+                let timestamps = -62135596800.0..=253402214400.0;
+                ensure!(
+                    timestamps.contains(&w.since) && timestamps.contains(&w.until),
+                    bad()
+                );
                 ensure!(
                     w.since < w.until,
                     fail(422, "Начало периода должно быть раньше конца")
@@ -872,21 +857,24 @@ impl Core {
                     fail(422, "Укажите причину плановых работ")
                 );
                 model::text(&w.reason, 500, false).map_err(|_| bad())?;
+                ensure!(!w.suppress_mail || scope.netwatch(), mail_forbidden());
+                let tx = rusqlite::Transaction::new_unchecked(
+                    db,
+                    rusqlite::TransactionBehavior::Immediate,
+                )?;
                 ensure!(
-                    db.query_row(
+                    tx.query_row(
                         "SELECT count(*) FROM maintenance_windows WHERE map_id=?",
                         [map.id],
                         |r| r.get::<_, usize>(0)
                     )? < 1000,
                     fail(409, "Достигнут лимит окон работ на карте")
                 );
-                db.execute("INSERT INTO maintenance_windows(map_id,node_id,site,since,until,reason,suppress_mail) VALUES(?,?,?,?,?,?,?)",
+                tx.execute("INSERT INTO maintenance_windows(map_id,node_id,site,since,until,reason,suppress_mail) VALUES(?,?,?,?,?,?,?)",
                     params![map.id,node,site,w.since,w.until,w.reason.trim(),w.suppress_mail])?;
-                return Ok((
-                    StatusCode::CREATED,
-                    Json(json!({"id":db.last_insert_rowid()})),
-                )
-                    .into_response());
+                let id = tx.last_insert_rowid();
+                tx.commit()?;
+                return Ok((StatusCode::CREATED, Json(json!({"id":id}))).into_response());
             }
             ("DELETE", ["api", "maintenance", key])
             | ("PUT", ["api", "maintenance", key, "mail"]) => {
@@ -895,8 +883,8 @@ impl Core {
                     suppress_mail: bool,
                     version: Option<i64>,
                 }
-                let id: i64 = key.parse().map_err(|_| bad())?;
                 let mail: Option<Mail> = if method == "PUT" {
+                    ensure!(scope.netwatch(), mail_forbidden());
                     Some(parse(&data)?)
                 } else {
                     None
@@ -910,30 +898,41 @@ impl Core {
                         .map_err(|_| bad())?
                 };
                 ensure!(version.is_none_or(|v| v >= 0), bad());
-                let (prev,muted): (i64,bool) = db
+                let absent = || fail(404, "Окно работ не найдено");
+                let id = key.parse::<i64>().map_err(|e| match e.kind() {
+                    std::num::IntErrorKind::PosOverflow | std::num::IntErrorKind::NegOverflow => {
+                        absent()
+                    }
+                    _ => bad(),
+                })?;
+                ensure!(id > 0, absent());
+                let tx = rusqlite::Transaction::new_unchecked(
+                    db,
+                    rusqlite::TransactionBehavior::Immediate,
+                )?;
+                let (prev,muted): (i64,bool) = tx
                     .query_row(
                         "SELECT version,suppress_mail FROM maintenance_windows WHERE map_id=? AND id=?",
                         (map.id, id),
                         |r| Ok((r.get(0)?,r.get(1)?)),
                     )
                     .optional()?
-                    .ok_or_else(missing)?;
+                    .ok_or_else(absent)?;
                 ensure!(
                     version.is_none_or(|v| v == prev),
                     fail(409, "Окно работ изменилось. Обновите список.")
                 );
-                ensure!(
-                    (mail.is_none() && !muted) || scope.netwatch(),
-                    mail_forbidden()
-                );
                 if let Some(m) = mail {
-                    db.execute("UPDATE maintenance_windows SET suppress_mail=?,version=version+1 WHERE map_id=? AND id=?",(m.suppress_mail,map.id,id))?;
+                    tx.execute("UPDATE maintenance_windows SET suppress_mail=?,version=version+1 WHERE map_id=? AND id=?",(m.suppress_mail,map.id,id))?;
+                    tx.commit()?;
                     json!({"suppress_mail":m.suppress_mail})
                 } else {
-                    db.execute(
+                    ensure!(!muted || scope.netwatch(), mail_forbidden());
+                    tx.execute(
                         "DELETE FROM maintenance_windows WHERE map_id=? AND id=?",
                         (map.id, id),
                     )?;
+                    tx.commit()?;
                     return Ok(StatusCode::NO_CONTENT.into_response());
                 }
             }

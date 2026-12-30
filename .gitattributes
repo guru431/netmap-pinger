@@ -8,6 +8,8 @@
 *.sql text eol=lf
 Cargo.toml text eol=lf
 Cargo.lock text eol=lf
+# Embedded release inputs must match the Git blobs on Windows and Linux.
+netmap/static/** text=auto eol=lf
 *.ps1 text eol=crlf
 *.cmd text eol=crlf
 *.bat text eol=crlf

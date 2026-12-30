@@ -7,7 +7,7 @@ import subprocess
 
 import pytest
 
-from netmap import enrich, labels, map_backup
+from netmap import comments, enrich, inventory, labels, map_backup
 from netmap.accounts import Accounts
 from netmap.deploy import release
 from netmap.model import Graph, Node, Settings
@@ -75,7 +75,8 @@ def test_native_and_python_single_map_archives_round_trip(command, databases, tm
         assert json.loads(command("map-backup", "verify", "--input", path)) == expected
 
     first = map_backup.restore_backup(dest, rust, "dest")
-    restore = ("map-backup", "restore", "--db", dest, "--input", python, "--owner", "dest")
+    # Accept the Python command's --db position as well as export's existing Rust order.
+    restore = ("map-backup", "--db", dest, "restore", "--input", python, "--owner", "dest")
     with writer_lock(dest):
         command(*restore, fail=True)
     guard = tmp_path / "destination.sqlite.deploying"
@@ -198,13 +199,13 @@ def test_native_enrichment_and_dry_run_match_python(command, tmp_path):
     config = ("*** Targets ***\nprobe=FPing6\n+ LAN\n++ v6\nhost=2001:db8::1\n"
               "+ WAN\nprobe=FPing\n++ router\nhost=192.0.2.4\n++ conflict\nhost=2001:db8::1\n"
               "*** Alerts ***\nhost=192.0.2.5\n")
-    source, inventory, output, report, records, targets = [
+    source, registry, output, report, records, targets = [
         tmp_path / name for name in ("map.json", "network.yaml", "out.json", "report.json", "dns.json", "Targets")]
     source.write_text(graph.model_dump_json(), encoding="utf-8-sig")
-    inventory.write_text(json.dumps(network, ensure_ascii=False), encoding="utf-8")
+    registry.write_text(json.dumps(network, ensure_ascii=False), encoding="utf-8")
     records.write_text(json.dumps(dns), encoding="utf-8")
     targets.write_text(config, encoding="utf-8")
-    args = ("enrich", "--map", source, "--network", inventory, "--dns", records, "--smokeping-targets", targets)
+    args = ("enrich", "--map", source, "--network", registry, "--dns", records, "--smokeping-targets", targets)
     expected, details = enrich.prepare(graph, network, ["inventory", "labels", "comments"], dns,
                                        labels.smokeping_targets(config))
     assert json.loads(command(*args, "--dry-run")) == details
@@ -219,6 +220,17 @@ def test_native_enrichment_and_dry_run_match_python(command, tmp_path):
     command(*args, "--output", output, "--report", output, fail=True)
     assert (output.read_bytes(), report.read_bytes()) == before
     assert Graph.model_validate_json(source.read_text(encoding="utf-8-sig")) == graph
+
+    for step, options, (updated, partial) in [
+        ("inventory", ("--dns", records), inventory.enrich(graph, network, dns)),
+        ("labels", ("--smokeping-targets", targets), labels.annotate(graph, network, labels.smokeping_targets(config))),
+        ("comments", (), comments.annotate(graph, network)),
+    ]:
+        single = (step, "--map", source, "--network", registry, *options)
+        assert json.loads(command(*single, "--dry-run")) == partial
+        command(*single, "--output", output, "--report", report)
+        assert json.loads(report.read_bytes()) == partial
+        assert Graph.model_validate_json(output.read_bytes()) == updated
 
 
 def test_yaml_and_selected_steps_keep_ambiguous_sites_for_review(command, tmp_path):

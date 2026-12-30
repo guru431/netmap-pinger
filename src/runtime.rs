@@ -32,12 +32,19 @@ pub struct Runtime {
 impl Runtime {
     pub fn now(&mut self, t: f64) -> f64 {
         self.monitor.clock_error = t < self.wall_high;
-        self.wall_high = self.wall_high.max(t);
+        if self.monitor.clock_error {
+            self.observed = self.observed.max(self.wall_high).next_up();
+        } else {
+            self.wall_high = t;
+        }
         t.max(self.observed)
     }
 
-    pub fn tick(&mut self, clock: fn() -> f64) -> f64 {
-        self.observed = self.now(clock()).max(self.observed.next_up());
+    pub fn tick(&mut self, measured_at: f64) -> f64 {
+        // A state request may read a later wall time between the probe and its batch write.
+        // Only earlier observations constrain the timestamp of this measurement.
+        self.observed = measured_at.max(self.observed.next_up());
+        self.wall_high = self.wall_high.max(measured_at);
         self.observed
     }
 }

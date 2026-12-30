@@ -80,11 +80,11 @@ fn inherited_access_and_audit_survive_idempotent_revocations() -> Result<()> {
         write(
             &db,
             &admin,
-            "PUT",
-            path,
+            ("PUT", path),
             data.to_string().as_bytes(),
             "a",
             NOW,
+            |_| None,
         )
     };
     db.execute("INSERT INTO user_groups VALUES(5,'Editors')", [])?;
@@ -143,7 +143,7 @@ fn failed_transfer_rolls_back_ownership_sessions_and_audit() -> Result<()> {
     )?;
     {
         let tx = db.transaction()?;
-        assert!(set_disabled(&tx, &admin, 2, true, Some(3), NOW).is_err());
+        assert!(set_disabled(&tx, &admin, 2, true, Some(3), NOW, |_| None).is_err());
     }
     assert!(
         db.prepare("SELECT 1 FROM sessions WHERE user_id=2")?
@@ -164,9 +164,9 @@ fn failed_transfer_rolls_back_ownership_sessions_and_audit() -> Result<()> {
         listing["maps"][0],
         json!({"id":id,"name":null,"owner":"owner"})
     );
-    archive(&db, &owner, id, true, NOW)?;
+    archive(&db, &owner, id, true, NOW, |_| None)?;
     let tx = db.transaction()?;
-    set_disabled(&tx, &admin, 2, true, Some(3), NOW)?;
+    set_disabled(&tx, &admin, 2, true, Some(3), NOW, |_| None)?;
     tx.commit()?;
     assert!(!db.prepare("SELECT 1 FROM sessions")?.exists([])?);
     assert!(list_maps(&db, &owner)?.is_empty());
@@ -189,12 +189,15 @@ fn pauses_split_history_and_quota_recovery_resumes_collection() -> Result<()> {
         "INSERT INTO probes VALUES (?,'192.0.2.7','down',100,NULL,'')",
         [id],
     )?;
-    archive(&db, &owner, id, true, 110.)?;
+    // The local clock has moved backwards, but this map already observed a slow round.
+    archive(&db, &owner, id, true, 80., |mid| {
+        (mid == id).then_some((170., 90.))
+    })?;
     assert!(
         !db.prepare("SELECT 1 FROM probes WHERE map_id=?")?
             .exists([id])?
     );
-    archive(&db, &owner, id, false, 500.)?;
+    archive(&db, &owner, id, false, 500., |_| None)?;
     let entries = rows(
         &db,
         "SELECT status,started_at,ended_at FROM history ORDER BY id",
@@ -203,18 +206,18 @@ fn pauses_split_history_and_quota_recovery_resumes_collection() -> Result<()> {
     assert_eq!(
         entries,
         json!([
-            {"status":"down","started_at":100.,"ended_at":110.},
-            {"status":"paused","started_at":110.,"ended_at":500.},
+            {"status":"down","started_at":100.,"ended_at":170.},
+            {"status":"paused","started_at":170.,"ended_at":500.},
             {"status":"unknown","started_at":500.,"ended_at":null}
         ])
         .as_array()
         .unwrap()
         .as_slice()
     );
-    set_disabled(&db, &admin, 2, true, None, NOW)?;
+    set_disabled(&db, &admin, 2, true, None, NOW, |_| None)?;
     assert_eq!(paused_maps(&db)?[&id], "owner");
     db.execute("UPDATE personal_usage SET targets=501 WHERE map_id=?", [id])?;
-    set_disabled(&db, &admin, 2, true, Some(3), NOW + 1.)?;
+    set_disabled(&db, &admin, 2, true, Some(3), NOW + 1., |_| None)?;
     assert_eq!(paused_maps(&db)?[&id], "quota");
     assert!(monitor_maps(&db)?.is_empty());
     accounts::saved(map, &graph, NOW + 2., 45.)?;

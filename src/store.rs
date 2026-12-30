@@ -4,7 +4,11 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use rusqlite::{
-    Connection, OptionalExtension, Params, functions::FunctionFlags, params, types::ValueRef,
+    Connection, OpenFlags, OptionalExtension, Params,
+    backup::{Backup, StepResult},
+    functions::FunctionFlags,
+    params,
+    types::ValueRef,
 };
 use serde_json::{Value, json};
 use std::{
@@ -13,6 +17,9 @@ use std::{
     path::Path,
 };
 use unicode_casefold::UnicodeCaseFold;
+
+#[cfg(test)]
+mod tests;
 
 pub struct Store {
     pub db: Connection,
@@ -32,6 +39,17 @@ pub fn private_file(path: &Path) -> Result<File> {
         options.mode(0o600);
     }
     Ok(options.write(true).create_new(true).open(path)?)
+}
+
+fn data_directory(path: &Path) -> Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.recursive(true).create(path)?;
+    Ok(())
 }
 
 pub fn has_table(db: &Connection, name: &str) -> Result<bool> {
@@ -57,7 +75,6 @@ pub(crate) fn writer_lock(path: &Path) -> Result<File> {
 
 impl Store {
     pub fn open(path: &Path) -> Result<Self> {
-        let mut lock = None;
         if path != Path::new(":memory:") {
             let mut guard = path.as_os_str().to_owned();
             guard.push(".deploying");
@@ -65,8 +82,17 @@ impl Store {
                 !Path::new(&guard).try_exists()?,
                 "Идёт проверка новой версии"
             );
+        }
+        Self::open_service(path)
+    }
+
+    // The socket-activated service starts while a release is being checked.
+    // Its HTTP boundary and workers still enforce the deployment guard.
+    pub fn open_service(path: &Path) -> Result<Self> {
+        let mut lock = None;
+        if path != Path::new(":memory:") {
             if let Some(dir) = path.parent() {
-                fs::create_dir_all(dir)?
+                data_directory(dir)?;
             }
             if !path.try_exists()? {
                 private_file(path)?;
@@ -86,6 +112,34 @@ impl Store {
         };
         store.optimize(crate::wall())?;
         Ok(store)
+    }
+
+    /// Pin the authorized revision before releasing the writer mutex. A private
+    /// in-memory database has no WAL reader, so give the report its own copy.
+    pub fn report_reader(&self, id: i64, revision: i64) -> Result<Connection> {
+        let reader = if let Some(path) = self.db.path().filter(|s| !s.is_empty()) {
+            Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?
+        } else {
+            let mut reader = Connection::open_in_memory()?;
+            ensure!(
+                matches!(
+                    Backup::new(&self.db, &mut reader)?.step(-1)?,
+                    StepResult::Done
+                ),
+                "Не удалось создать снимок базы для отчёта"
+            );
+            reader
+        };
+        reader.pragma_update(None, "trusted_schema", false)?;
+        reader.pragma_update(None, "query_only", true)?;
+        Self::register(&reader)?;
+        reader.execute_batch("BEGIN")?;
+        let current: i64 =
+            reader.query_row("SELECT revision FROM topology WHERE id=?", [id], |r| {
+                r.get(0)
+            })?;
+        ensure!(current == revision, conflict());
+        Ok(reader)
     }
 
     pub fn file_size(&self, suffix: &str) -> u64 {
@@ -117,13 +171,25 @@ impl Store {
     }
 
     pub fn register(db: &Connection) -> Result<()> {
+        let flags = FunctionFlags::SQLITE_DETERMINISTIC | FunctionFlags::SQLITE_UTF8;
+        db.create_scalar_function("casefold", 1, flags, |ctx| {
+            Ok(casefold(&ctx.get::<String>(0)?))
+        })?;
         db.create_scalar_function(
-            "casefold",
-            1,
-            FunctionFlags::SQLITE_DETERMINISTIC | FunctionFlags::SQLITE_UTF8,
-            |ctx| Ok(casefold(&ctx.get::<String>(0)?)),
+            "merge_rtt_histograms",
+            2,
+            flags,
+            crate::statistics::merge_histograms,
         )?;
         Ok(())
+    }
+}
+
+impl Drop for Store {
+    fn drop(&mut self) {
+        if self.db.is_autocommit() {
+            let _ = self.db.execute_batch("PRAGMA optimize");
+        }
     }
 }
 
@@ -133,7 +199,7 @@ pub fn publish(dest: &Path, write: impl FnOnce(&Path) -> Result<()>) -> Result<(
         .parent()
         .filter(|d| !d.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    fs::create_dir_all(parent)?;
+    data_directory(parent)?;
     ensure!(!dest.try_exists()?, "Файл уже существует");
     let dir = tempfile::tempdir_in(parent)?;
     let staged = dir.path().join("map");
@@ -144,11 +210,16 @@ pub fn publish(dest: &Path, write: impl FnOnce(&Path) -> Result<()>) -> Result<(
 
 pub fn backup(source: &Path, dest: &Path) -> Result<()> {
     let db = Connection::open_with_flags(source, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    db.pragma_update(None, "trusted_schema", false)?;
+    db.busy_timeout(std::time::Duration::from_secs(10))?;
     ensure!(has_table(&db, "topology")?, "Нет таблицы карт Netmap");
     publish(dest, |staged| {
         private_file(staged)?;
         db.backup("main", staged, None)?;
-        let copy = Connection::open_with_flags(staged, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let copy = Connection::open_with_flags(staged, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        copy.pragma_update(None, "trusted_schema", false)?;
+        let mode: String = copy.query_row("PRAGMA journal_mode=DELETE", [], |row| row.get(0))?;
+        ensure!(mode == "delete", "SQLite backup still uses a journal");
         ensure!(
             copy.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0))? == "ok"
                 && !copy.prepare("PRAGMA foreign_key_check")?.exists([])?,
@@ -411,9 +482,16 @@ impl Map<'_> {
     ) -> Result<()> {
         let db = self.db;
         let id = self.id;
-        let tx = db.unchecked_transaction()?;
-        if new.revision != old.revision + 1
-            || tx.execute(
+        // A caller importing several related records owns its transaction.
+        // Direct edits reserve the writer before changing the topology.
+        let owned = db
+            .is_autocommit()
+            .then(|| {
+                rusqlite::Transaction::new_unchecked(db, rusqlite::TransactionBehavior::Immediate)
+            })
+            .transpose()?;
+        if old.revision.checked_add(1) != Some(new.revision)
+            || db.execute(
                 "UPDATE topology SET revision=?,body=? WHERE id=? AND revision=?",
                 (new.revision, serde_json::to_string(new)?, id, old.revision),
             )? != 1
@@ -421,20 +499,20 @@ impl Map<'_> {
             return Err(conflict());
         }
         if snapshot {
-            tx.execute(
+            db.execute(
                 "INSERT INTO topology_backups(map_id,revision,created_at,body) VALUES(?,?,?,?)",
                 (id, old.revision, now, serde_json::to_string(old)?),
             )?;
-            tx.execute("DELETE FROM topology_backups WHERE map_id=?1 AND id NOT IN (SELECT id FROM topology_backups WHERE map_id=?1 ORDER BY id DESC LIMIT 5)",[id])?;
+            db.execute("DELETE FROM topology_backups WHERE map_id=?1 AND id NOT IN (SELECT id FROM topology_backups WHERE map_id=?1 ORDER BY id DESC LIMIT 5)",[id])?;
         }
         self.transition(old, new, now, gap, true)?;
         if new.settings.interval != old.settings.interval {
-            tx.execute(
+            db.execute(
                 "DELETE FROM probes WHERE map_id=? AND checked_at<?",
                 (id, now - gap),
             )?;
             if id == 1 {
-                tx.execute(
+                db.execute(
                     "DELETE FROM netwatch_outages WHERE announced=0 AND last_down_at<?",
                     [now - gap],
                 )?;
@@ -443,23 +521,21 @@ impl Map<'_> {
         let a = old.bindings(true);
         let b = new.bindings(true);
         for &(node, target) in a.difference(&b) {
-            tx.execute(
+            db.prepare_cached(
                 "DELETE FROM probe_memberships WHERE map_id=? AND node_id=? AND target=?",
-                (id, node, target),
-            )?;
+            )?
+            .execute((id, node, target))?;
         }
         for &(node, target) in b.difference(&a) {
-            tx.execute(
-                "INSERT INTO probe_memberships VALUES(?,?,?,?,NULL)",
-                (id, node, target, new.revision),
-            )?;
+            db.prepare_cached("INSERT INTO probe_memberships VALUES(?,?,?,?,NULL)")?
+                .execute((id, node, target, new.revision))?;
         }
-        for target in old.targets().difference(&new.targets()) {
-            tx.execute(
-                "DELETE FROM probes WHERE map_id=? AND target=?",
-                (id, *target),
-            )?;
-        }
+        // Include probes inherited from older maps, even if the previous
+        // topology no longer mentions them. One parameter covers all targets.
+        db.execute(
+            "DELETE FROM probes WHERE map_id=? AND target NOT IN (SELECT value FROM json_each(?))",
+            (id, serde_json::to_string(&new.targets())?),
+        )?;
         if id != 1 && has_table(db, "personal_usage")? {
             crate::accounts::saved(self, new, now, gap)?;
         }
@@ -476,7 +552,9 @@ impl Map<'_> {
                 },
             )?;
         }
-        tx.commit()?;
+        if let Some(tx) = owned {
+            tx.commit()?;
+        }
         Ok(())
     }
 }
