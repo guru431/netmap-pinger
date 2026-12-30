@@ -1,19 +1,24 @@
 """Run against the compiled Rust binary, never the configured service or database."""
 import base64
 from contextlib import closing, contextmanager
+from http.client import HTTPConnection
+from http.cookies import SimpleCookie
 import json
 import os
 from pathlib import Path
 import socket
 import sqlite3
 import subprocess
+import sys
 from threading import Thread
 from urllib.error import HTTPError
 from urllib.request import build_opener, ProxyHandler, Request
 
 import pytest
+from fastapi.testclient import TestClient
 
-from netmap.accounts import Accounts
+from netmap.accounts import Accounts, hash_password
+from netmap.app import create_app
 from netmap.export_friendly import DiagramLayout, export_friendly
 from netmap.import_friendly import convert
 from netmap.model import Graph, replacement_preview
@@ -64,6 +69,7 @@ def serve(binary, database, *, monitor=False, env=ENV):
                     response = exc
                 with response:
                     raw = response.read()
+                    call.headers = response.headers
                     assert response.status == status, (path, response.status, raw[:200])
                     return json.loads(raw) if response.headers.get_content_type() == "application/json" else raw
 
@@ -131,7 +137,7 @@ def test_native_database_round_trip_and_guards(binary, tmp_path):
         assert copy.conn.execute("SELECT COUNT(*) FROM probe_statistics").fetchone()[0] == 3
 
 
-def test_restricted_monitor_and_account_refusal(binary, tmp_path):
+def test_restricted_monitor_and_automatic_account_mode(binary, tmp_path):
     db = tmp_path / "policy.sqlite"
     with closing(Store(db, clock=lambda: 1200)) as store:
         store.save(Graph.model_validate(SAMPLE))
@@ -152,8 +158,273 @@ def test_restricted_monitor_and_account_refusal(binary, tmp_path):
     with closing(Store(db, clock=lambda: 1300)) as store:
         assert store.results()["192.0.2.1"]["status"] == "error"
         Accounts(store.conn).create_initial_admin("fixture", "disabled-fixture")
-    result = subprocess.run([binary, "--db", db, "--port", "0"], env=ENV, capture_output=True, timeout=5)
-    assert result.returncode != 0 and not result.stdout
+    with serve(binary, db) as request:
+        request("api/state", status=401)
+        request("api/export", status=401)
+        request("api/map", {}, "PUT", status=401)
+        assert "targets" not in request("api/health", status=503)
+
+
+def managed_database(db):
+    with closing(Store(db, clock=lambda: 1200)) as store:
+        accounts = Accounts(store.conn)
+        digest = hash_password(b"fixture-only-secret", salt=bytes(16), rounds=1000)
+        accounts.create_initial_admin("admin", digest)
+        member_id = accounts.create_user("member", digest)
+        # Python sessions must remain valid in Rust, without relying on the machine clock.
+        admin, member = [
+            {"Cookie": "netmap_session=" + accounts.start_session(accounts.user(name), 4102444800)}
+            for name in ("admin", "member")
+        ]
+    return admin, member, member_id
+
+
+def test_native_http_surface_against_fastapi(binary, tmp_path, monkeypatch):
+    """Compare every declared method/path, including rejected writes to existing resources."""
+    watch = tmp_path / "watch.json"
+    watch.write_text("[]", encoding="utf-8")
+    config = {"NETMAP_METRICS": "1", "NETMAP_WATCH_INDEX": str(watch)}
+    for key in list(os.environ):
+        if key.startswith("NETMAP_"):
+            monkeypatch.delenv(key)
+    for key, value in config.items():
+        monkeypatch.setenv(key, value)
+
+    def prepare(db):
+        headers, _, _ = managed_database(db)
+        with closing(Store(db, clock=lambda: 1200)) as store:
+            accounts = Accounts(store.conn)
+            actor = accounts.user("admin")
+            private = accounts.create_map("Archived", actor["id"])
+            accounts.set_archived(actor, private, True, observed_at=1200)
+            store.save(Graph.model_validate(SAMPLE), snapshot=True)
+            with store.conn:
+                store.conn.execute("""INSERT INTO maintenance_windows
+                    (map_id,site,since,until,reason,suppress_mail) VALUES (1,'Lab',100,110,'Test',0)""")
+        return headers
+
+    py, native = tmp_path / "python.sqlite", tmp_path / "rust.sqlite"
+    reference, rust = prepare(py), prepare(native)
+    app = create_app(py, monitoring=False)
+    query = {"/api/history/sites": "?since=90&until=150", "/api/maintenance": "?since=90&until=150",
+             "/api/history/objects": "?q=lab", "/api/poll": "?map_id=2",
+             "/api/statistics/compare": "?series=test:192.0.2.1&series=test:2001:db8::1"}
+    bodies = {"/api/map/addresses": ["192.0.2.1"], "/api/map/target-check": {"target": "host.invalid"},
+              "/api/netwatch/skip": {"message_id": "missing"}}
+    ids = dict(map_id=1, group_id=1, user_id=2, window_id=1, version_id=1)
+    with TestClient(app, base_url="http://localhost", client=("127.0.0.1", 1)) as client, \
+            serve(binary, native, env=ENV | config) as call:
+        for template, methods in app.openapi()["paths"].items():
+            path = template.format(**ids) + query.get(template, "")
+            signed_in = template not in ("/", "/api/logout", "/api/login")
+            for method in methods:
+                data = bodies.get(template, {}) if method in ("post", "put") else None
+                headers = {"X-Netmap-Request": "1", **(reference if signed_in else {})}
+                response = client.request(method, path, headers=headers, json=data)
+                if template == "/api/health":
+                    assert response.status_code == 503  # No collector in either fixture.
+                else:
+                    assert response.status_code < 500, (method, path)
+                assert response.status_code != 404 or template == "/api/password", (method, path)
+                call(path.lstrip("/"), data, method.upper(), response.status_code, **(rust if signed_in else {}))
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="systemd Unix listener")
+def test_systemd_socket_https_origin_cookie_and_shutdown(binary, tmp_path):
+    database = tmp_path / "synthetic.sqlite"
+    managed_database(database)
+    endpoint = str(tmp_path / "site.sock")
+    host = "netmap.example.invalid"
+    env = dict(ENV, NETMAP_HOSTS=host, NETMAP_ACCOUNTS="1", NETMAP_METRICS="1")
+    # Pass a Unix listener in exactly the slot that systemd hands to the service.
+    bootstrap = """
+import os, sys
+os.dup2(int(sys.argv[1]), 3)
+os.set_inheritable(3, True)
+os.environ.update(LISTEN_PID=str(os.getpid()), LISTEN_FDS="1")
+os.execv(sys.argv[2], sys.argv[2:])
+"""
+    with socket.socket(socket.AF_UNIX) as listener:
+        listener.bind(endpoint)
+        listener.listen()
+        fd = listener.fileno()
+        args = [sys.executable, "-c", bootstrap, str(fd), binary, "--db", database, "--fd", "3",
+                "--root-path", "/netmap", "--no-monitor"]
+        with subprocess.Popen(args, pass_fds=(fd,), env=env, cwd=tmp_path) as service:
+            def request(path, status, headers, body=None):
+                with closing(HTTPConnection(host)) as client:
+                    client.sock = socket.socket(socket.AF_UNIX)
+                    client.sock.settimeout(10)
+                    client.sock.connect(endpoint)
+                    client.request("POST" if body else "GET", path, body=body, headers=headers)
+                    with client.getresponse() as result:
+                        data = result.read()
+                        assert result.status == status, (path, result.status, data[:200])
+                        return result.headers, data
+            try:
+                request("/api/health", 503, {})
+                request("/api/state", 403, {})
+                proxy = {"X-Forwarded-Proto": "https", "X-Forwarded-For": "192.0.2.2",
+                         "X-Forwarded-Prefix": "/forged", "X-Netmap-Request": "1", "Origin": "https://" + host,
+                         "Content-Type": "application/json"}
+                request("/api/metrics", 403, proxy)
+                login = json.dumps({"username": "admin", "password": "fixture-only-secret"})
+                request("/api/login", 403, {**proxy, "Origin": "http://" + host}, login)
+                headers, _ = request("/api/login", 200, proxy, login)
+                cookie = SimpleCookie(headers["Set-Cookie"])["__Secure-netmap_session"]
+                assert cookie["secure"] and cookie["httponly"] and cookie["path"] == "/netmap/"
+                _, data = request("/api/state", 200, {**proxy, "Cookie": cookie.key + "=" + cookie.value})
+                assert json.loads(data)["account"]["admin"]
+            finally:
+                service.terminate()
+                service.wait(timeout=10)
+            assert service.returncode == 0
+
+
+def test_shared_and_personal_map_access_isolation(binary, tmp_path):
+    db = tmp_path / "managed.sqlite"
+    admin, member, uid = managed_database(db)
+    index = tmp_path / "watch.json"
+    index.write_text('{"reports": []}', encoding="utf-8")
+    with serve(binary, db, env=dict(ENV, NETMAP_WATCH_INDEX=str(index))) as call:
+        assert call("api/state", **member)["graph"] is None
+        assert call("api/state", **admin)["watch_navigation"]
+        call("api/watch", status=401)
+        call("api/admin/directory", status=403, **member)
+        call("api/map", dict(SAMPLE, settings={"netwatch_recipient": "fixture@example.invalid"}), "PUT", **admin)
+        group = call("api/admin/groups", {"name": "Viewers"}, status=201, **admin)["id"]
+        call(f"api/admin/groups/{group}/members/{uid}", {"member": True}, "PUT", **admin)
+        grant = "api/admin/maps/1/access"
+        call(grant, {"kind": "group", "principal_id": group, "access": "view"}, "PUT", **admin)
+        state = call("api/state", **member)
+        assert state["map_id"] == 1 and state["access"] == "view"
+        assert call("api/watch", **member) == {"reports": []}
+        assert call("api/export", **member)["settings"]["netwatch_recipient"] == ""
+        assert call("api/operations", **member)["storage"] is None
+        call("api/map", {}, "PUT", 403, **member)
+        call("api/map/versions", status=403, **member)
+        call("api/diagnostics", {}, status=403, **member)
+        call("api/netwatch/test", {}, status=403, **member)
+        call(grant, {"kind": "user", "principal_id": uid, "access": "edit"}, "PUT", **admin)
+        graph = state["graph"]
+        graph["settings"]["netwatch_recipient"] = "ignored@example.invalid"
+        graph["nodes"][0]["netwatch"] = False
+        saved = call("api/map", graph, "PUT", **member)
+        assert saved["settings"]["netwatch_recipient"] == "" and saved["nodes"][0]["netwatch"]
+        assert call("api/export", **admin)["settings"]["netwatch_recipient"] == "fixture@example.invalid"
+        window = {"site": "Lab", "reason": "Synthetic", "since": 1000, "until": 1200, "suppress_mail": True}
+        call("api/maintenance", window, status=403, **member)
+        wid = call("api/maintenance", window, status=201, **admin)["id"]
+        call(f"api/maintenance/{wid}", method="DELETE", status=403, **member)
+        result = call(grant, {"kind": "user", "principal_id": uid, "access": None}, "PUT", **admin)
+        assert result["effective_access"] == "view"
+
+        mid = call("api/maps", {"name": "Private"}, status=201, **member)["id"]
+        for path in ("state", "export", "statistics", "history", "map/versions", "watch", "maintenance"):
+            call(f"api/{path}?map_id={mid}", status=404, **admin)
+        call(f"api/watch?map_id={mid}", status=404, **member)
+        assert call(f"api/state?map_id={mid}", **member)["probe_blocked"]
+        preview = call(f"api/map/preview?map_id={mid}", SAMPLE, **member)
+        assert preview["quota"]["map_targets"] == 3
+        saved = call(f"api/map?map_id={mid}&import_revision=0", SAMPLE, "PUT", **member)
+        assert not any(n["netwatch"] for n in saved["nodes"])
+        assert call(f"api/map/versions?map_id={mid}", **member)["versions"][0]["name"] == "Private"
+        assert call("api/maps", **member)["quota"]["targets"] == 3
+        policy = f"api/admin/maps/{mid}/probe-policy"
+        call(policy, {"revision": 0, "networks": None}, "PUT", 409, **admin, **{"X-Netmap-Generation": "old"})
+        applied = call(policy, {"revision": 0, "networks": None}, "PUT", **admin)
+        call(policy, {"revision": 0, "networks": []}, "PUT", 409, **admin)
+        check = f"api/map/target-check?map_id={mid}"
+        for target in ("::1", "::ffff:127.0.0.1", "169.254.1.1", "ff02::1", "0.0.0.0"):
+            assert call(check, {"target": target}, **member)["status"] == "denied"
+        assert call(check, {"target": "192.0.2.1"}, **member)["status"] == "allowed"
+        call(policy, {"revision": applied["revision"], "networks": ["127.0.0.0/8"]}, "PUT", **admin)
+        assert call(check, {"target": "::ffff:127.0.0.1"}, **member)["status"] == "allowed"
+        assert call(check, {"target": "192.0.2.1"}, **member)["status"] == "denied"
+        call(f"api/maps/{mid}/archive", {"archived": True}, "PUT", **member)
+        assert call(f"api/state?map_id={mid}", **member)["monitoring_paused"] == "archived"
+        assert call("api/maps", **member)["quota"]["targets"] == 0
+        call(check, {"target": "127.0.0.1"}, status=409, **member)
+        call(f"api/maps/{mid}/archive", {"archived": False}, "PUT", **member)
+        audit = call(f"api/admin/audit?map_id={mid}&action=import", **admin)["entries"]
+        assert len(audit) == 1 and audit[0]["actor"] == "member" and audit[0]["to_revision"] == 1
+        call(f"api/admin/users/{uid}/state", {"disabled": True, "transfer_to": 1}, "PUT", **admin)
+        call("api/state", status=401, **member)
+        assert call(f"api/state?map_id={mid}", **admin)["personal"]
+    with closing(Store(db, clock=lambda: 1500)) as store:
+        accounts = Accounts(store.conn)
+        assert store.for_map(mid).graph().revision == 1
+        assert accounts.quota(1)["targets"] == 3
+        assert accounts.user("member")["disabled"]
+
+
+def test_independent_collectors_and_archiving(binary, tmp_path):
+    db = tmp_path / "collectors.sqlite"
+    admin, member, _ = managed_database(db)
+    with serve(binary, db, monitor=True) as call:
+        personal = call("api/maps", {"name": "Personal"}, status=201, **member)["id"]
+        shared = call("api/maps", {"name": "Shared", "personal": False}, status=201, **admin)["id"]
+        call(f"api/admin/maps/{shared}/probe-policy", {"revision": 0, "networks": []}, "PUT", **admin)
+        for mid, headers in ((personal, member), (shared, admin)):
+            # Both maps use the same node ID and DNS name. An empty policy blocks DNS and ICMP.
+            host = {"id": "test", "name": f"Node {mid}", "addresses": ["host.invalid"], "x": 0, "y": 0}
+            call(f"api/map?map_id={mid}", {"nodes": [host]}, "PUT", **headers)
+            for _ in range(60):
+                state = call(f"api/state?map_id={mid}", **headers)
+                if state["nodes"]["test"]["status"] == "error":
+                    break
+            assert state["nodes"]["test"]["status"] == "error"
+            assert call(f"api/statistics?map_id={mid}", **headers)["items"][0]["summary"]["errors"] > 0
+            names = call(f"api/history/objects?map_id={mid}&q=host", **headers)["items"]
+            assert {item["node_name"] for item in names} == {host["name"]}
+            download = f"api/history?map_id={mid}&download=True"
+            call(download, status=403, **headers, **{"Sec-Fetch-Site": "cross-site"})
+            history = call(download, **headers)
+            assert {item["node_name"] for item in history["items"]} == {host["name"]}
+            assert "netmap-history.json" in call.headers["Content-Disposition"]
+            call(download + "&since=5&until=4", status=400, **headers)
+        assert call("api/statistics?map_id=1", **admin)["items"] == []
+        call(f"api/maps/{personal}/archive", {"archived": True}, "PUT", **member)
+        assert call(f"api/state?map_id={personal}", **member)["counts"]["paused"] == 1
+        call(f"api/poll?map_id={personal}", {}, status=409, **member)
+        assert call(f"api/poll?map_id={shared}", {}, **admin)["scheduled"]
+        assert call("api/operations", **member)["maps"][0]["collector"]["paused_reason"] == "archived"
+
+
+def test_native_policy_defaults_quota_and_rollback(binary, tmp_path):
+    db = tmp_path / "policy-defaults.sqlite"
+    admin, member, _ = managed_database(db)
+    with serve(binary, db, env=dict(ENV, NETMAP_METRICS="1")) as call:
+        assert b"# TYPE netmap_nodes gauge" in call("api/metrics")
+        initial = call("api/admin/personal-probe-policy", **admin)
+        assert initial["networks"] == []
+        defaults = {"revision": initial["revision"], "networks": ["192.0.2.0/24", "192.0.2.0/24"]}
+        policy = call("api/admin/personal-probe-policy", defaults, "PUT", **admin)
+        assert policy["networks"] == ["192.0.2.0/24"]
+        private = call("api/maps", {"name": "Hidden"}, status=201, **member)["id"]
+        implicit = call("api/state", **member)
+        assert implicit["map_id"] == private and implicit["probe_restricted"] and not implicit["probe_blocked"]
+        listing = call("api/admin/probe-maps?after=1", **admin)["maps"]
+        assert listing == [{"id": private, "owner": "member", "name": None}]
+        call(f"api/admin/maps/{private}/probe-policy/preview", defaults, status=404, **admin)
+        quota = call("api/maps", **member)["quota"]
+        host = {"id": "test", "name": "Device", "x": 1, "y": 2, "addresses": ["198.51.100.1"]}
+        call("api/map", {"nodes": [host]}, "PUT", 422, **member)
+        host["addresses"] = [f"test{i}.invalid" for i in range(quota["target_limit"] + 1)]
+        preview = call("api/map/preview", {"nodes": [host]}, **member)
+        assert preview["quota"]["blocked"]
+        err = call("api/map?import_revision=0", {"nodes": [host]}, "PUT", 409, **member)
+        assert err["detail"]["params"] == [quota["target_limit"]]
+        assert call("api/map/versions", **member) == {"versions": []}
+        assert call("api/export", **member)["revision"] == 0
+        assert call("api/maps", **member)["quota"]["targets"] == 0
+        assert not call(f"api/admin/audit?map_id={private}&action=import", **admin)["entries"]
+        # A permitted numeric target and an unresolved name produce separate preview totals.
+        host["addresses"] = ["192.0.2.1", "test.invalid"]
+        call("api/map", {"nodes": [host]}, "PUT", **admin)
+        result = call("api/admin/maps/1/probe-policy/preview", {"revision": 0, "networks": []}, **admin)
+        assert result["dns"] == 1 and result["disabled"] == result["denied"] == 1
+        assert call("api/admin/maps/1/probe-policy", **admin)["networks"] is None
 
 
 def test_friendly_bundle_is_interoperable_and_never_overwrites(binary, tmp_path):
@@ -208,7 +479,8 @@ def test_netwatch_local_smtp_fixture(binary, tmp_path):
 
     def smtp(server):
         client, _ = server.accept()
-        client.settimeout(5)
+        client.settimeout(10)
+        accepted = 0
         with client, client.makefile("rb") as stream:
             client.sendall(b"220 fixture.invalid ESMTP\r\n")
             while line := stream.readline():
@@ -220,7 +492,10 @@ def test_netwatch_local_smtp_fixture(binary, tmp_path):
                     client.sendall(b"354 Ready\r\n")
                     while (chunk := stream.readline()) not in (b".\r\n", b""):
                         received.append(chunk)
+                    accepted += 1
                 client.sendall(b"250 OK\r\n")
+                if accepted == 2:
+                    return
 
     db = tmp_path / "mail.sqlite"
     with closing(Store(db, clock=lambda: 1200)) as store:
@@ -236,6 +511,9 @@ def test_netwatch_local_smtp_fixture(binary, tmp_path):
         with serve(binary, db, monitor=True, env=env) as request:
             request("api/netwatch/test?revision=0", {}, status=409)
             assert request("api/netwatch/test?revision=1", {}) == {"sent": True, "recipient": "recipient@example.invalid"}
+            # The second delivery reuses the same connection. No second accept() is available.
+            assert request("api/netwatch/test", {}) == {"sent": True}
         worker.join(timeout=5)
+        assert not worker.is_alive()
     assert b"recipient@example.invalid" in b"".join(received)
-    assert b"@netmap.invalid>" in b"".join(received)
+    assert b"".join(received).count(b"@netmap.invalid>") == 2

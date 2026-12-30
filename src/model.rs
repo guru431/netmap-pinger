@@ -1,10 +1,69 @@
 use anyhow::{Result, ensure};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     net::IpAddr,
 };
+
+// serde accepts positional arrays for structs, including [] for a struct with
+// defaults. A graph or settings object sent as [] must never clear saved data.
+fn object<'de, D: Deserializer<'de>, T: Deserialize<'de>>(input: D) -> Result<T, D::Error> {
+    struct Object<T>(std::marker::PhantomData<T>);
+    impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for Object<T> {
+        type Value = T;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("a JSON object")
+        }
+        fn visit_map<M: serde::de::MapAccess<'de>>(self, map: M) -> Result<T, M::Error> {
+            T::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+        }
+    }
+    input.deserialize_map(Object(std::marker::PhantomData))
+}
+
+fn objects<'de, D: Deserializer<'de>, T: Deserialize<'de>>(input: D) -> Result<Vec<T>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(bound(deserialize = "T: Deserialize<'de>"))]
+    struct Entry<T>(#[serde(deserialize_with = "object")] T);
+    Ok(Vec::<Entry<T>>::deserialize(input)?
+        .into_iter()
+        .map(|e| e.0)
+        .collect())
+}
+
+pub fn parse_object<'de, T: Deserialize<'de>>(data: &'de [u8]) -> Result<T> {
+    let mut input = serde_json::Deserializer::from_slice(data);
+    let value = object(&mut input)?;
+    input.end()?;
+    Ok(value)
+}
+
+#[derive(Debug)]
+enum AddressError {
+    Invalid(usize, usize, String),
+    Conflict(String),
+}
+impl std::fmt::Display for AddressError {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        match self {
+            Self::Invalid(_, _, message) => f.write_str(message),
+            Self::Conflict(_) => f.write_str("Конфликт строк адреса"),
+        }
+    }
+}
+impl std::error::Error for AddressError {}
+
+pub fn validation_detail(error: &anyhow::Error) -> Option<Value> {
+    Some(match error.downcast_ref::<AddressError>()? {
+        AddressError::Invalid(node, row, message) => json!([{
+            "loc":["body","nodes",node,"addresses",row],"type":"value_error","msg":message
+        }]),
+        AddressError::Conflict(rows) => json!({
+            "message":"Эти строки адресов обозначают одну цель: {0}", "params":[rows]
+        }),
+    })
+}
 
 pub const MAX_BODY: usize = 16 * 1024 * 1024;
 pub const CHANNELS: [&str; 7] = [
@@ -43,6 +102,10 @@ pub fn address(raw: &str) -> Result<String> {
         }
         return Ok(ip.to_string());
     }
+    ensure!(
+        !s.contains([':', '/', '\\', '@', '[', ']', '?', '#']),
+        message
+    );
     // Keep Python's IDNA 2003 mappings for names already saved by the editor.
     let normalized = s
         .trim_end_matches('.')
@@ -144,7 +207,7 @@ impl Node {
         self.enabled && self.netwatch && !self.allow_offline && !self.addresses.is_empty()
     }
 
-    fn validate(&mut self) -> Result<()> {
+    fn validate(&mut self, node: usize) -> Result<()> {
         check_id(&self.id)?;
         ensure!(
             !self.name.is_empty()
@@ -161,8 +224,8 @@ impl Node {
         ports(&mut self.tcp_ports)?;
         let mut seen = HashMap::new();
         let mut clean = vec![];
-        for raw in &self.addresses {
-            let key = address(raw)?;
+        for (row, raw) in self.addresses.iter().enumerate() {
+            let key = address(raw).map_err(|e| AddressError::Invalid(node, row, e.to_string()))?;
             let comment = self
                 .address_comments
                 .get(raw)
@@ -172,9 +235,13 @@ impl Node {
                 .address_channels
                 .get(raw)
                 .or_else(|| self.address_channels.get(&key));
-            if let Some(old) = seen.insert(key.clone(), (comment, channel)) {
-                ensure!(old == (comment, channel), "Конфликт строк адреса");
+            if let Some(&(first, old)) = seen.get(&key) {
+                ensure!(
+                    old == (comment, channel),
+                    AddressError::Conflict(format!("{first}, {raw}"))
+                );
             } else {
+                seen.insert(key.clone(), (raw, (comment, channel)));
                 clean.push(key)
             }
         }
@@ -185,20 +252,25 @@ impl Node {
             (&mut self.address_channels, true),
         ] {
             let mut out = BTreeMap::new();
-            for (raw, v) in std::mem::take(fields) {
-                let key = address(&raw)?;
-                text(&v, 1000, true)?;
+            for (raw, v) in fields.iter() {
+                let key = address(raw)?;
+                text(v, 1000, true)?;
                 ensure!(
                     !channels || CHANNELS.contains(&v.as_str()),
                     "Неизвестный канал"
                 );
-                let v = v.trim().to_owned();
-                if let Some(old) = out.insert(key, v.clone()) {
-                    ensure!(old == v, "Конфликт строк адреса")
+                let v = v.trim();
+                if let Some(&(first, old)) = out.get(&key) {
+                    ensure!(old == v, AddressError::Conflict(format!("{first}, {raw}")));
+                } else {
+                    out.insert(key, (raw, v));
                 }
             }
-            out.retain(|k, _| seen.contains(k));
-            *fields = out;
+            *fields = out
+                .into_iter()
+                .filter(|(k, _)| seen.contains(k))
+                .map(|(k, (_, v))| (k, v.to_owned()))
+                .collect();
         }
         self.addresses = clean;
         Ok(())
@@ -284,7 +356,7 @@ pub struct Settings {
     pub interval: f64,
     pub timeout: f64,
     pub concurrency: usize,
-    #[serde(skip_serializing_if = "Iperf::is_default")]
+    #[serde(skip_serializing_if = "Iperf::is_default", deserialize_with = "object")]
     pub iperf: Iperf,
     pub netwatch_recipient: String,
     pub netwatch_minutes: u32,
@@ -336,8 +408,11 @@ impl Settings {
 pub struct Graph {
     pub revision: i64,
     pub name: String,
+    #[serde(deserialize_with = "objects")]
     pub nodes: Vec<Node>,
+    #[serde(deserialize_with = "objects")]
     pub edges: Vec<Edge>,
+    #[serde(deserialize_with = "object")]
     pub settings: Settings,
     pub source: String,
     pub import_notes: Vec<String>,
@@ -357,7 +432,75 @@ impl Default for Graph {
 }
 impl Graph {
     pub fn parse(body: &[u8]) -> Result<Self> {
-        let mut g: Self = serde_json::from_slice(body)?;
+        Self::validate(parse_object(body)?)
+    }
+
+    /// Old SQLite rows can contain characters and scoped IPv6 addresses
+    /// rejected by the editor today. Repair only those cases, then validate again.
+    pub fn stored(body: &[u8]) -> Result<Self> {
+        let error = match Self::parse(body) {
+            Ok(graph) => return Ok(graph),
+            Err(error) => error,
+        };
+        fn clean(value: &mut Value, multiline: bool) {
+            if let Value::String(s) = value {
+                let control = |c: char| c < ' ' && !(multiline && matches!(c, '\n' | '\t'));
+                if s.contains(control) {
+                    *s = s.replace(control, " ");
+                }
+            }
+        }
+        fn fields(value: &mut Value) {
+            if let Value::Object(object) = value {
+                for (key, value) in object {
+                    clean(value, key == "notes");
+                }
+            }
+        }
+        let mut data: Value = serde_json::from_slice(body)?;
+        if !data.is_object() {
+            return Err(error);
+        }
+        fields(&mut data);
+        if let Some(settings) = data.get_mut("settings") {
+            fields(settings);
+            if settings["netwatch_minutes"]
+                .as_u64()
+                .is_some_and(|n| n > 525600)
+            {
+                settings["netwatch_minutes"] = json!(525600);
+            }
+        }
+        if let Some(Value::Array(notes)) = data.get_mut("import_notes") {
+            for note in notes {
+                clean(note, false);
+            }
+        }
+        if let Some(Value::Array(edges)) = data.get_mut("edges") {
+            for edge in edges {
+                fields(edge);
+            }
+        }
+        if let Some(Value::Array(nodes)) = data.get_mut("nodes") {
+            for node in nodes {
+                fields(node);
+                if let Some(Value::Array(addresses)) = node.get_mut("addresses") {
+                    addresses.retain(|v| !v.as_str().is_some_and(|s| s.contains('%')));
+                }
+                for field in ["address_comments", "address_channels"] {
+                    if let Some(Value::Object(values)) = node.get_mut(field) {
+                        values.retain(|name, v| {
+                            clean(v, true);
+                            !name.contains('%') || !v.is_string()
+                        });
+                    }
+                }
+            }
+        }
+        Self::validate(serde_json::from_value(data)?)
+    }
+
+    fn validate(mut g: Self) -> Result<Self> {
         ensure!(
             g.revision >= 0 && g.revision < i64::MAX && !g.name.is_empty(),
             "Проверьте название и версию карты"
@@ -369,8 +512,8 @@ impl Graph {
         }
         g.settings.validate()?;
         let mut ids = HashSet::new();
-        for n in &mut g.nodes {
-            n.validate()?;
+        for (index, n) in g.nodes.iter_mut().enumerate() {
+            n.validate(index)?;
             ensure!(
                 ids.insert(n.id.as_str()),
                 "Повторяющийся идентификатор узла"
@@ -511,4 +654,70 @@ pub fn preview(old: &Graph, new: &Graph, effects: Value) -> Value {
     json!({"revision":old.revision,"unchanged":old==new,"nodes":changes(nodes(old),nodes(new)),"edges":changes(edges(old),edges(new)),
         "settings":diff(settings(old),settings(new)),"metadata":diff(metadata(old),metadata(new)),
         "stopped_targets":old.targets().difference(&new.targets()).collect::<Vec<_>>(),"single_point_edges":single,"quota":null,"effects":effects})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stored_legacy_graph_repairs_unsafe_text_and_scoped_addresses_only() -> Result<()> {
+        let legacy = br#"{"nodes":[{"id":"a","name":"A\u0000B","x":0,"y":0,"notes":"A\nB\tC\rD",
+          "addresses":["fe80::1%eth0","192.0.2.1"],
+          "address_comments":{"fe80::1%eth0":"legacy","192.0.2.1":"A\nB\u001fC"},
+          "address_channels":{"fe80::1%eth0":"lan","192.0.2.1":"wan"}}],
+          "edges":[{"id":"e","label":"A\nB","from_id":"a","to_id":"a"}],
+          "settings":{"netwatch_minutes":999999},"import_notes":["A\nB"]}"#;
+        assert!(Graph::parse(legacy).is_err());
+        let graph = Graph::stored(legacy)?;
+        let node = &graph.nodes[0];
+        assert_eq!(node.name, "A B");
+        assert_eq!(node.notes, "A\nB\tC D");
+        assert_eq!(node.addresses, ["192.0.2.1"]);
+        assert_eq!(json!(node.address_comments), json!({"192.0.2.1":"A\nB C"}));
+        assert_eq!(json!(node.address_channels), json!({"192.0.2.1":"wan"}));
+        assert_eq!(graph.edges[0].label, "A B");
+        assert_eq!(graph.settings.netwatch_minutes, 525600);
+        assert_eq!(graph.import_notes, ["A B"]);
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_structures_are_never_empty_maps_or_settings() {
+        for data in [
+            json!([]),
+            json!({"nodes":null}),
+            json!({"nodes":[["a","A",0,0]]}),
+            json!({"edges":[42]}),
+            json!({"settings":[]}),
+            json!({"settings":{"iperf":[]}}),
+            json!({"nodes":[{"id":"a","name":"A","x":0,"y":0,"addresses":[1]}]}),
+            json!({"nodes":[{"id":"a","name":"A","x":0,"y":0,"address_comments":{"fe80::1%eth0":false}}]}),
+            json!({"import_notes":{}}),
+        ] {
+            let body = data.to_string();
+            assert!(Graph::parse(body.as_bytes()).is_err(), "{body}");
+            assert!(Graph::stored(body.as_bytes()).is_err(), "{body}");
+        }
+    }
+
+    #[test]
+    fn address_validation_reports_the_conflicting_rows_or_field_path() {
+        let detail = |data: Value| {
+            validation_detail(&Graph::parse(data.to_string().as_bytes()).unwrap_err()).unwrap()
+        };
+        let mut data = json!({"nodes":[{"id":"a","name":"A","x":0,"y":0,
+            "addresses":["192.0.2.1","https://bad.example:1234"]}]});
+        assert_eq!(
+            detail(data.clone())[0]["loc"],
+            json!(["body", "nodes", 0, "addresses", 1])
+        );
+        data["nodes"][0]["addresses"] = json!(["пример.example", "xn--e1afmkfd.example"]);
+        data["nodes"][0]["address_comments"] =
+            json!({"пример.example":"first","xn--e1afmkfd.example":"second"});
+        assert_eq!(
+            detail(data)["params"],
+            json!(["пример.example, xn--e1afmkfd.example"])
+        );
+    }
 }

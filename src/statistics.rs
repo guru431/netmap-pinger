@@ -8,7 +8,7 @@ use rusqlite::{OptionalExtension, Row, params};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet};
 
-const RETENTION: [(i64, i64); 3] = [(300, 2), (3600, 32), (86400, 367)];
+pub(crate) const RETENTION: [(i64, i64); 3] = [(300, 2), (3600, 32), (86400, 367)];
 type Histogram = BTreeMap<i32, i64>;
 
 #[derive(Default)]
@@ -158,13 +158,14 @@ impl Map<'_> {
         }
         Ok(())
     }
-    pub fn prune_stats(self, ts: f64) -> Result<()> {
+    pub fn prune_stats(self, ts: f64) -> Result<usize> {
+        let mut removed = 0;
         for (step, days) in RETENTION {
-            self.db.execute("DELETE FROM probe_statistics WHERE map_id=?1 AND (target,resolution,bucket) IN
+            removed+=self.db.execute("DELETE FROM probe_statistics WHERE map_id=?1 AND (target,resolution,bucket) IN
                 (SELECT target,resolution,bucket FROM probe_statistics WHERE map_id=?1 AND resolution=?2 AND bucket<?3 ORDER BY bucket LIMIT 2000)",
                 (self.id,step,(ts as i64-days*86400).div_euclid(step)*step))?;
         }
-        Ok(())
+        Ok(removed)
     }
 
     fn series(self, n: &Node, t: &str, since: i64, now: f64, step: i64) -> Result<Value> {
@@ -198,6 +199,7 @@ impl Map<'_> {
         )
     }
     pub fn statistics(self, g: &Graph, q: &Query, now: f64, compare: bool) -> Result<Value> {
+        q.lengths(&[("node_id", 100), ("site", 100), ("target", 253)])?;
         let (duration, step) = match q.get("period").unwrap_or("3h") {
             "3h" => (10800, 300),
             "1d" => (86400, 300),
@@ -218,7 +220,10 @@ impl Map<'_> {
             );
             for binding in series {
                 let (id, t) = binding.split_once(':').ok_or_else(bad)?;
-                ensure!(!t.is_empty(), bad());
+                ensure!(
+                    !t.is_empty() && id.chars().count() <= 100 && t.chars().count() <= 253,
+                    bad()
+                );
                 let n = g
                     .nodes
                     .iter()

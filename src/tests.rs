@@ -8,6 +8,16 @@ use monitor::Sample;
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
+fn flush(c: &mut Core, revision: i64, batch: &mut [(String, Sample)]) -> Result<bool> {
+    let map = Map {
+        db: &c.store.db,
+        id: 1,
+    };
+    c.maps
+        .get_mut(&1)
+        .unwrap()
+        .flush(map, c.clock, revision, batch)
+}
 fn fixture() -> App {
     let path = Path::new(":memory:");
     let app = App::new(
@@ -20,6 +30,46 @@ fn fixture() -> App {
     .unwrap();
     app.core.lock().unwrap().clock = || 1200.;
     app
+}
+#[test]
+fn cli_separates_socket_and_offline_modes() {
+    let proxy = Args::try_parse_from([
+        "netmap-pinger",
+        "--fd",
+        "3",
+        "--root-path",
+        "/netmap",
+        "--db",
+        "test.sqlite",
+    ])
+    .unwrap();
+    assert_eq!(proxy.fd, Some(3));
+    for combination in [
+        ["--fd", "3", "--port", "80"],
+        ["--db", "x", "--root-path", "/site"],
+        ["--db", "x", "--create-admin", "rehearse"],
+    ] {
+        assert!(Args::try_parse_from(std::iter::once("netmap-pinger").chain(combination)).is_err());
+    }
+}
+
+#[test]
+fn policy_change_retires_old_collector_and_clears_its_permissions() -> Result<()> {
+    let app = fixture();
+    let mut c = app.core.lock().unwrap();
+    c.store
+        .db
+        .execute_batch("CREATE TABLE map_probe_policy(map_id,networks);")?;
+    let old = c.maps[&1].lifetime.subscribe();
+    let serial = c.maps[&1].serial;
+    c.store
+        .db
+        .execute("INSERT INTO map_probe_policy VALUES(1,'[]')", [])?;
+    c.sync_maps()?;
+    assert!(old.has_changed().is_err());
+    assert_ne!(serial, c.maps[&1].serial);
+    assert!(c.maps[&1].policy.blocked());
+    Ok(())
 }
 fn graph() -> Value {
     json!({"nodes":[{"id":"a","name":"Маршрутизатор","site":"HQ","addresses":["192.0.2.1","HOST.EXAMPLE."],
@@ -141,14 +191,14 @@ fn atomic_probes_gaps_and_reassignment() -> Result<()> {
     let mut c = app.core.lock().unwrap();
     let mut g = Graph::parse(graph().to_string().as_bytes())?;
     g.revision = 1;
-    c.map().save(&c.graph, &g, 1000., 45., false)?;
-    c.graph = g.clone();
+    c.map(1).save(&c.maps[&1].graph, &g, 1000., 45., false)?;
+    c.maps.get_mut(&1).unwrap().graph = g.clone();
     let t = "192.0.2.1";
     let mut data = [(t.to_owned(), Sample::new("up", Some(24.), "a"))];
     c.store.db.execute_batch(
         "CREATE TRIGGER broken BEFORE INSERT ON history BEGIN SELECT RAISE(ABORT,'failure'); END;",
     )?;
-    assert!(c.flush(1, &mut data).is_err());
+    assert!(flush(&mut c, 1, &mut data).is_err());
     for name in ["probes", "probe_statistics", "history"] {
         assert!(
             !c.store
@@ -158,11 +208,11 @@ fn atomic_probes_gaps_and_reassignment() -> Result<()> {
         );
     }
     c.store.db.execute_batch("DROP TRIGGER broken")?;
-    assert!(c.flush(1, &mut data)?);
+    assert!(flush(&mut c, 1, &mut data)?);
     c.clock = || 1205.;
     data[0].1 = Sample::new("down", None, "");
-    c.flush(1, &mut data)?;
-    let map = c.map();
+    flush(&mut c, 1, &mut data)?;
+    let map = c.map(1);
     let query = Query::parse("node_id=a&target=192.0.2.1&since=1100&until=1300");
     let stats = map.statistics(&g, &query, 1300., false)?;
     assert_eq!(stats["items"][0]["summary"]["loss"], 50.);
@@ -176,13 +226,13 @@ fn atomic_probes_gaps_and_reassignment() -> Result<()> {
     new.nodes[0].id = "b".into();
     new.revision = 2;
     map.save(&g, &new, 1301., 45., false)?;
-    c.graph = new;
-    assert!(!c.flush(1, &mut data)?);
+    c.maps.get_mut(&1).unwrap().graph = new;
+    assert!(!flush(&mut c, 1, &mut data)?);
     assert_eq!(
-        c.state(1302., false, None)?["nodes"]["b"]["addresses"][0]["status"],
+        c.state(1, 1302., false, None, (0, 2))?["nodes"]["b"]["addresses"][0]["status"],
         "unknown"
     );
-    assert_eq!(c.map().boundary("b", t)?, Some(1301.));
+    assert_eq!(c.map(1).boundary("b", t)?, Some(1301.));
     Ok(())
 }
 #[tokio::test]
@@ -191,9 +241,9 @@ async fn policy_fails_closed_before_dns() -> Result<()> {
     {
         let mut c = app.core.lock().unwrap();
         c.store.db.execute_batch("CREATE TABLE map_probe_policy(map_id,networks); INSERT INTO map_probe_policy VALUES(1,'[]');")?;
-        c.policy = Policy::load(c.map())?;
-        assert!(c.policy.blocked());
-        c.graph = Graph::parse(graph().to_string().as_bytes())?;
+        c.maps.get_mut(&1).unwrap().policy = Policy::load(c.map(1))?;
+        assert!(c.maps[&1].policy.blocked());
+        c.maps.get_mut(&1).unwrap().graph = Graph::parse(graph().to_string().as_bytes())?;
     }
     let g = Some(app.generation.as_ref());
     let denied = request(
@@ -210,7 +260,7 @@ async fn policy_fails_closed_before_dns() -> Result<()> {
         "UPDATE map_probe_policy SET networks='[\"192.0.2.0/24\"]'",
         [],
     )?;
-    let policy = Policy::load(c.map())?;
+    let policy = Policy::load(c.map(1))?;
     assert!(policy.permits("::ffff:192.0.2.11".parse()?));
     assert!(!policy.permits("::ffff:127.0.0.1".parse()?));
     Ok(())
@@ -247,29 +297,30 @@ fn shared_address_has_one_series_and_two_histories() -> Result<()> {
     });
     let mut g = Graph::parse(&serde_json::to_vec(&json!({"nodes":nodes}))?)?;
     g.revision = 1;
-    c.map().save(&c.graph, &g, 1000., 45., false)?;
-    c.graph = g;
+    c.map(1).save(&c.maps[&1].graph, &g, 1000., 45., false)?;
+    c.maps.get_mut(&1).unwrap().graph = g;
     let mut data = [("192.0.2.5".into(), Sample::new("down", None, ""))];
-    c.flush(1, &mut data)?;
+    flush(&mut c, 1, &mut data)?;
     c.clock = || 1210.;
     data[0].1 = Sample::new("up", Some(1.0), "");
-    c.flush(1, &mut data)?;
+    flush(&mut c, 1, &mut data)?;
     let q = Query::parse("series=a:192.0.2.5&series=b:192.0.2.5");
-    let result = c.map().statistics(&c.graph, &q, 1220., true)?;
+    let result = c.map(1).statistics(&c.maps[&1].graph, &q, 1220., true)?;
     assert_eq!(result["items"][0]["summary"]["sent"], 2);
     assert_eq!(result["items"][0]["summary"], result["items"][1]["summary"]);
     for id in ["a", "b"] {
         let query = Query::parse(&format!("since=1190&until=1220&node_id={id}&limit=1"));
         let history = c
-            .map()
-            .history(&query, &c.graph, 1220., 45., false, "UTC")?;
+            .map(1)
+            .history(&query, &c.maps[&1].graph, 1220., 45., false, "UTC")?;
         assert_eq!(history["items"][0]["status"], "up");
         let more = Query::parse(&format!(
             "since=1190&until=1220&node_id={id}&cursor={}",
             history["next_cursor"].as_str().unwrap()
         ));
         assert_eq!(
-            c.map().history(&more, &c.graph, 1220., 45., false, "UTC")?["items"][0]["status"],
+            c.map(1)
+                .history(&more, &c.maps[&1].graph, 1220., 45., false, "UTC")?["items"][0]["status"],
             "down"
         );
     }
@@ -280,13 +331,13 @@ fn shared_address_has_one_series_and_two_histories() -> Result<()> {
 fn site_overlap_retention_and_history_details() -> Result<()> {
     let app = fixture();
     let c = app.core.lock().unwrap();
-    let map = c.map();
+    let map = c.map(1);
     let mut g = Graph::parse(graph().to_string().as_bytes())?;
     let mut second = g.nodes[0].clone();
     second.id = "b".into();
     g.nodes.push(second);
     g.revision = 1;
-    map.save(&c.graph, &g, 1000., 45., false)?;
+    map.save(&c.maps[&1].graph, &g, 1000., 45., false)?;
     for (node, ts) in [("a", 1100.), ("b", 1105.)] {
         map.record((node, node, ""), "down", ts, 45., "initial")?;
         map.record((node, node, ""), "down", ts + 6., 45., "new")?;
@@ -317,12 +368,23 @@ async fn collector_round_end_to_end() -> Result<()> {
     let g = Some(app.generation.as_ref());
     let graph = json!({"nodes":[{"id":"local","name":"Fixture","x":0,"y":0,"addresses":["127.0.0.1","::1"]}]});
     assert_eq!(request(&app, "PUT", "/api/map", graph, g).await.0, 200);
-    app.core.lock().unwrap().monitor.running = true;
+    app.core
+        .lock()
+        .unwrap()
+        .maps
+        .get_mut(&1)
+        .unwrap()
+        .monitor
+        .running = true;
     assert_eq!(
         request(&app, "POST", "/api/poll", Value::Null, g).await.0,
         200
     );
-    tokio::time::timeout(std::time::Duration::from_secs(8), monitor::round(&app)).await??;
+    tokio::time::timeout(
+        std::time::Duration::from_secs(8),
+        monitor::initial_round(&app),
+    )
+    .await??;
     let state = request(&app, "GET", "/api/state", Value::Null, None)
         .await
         .2;

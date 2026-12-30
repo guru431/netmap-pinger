@@ -197,7 +197,14 @@ pub struct Round<'a> {
     pub groups: Groups,
 }
 impl Round<'_> {
-    pub fn observe(&mut self, n: &Node, status: &str, ts: f64) -> Result<()> {
+    pub fn observe(
+        &mut self,
+        n: &Node,
+        status: &str,
+        ts: f64,
+        monotonic_delta: Option<f64>,
+        clock_error: bool,
+    ) -> Result<()> {
         let db = self.map.db;
         let episode=db.prepare_cached("SELECT started_at,last_down_at,announced,coalesce(elapsed,last_down_at-started_at) FROM netwatch_outages WHERE node_id=?")?
             .query_row([&n.id],|r|Ok((r.get::<_,f64>(0)?,r.get::<_,f64>(1)?,r.get::<_,bool>(2)?,r.get::<_,f64>(3)?))).optional()?;
@@ -216,11 +223,17 @@ impl Round<'_> {
             return Ok(());
         }
         if !announced {
-            if ts - last > self.gap {
+            let delta = monotonic_delta
+                .filter(|_| episode.is_some())
+                .unwrap_or(ts - last);
+            if ts - last > self.gap
+                || delta > self.gap
+                || (clock_error && monotonic_delta.is_none())
+            {
                 start = ts;
                 elapsed = 0.
             } else {
-                elapsed += ts - last;
+                elapsed += delta;
             }
             if let Some(minutes) = self.threshold
                 && elapsed >= minutes as f64 * 60.
@@ -363,7 +376,7 @@ impl Core {
         Ok(())
     }
     fn pending(&mut self) -> Result<Option<Outgoing>> {
-        let recipient = self.graph.settings.netwatch_recipient.clone();
+        let recipient = self.maps[&1].graph.settings.netwatch_recipient.clone();
         let first=self.store.db.query_row("SELECT message_id,subject,body,attempts,retry_at FROM netwatch_outbox ORDER BY id LIMIT 1",[],
             |r|Ok((Outgoing{id:r.get(0)?,recipient,subject:r.get(1)?,body:r.get(2)?,attempts:r.get(3)?},r.get::<_,f64>(4)?))).optional()?;
         let Some((msg, retry_at)) = first else {
@@ -422,7 +435,11 @@ impl Core {
     }
 }
 
-pub async fn test(app: &App, revision: Option<i64>) -> Result<Value> {
+pub async fn test(
+    app: &App,
+    access: crate::access::Access,
+    revision: Option<i64>,
+) -> Result<Value> {
     let mailer = app
         .mailer
         .as_ref()
@@ -433,12 +450,14 @@ pub async fn test(app: &App, revision: Option<i64>) -> Result<Value> {
         .map_err(|_| fail(429, "Пробное письмо уже отправляется"))?;
     let recipient = app
         .work(move |c| {
-            ensure!(revision.is_none_or(|r| r == c.graph.revision), conflict());
+            access.resolve(c, "POST", "/api/netwatch/test")?;
+            let g = &c.maps[&1].graph;
+            ensure!(revision.is_none_or(|r| r == g.revision), conflict());
             ensure!(
-                !c.graph.settings.netwatch_recipient.is_empty(),
+                !g.settings.netwatch_recipient.is_empty(),
                 fail(409, "Сохраните адрес получателя")
             );
-            Ok(c.graph.settings.netwatch_recipient.clone())
+            Ok(g.settings.netwatch_recipient.clone())
         })
         .await?;
     let message = Outgoing {
@@ -503,11 +522,44 @@ pub async fn worker(app: App, mailer: Arc<Mailer>, stop: Arc<Notify>) {
 mod tests {
     use super::*;
     #[test]
+    fn outage_threshold_uses_elapsed_probe_time_and_restarts_after_a_gap() -> Result<()> {
+        let store = crate::Store::open(Path::new(":memory:"))?;
+        let map = Map {
+            db: &store.db,
+            id: 1,
+        };
+        let node: Node = serde_json::from_value(
+            json!({"id":"lab","name":"Fixture","x":0,"y":0,"addresses":["192.0.2.1"]}),
+        )?;
+        let mut r = Round {
+            map,
+            gap: 100.,
+            threshold: Some(1),
+            zone: chrono_tz::UTC,
+            groups: Groups::new(),
+        };
+        r.observe(&node, "down", 1000., None, false)?;
+        r.observe(&node, "down", 1080., Some(5.), false)?;
+        assert_eq!(
+            map.watch_state(&node, 1080., 100., 1, true)?["remaining"],
+            55.
+        );
+        r.observe(&node, "down", 1085., Some(130.), false)?;
+        assert_eq!(
+            map.watch_state(&node, 1085., 100., 1, true)?["started_at"],
+            1085.
+        );
+        r.observe(&node, "down", 1145., Some(60.), false)?;
+        assert!(head(&store.db)?.is_some());
+        Ok(())
+    }
+
+    #[test]
     fn maintenance_grouping_retry_and_recovery() -> Result<()> {
         let store = crate::Store::open(Path::new(":memory:"))?;
         let mut c = Core::new(store, false, MailState::new(true, chrono_tz::UTC))?;
         c.clock = || 1000.;
-        c.graph=crate::Graph::parse(serde_json::to_string(&json!({
+        c.maps.get_mut(&1).unwrap().graph=crate::Graph::parse(serde_json::to_string(&json!({
             "settings":{"netwatch_recipient":"fixture@example.invalid"},
             "nodes":(1..=3).map(|id|json!({"id":id.to_string(),"name":"Fixture","site":"Lab","x":0,"y":0,"addresses":[format!("192.0.2.{id}")]})).collect::<Vec<_>>()
         }))?.as_bytes())?;
@@ -515,14 +567,14 @@ mod tests {
         let run = |c: &Core, status: &str, ts: f64| -> Result<()> {
             let tx = c.store.db.unchecked_transaction()?;
             let mut r = Round {
-                map: c.map(),
+                map: c.map(1),
                 gap: 100.,
                 threshold: Some(1),
                 zone: chrono_tz::UTC,
                 groups: Groups::new(),
             };
-            for n in &c.graph.nodes {
-                r.observe(n, status, ts)?
+            for n in &c.maps[&1].graph.nodes {
+                r.observe(n, status, ts, None, false)?
             }
             r.group()?;
             tx.commit()?;

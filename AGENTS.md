@@ -1,12 +1,12 @@
 # Netmap Pinger
 
-Netmap Pinger is a standalone FastAPI and SQLite network map with continuous ICMP monitoring and an [opt-in Rust server](docs/rust.ru.md) for a single local map.
+Netmap Pinger has a [Rust server](docs/rust.ru.md) and a FastAPI implementation sharing the browser UI, SQLite map format and account model.
 Read the [quick start](README.md#getting-started) for OS prerequisites and the [module guide](docs/architecture.md) before changing the API, collector or UI.
 
 ## Run and verify
 
-Work from the repository root in an active Python 3.11+ virtual environment.
-Python and [browser assets](netmap/static/) run directly. Rebuild the Rust binary after changing embedded assets.
+Work from the repository root. Use an active Python 3.11+ virtual environment for Python and interoperability checks.
+Rebuild the Rust binary after changing [embedded assets](netmap/static/).
 
 | Task | Command |
 | --- | --- |
@@ -18,7 +18,7 @@ Python and [browser assets](netmap/static/) run directly. Rebuild the Rust binar
 | Full Python suite including integration | `python -m pytest -q -m "not manual" --timeout=300` |
 | Browser suite | `node tests/layout.browser.cjs` (Node.js Playwright with Firefox, Chromium and WebKit) |
 | Rust build and fast checks | `cargo build --locked`, `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings`, `cargo test --locked` |
-| Rust integration | `cargo test --locked -- --include-ignored` (loopback ICMP), `python -m pytest -q -m integration tests/test_rust_server.py`, `node tests/rust.browser.cjs` |
+| Rust integration | `cargo test --locked -- --include-ignored`, `python -m pytest -q -m integration --timeout=300 tests/test_rust_server.py tests/test_rust_auth.py tests/test_rust_transfer.py`, `node tests/rust.browser.cjs` |
 
 Use synthetic maps and addresses for tests and [screenshots](docs/screenshots/README.md).
 The fast suite and `git diff --check` should pass before handoff. Report failures and skipped checks.

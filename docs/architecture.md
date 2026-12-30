@@ -6,7 +6,13 @@ For the running services and their connections, see the [deployment diagram](../
 
 ## Following a map request
 
-The [Rust single-map server](rust.ru.md) in [src](../src/main.rs) uses the same browser assets, HTTP paths and core SQLite schema. Python remains the reference for multi-user access and deployment. The [interoperability tests](../tests/test_rust_server.py) open synthetic databases in both implementations.
+The [Rust server](rust.ru.md) in [src](../src/main.rs) uses the same browser assets, HTTP paths and SQLite tables as FastAPI. The [HTTP](../tests/test_rust_server.py), [account](../tests/test_rust_auth.py) and [transfer](../tests/test_rust_transfer.py) tests exchange synthetic data between the implementations.
+
+In Rust, [api.rs](../src/api.rs) checks the request origin, host and generation. [auth.rs](../src/auth.rs) verifies credentials outside the SQLite writer lock. [access.rs](../src/access.rs) selects an authorized map before reading a write body and checks it again under the lock. A default map selected for an upload stays fixed for that request. [admin.rs](../src/admin.rs) and [accounts.rs](../src/accounts.rs) implement account administration, grants, audit, quotas and probe policies.
+
+[runtime.rs](../src/runtime.rs) holds the writer, the active maps and up to eight recently viewed paused maps. [monitor.rs](../src/monitor.rs) runs a separate collector for each active map. A policy or ownership change invalidates the collector. Revision checks also discard results from an earlier topology. The DNS cache is shared, but each map applies its policy to the resolved IP. Only map 1 writes [Netwatch](../src/netwatch.rs) events. Reports pin a read transaction before releasing the writer. [migrations.rs](../src/migrations.rs) upgrades legacy tables. Test changes with [rehearse](../src/rehearse.rs) on a disposable copy.
+
+The following steps describe the corresponding Python handlers and shared browser contracts.
 
 1. The browser's [API helper](../netmap/static/app.js) calls `mapEndpoint()` in [access.js](../netmap/static/access.js).
    Add new map routes to `mapAPIs` so requests carry the selected `map_id`. Without it the server can select the user's first accessible map.

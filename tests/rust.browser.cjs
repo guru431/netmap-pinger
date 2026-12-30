@@ -2,18 +2,85 @@
 
 // Exercise the embedded UI against Rust without loading a real map or running probes.
 const assert = require('node:assert/strict');
-const {spawn} = require('node:child_process');
+const {execFileSync, spawn} = require('node:child_process');
 const {once} = require('node:events');
-const {readFile} = require('node:fs/promises');
+const {mkdtemp, readFile, rm, writeFile} = require('node:fs/promises');
+const {tmpdir} = require('node:os');
 const {createInterface} = require('node:readline');
 const path = require('node:path');
 const {chromium} = require(process.argv[2] || 'playwright');
 
-async function check() {
-  const name = process.platform === 'win32' ? 'netmap-pinger.exe' : 'netmap-pinger';
-  const binary = process.env.NETMAP_RUST_BIN || path.resolve(__dirname, '../target/debug', name);
-  const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith('NETMAP_')));
-  const child = spawn(binary, ['--db', ':memory:', '--port', '0', '--no-monitor'],
+const name = process.platform === 'win32' ? 'netmap-pinger.exe' : 'netmap-pinger';
+const binary = process.env.NETMAP_RUST_BIN || path.resolve(__dirname, '../target/debug', name);
+const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith('NETMAP_')));
+
+async function accounts(page) {
+  const login = async (username, password) => {
+    await page.locator('#login-username').fill(username);
+    await page.locator('#login-password').fill(password);
+    await page.locator('#login-form [type=submit]').click();
+    await page.locator('#maps-button').waitFor();
+    assert.equal(await page.locator('#account-username').textContent(), username.toLowerCase());
+  };
+  const logout = async () => {
+    await page.locator('#settings-button').click();
+    await page.locator('#settings-account-tab').click();
+    await page.locator('#logout-button').click();
+    await page.locator('#login-dialog').waitFor();
+    assert.equal(await page.evaluate(async () => (await fetch('api/state')).status), 401);
+  };
+  const open = async id => {
+    await page.locator('#maps-button').click();
+    await page.locator('#available-maps button').filter({hasText: '№ ' + id + ' ·'}).click();
+    await page.waitForURL('**/?map=' + id);
+    await page.locator('#maps-button').waitFor();
+  };
+
+  await login('ADMIN', 'synthetic-user');
+  await page.locator('#settings-button').click();
+  await page.locator('#settings-users-tab').click();
+  await page.locator('#new-user-name').fill('reader');
+  await page.locator('#new-user-password').fill('synthetic-reader');
+  await page.locator('#create-user-form [type=submit]').click();
+  await page.locator('#account-list').getByText('reader').waitFor();
+  await page.locator('#settings-dialog [data-close]').first().click();
+  await page.locator('#maps-button').click();
+  await page.locator('#access-button').click();
+  await page.locator('#grant-principal').selectOption('user:2');
+  await page.locator('#grant-level').selectOption('view');
+  await page.locator('#grant-form [type=submit]').click();
+  await page.locator('#grant-list').getByText(/reader · Просмотр/).waitFor();
+  await page.locator('#access-dialog [data-close]').click();
+  await logout();
+
+  await login('reader', 'synthetic-reader');
+  assert.equal(await page.evaluate(() => state.access), 'view');
+  assert.equal(await page.evaluate(async () => (await fetch('api/map?map_id=1', {
+    method: 'PUT', headers: {'X-Netmap-Request': '1', 'Content-Type': 'application/json'}, body: '{',
+  })).status), 403);
+  await page.locator('#maps-button').click();
+  await page.locator('#new-map-name').fill('Личная карта');
+  await page.locator('#create-map-form [type=submit]').click();
+  await page.waitForURL('**/?map=2');
+  await page.locator('#empty-add').click();
+  assert.ok(await page.evaluate(() => state.personal && state.probe_blocked));
+  await page.locator('#node-name').fill('Личный узел');
+  await page.locator('.address-input').first().fill('192.0.2.9');
+  await page.locator('#node-dialog [type=submit]').click();
+  await page.locator('.map-node').first().waitFor();
+  await open(1);
+  assert.deepEqual(await page.evaluate(() => [state.access, graph.nodes.length]), ['view', 0]);
+  await open(2);
+  assert.deepEqual(await page.evaluate(() => [state.access, graph.nodes[0].name]), ['edit', 'Личный узел']);
+  await logout();
+  await login('admin', 'synthetic-user');
+  assert.equal(await page.evaluate(async () => (await fetch('api/export?map_id=2')).status), 404);
+  await logout();
+  console.log('Rust accounts, view-only grant, personal map, map switching and logout OK');
+}
+
+async function check(db) {
+  const child = spawn(binary, ['--db', db, '--port', '0', '--no-monitor'],
     {env, stdio: ['ignore', 'pipe', 'inherit'], windowsHide: true});
   const exit = once(child, 'exit');
   const lines = createInterface({input: child.stdout});
@@ -28,6 +95,11 @@ async function check() {
     const errors = [];
     page.on('pageerror', e => errors.push(e.message));
     await page.goto(url);
+    if (db !== ':memory:') {
+      await accounts(page);
+      assert.deepEqual(errors, []);
+      return;
+    }
     await page.waitForFunction(() => typeof graph !== 'undefined' && graph?.revision === 0);
     await page.locator('#empty-add').click();
     await page.locator('#node-name').fill('Лаборатория');
@@ -59,4 +131,19 @@ async function check() {
     await browser?.close();
   }
 }
-check().catch(error => {console.error(error); process.exitCode = 1;});
+
+async function run() {
+  await check(':memory:');
+  const dir = await mkdtemp(path.join(tmpdir(), 'netmap-rust-'));
+  try {
+    const db = path.join(dir, 'accounts.sqlite');
+    const htpasswd = path.join(dir, 'fixture.htpasswd');
+    await writeFile(htpasswd, 'admin:$2y$04$0/rX4azWX2JJhuEAFgmc2ejZYkv2Cugy194fsDXhQ9ruTpUfbiN86\n');
+    execFileSync(binary, ['--db', db, '--create-admin', '--from-htpasswd', htpasswd],
+      {env, timeout: 10000, windowsHide: true});
+    await check(db);
+  } finally {
+    await rm(dir, {recursive: true, force: true, maxRetries: 3});
+  }
+}
+run().catch(error => {console.error(error); process.exitCode = 1;});

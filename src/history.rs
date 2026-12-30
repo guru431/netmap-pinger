@@ -1,7 +1,7 @@
 use crate::{
     api::{Query, bad, fail},
     model::Graph,
-    store::{Map, rows},
+    store::{Map, casefold, row_json, rows},
 };
 use anyhow::{Result, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as BASE64};
@@ -9,11 +9,49 @@ use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 
+mod download;
+#[cfg(test)]
+mod tests;
+pub use download::stream;
+
+const MAX_ROWS: usize = 10_000;
+const BATCH: usize = 500;
+
+// Limit both branches before SQLite materializes the observations shared
+// by the real intervals and virtual gaps. Only static fragments enter the SQL.
+fn intervals(node: bool, group: bool, target: bool, level: &str) -> String {
+    let index = match (node || group, target, level) {
+        (true, true, _) | (true, _, "node") => "history_node_end",
+        (true, false, _) => "history_node_time",
+        (false, true, _) => "history_target_time",
+        _ => "history_end",
+    };
+    let by_node = if node {
+        " AND node_id=?6"
+    } else if group {
+        " AND node_id IN (SELECT value FROM json_each(?7))"
+    } else {
+        ""
+    };
+    let by_target = if target {
+        " AND target=?9"
+    } else if level == "node" {
+        " AND target=''"
+    } else {
+        " AND target<>''"
+    };
+    include_str!("intervals.sql")
+        .replace("/*closed_index*/", index)
+        .replace("/*objects*/", &format!("{by_node}{by_target}"))
+}
+
 fn overflow() -> anyhow::Error {
     fail(400, "Слишком много событий. Сократите период.")
 }
 fn cursor(value: Option<&str>) -> Result<(Option<f64>, i64)> {
-    let Some(s) = value else { return Ok((None, 0)) };
+    let Some(s) = value.filter(|s| !s.is_empty()) else {
+        return Ok((None, 0));
+    };
     let (ts, id) = BASE64
         .decode(s.trim_end_matches('='))
         .ok()
@@ -29,6 +67,138 @@ fn paginate(items: &mut Vec<Value>, limit: usize) -> Value {
     items.truncate(limit);
     let last = &items[limit - 1];
     json!(BASE64.encode(json!([last["started_at"], last["id"]]).to_string()))
+}
+
+struct Filters<'a> {
+    since: f64,
+    until: f64,
+    download: bool,
+    level: &'a str,
+    node: Option<&'a str>,
+    target: Option<&'a str>,
+    filter: Option<String>,
+    problems: bool,
+    status: Option<&'a str>,
+    before: Option<f64>,
+    ident: i64,
+    limit: usize,
+}
+
+impl<'a> Filters<'a> {
+    fn new(q: &'a Query, now: f64, sites: bool) -> Result<Self> {
+        ensure!(
+            !sites || (q.get("since").is_some() && q.get("until").is_some()),
+            bad()
+        );
+        let until = q.number("until", now)?;
+        let since = q.number("since", until - 86400.)?;
+        ensure!(
+            until.is_finite() && since.is_finite() && since < until && (until - since).is_finite(),
+            fail(400, "Начало периода должно быть раньше конца")
+        );
+        // The site report always covers the entire map for the requested period.
+        if sites {
+            return Ok(Self {
+                since,
+                until,
+                download: false,
+                level: "node",
+                node: None,
+                target: None,
+                filter: None,
+                problems: true,
+                status: None,
+                before: None,
+                ident: 0,
+                limit: MAX_ROWS,
+            });
+        }
+        q.lengths(&[("node_id", 100), ("target", 253), ("cursor", 200)])?;
+        let download = q.flag("download")?;
+        let level = q.get("level").unwrap_or("address");
+        let node = q.get("node_id").filter(|s| !s.is_empty());
+        let target = q.get("target");
+        let ids = q.all("node_ids");
+        let status = q.get("status");
+        let page_size = q.number("limit", 200usize)?;
+        ensure!((1..=500).contains(&page_size), bad());
+        let limit = if download { MAX_ROWS } else { page_size };
+        ensure!(
+            matches!(level, "node" | "address")
+                && ids.len() <= 200
+                && matches!(status, None | Some("down" | "gap" | "error")),
+            bad()
+        );
+        let filter = if ids.is_empty() || node.is_some() {
+            None
+        } else {
+            ensure!(
+                ids.iter().all(|n| n.chars().count() <= 100),
+                fail(400, "Нужен список от 1 до 200 узлов")
+            );
+            Some(serde_json::to_string(&ids)?)
+        };
+        let (before, ident) = cursor(if download { None } else { q.get("cursor") })?;
+        let problems = q.flag("problems")?;
+
+        Ok(Self {
+            since,
+            until,
+            download,
+            level,
+            node,
+            target,
+            filter,
+            problems,
+            status,
+            before,
+            ident,
+            limit,
+        })
+    }
+    fn query<T>(
+        &self,
+        map: Map,
+        now: f64,
+        stale: f64,
+        summary: bool,
+        read: impl FnOnce(&[String], rusqlite::Rows<'_>) -> Result<T>,
+    ) -> Result<T> {
+        let sql = intervals(
+            self.node.is_some(),
+            self.filter.is_some(),
+            self.target.is_some(),
+            self.level,
+        );
+        let mut stmt = map.db.prepare_cached(&sql)?;
+        let names = stmt
+            .column_names()
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        let count = if summary {
+            MAX_ROWS + 1
+        } else {
+            self.limit + 1
+        };
+        let rows = stmt.query(params![
+            map.id,
+            now,
+            stale,
+            self.since,
+            self.until,
+            self.node,
+            self.filter,
+            self.level,
+            self.target,
+            !summary && self.problems,
+            if summary { None } else { self.status },
+            self.before,
+            self.ident,
+            count
+        ])?;
+        read(&names, rows)
+    }
 }
 
 impl Map<'_> {
@@ -62,6 +232,21 @@ impl Map<'_> {
         gap: f64,
         detail: &str,
     ) -> Result<()> {
+        ensure!(
+            ts.is_finite()
+                && matches!(
+                    status,
+                    "up" | "down"
+                        | "partial"
+                        | "error"
+                        | "unknown"
+                        | "stale"
+                        | "gap"
+                        | "paused"
+                        | "unmonitored"
+                ),
+            "Invalid history state or timestamp"
+        );
         let db = self.db;
         let old=db.prepare_cached("SELECT id,node_name,status,started_at,last_at,detail FROM history WHERE map_id=? AND node_id=? AND target=? AND ended_at IS NULL")?
             .query_row((self.id,node,target),|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,f64>(3)?,r.get::<_,f64>(4)?,r.get::<_,String>(5)?))).optional()?;
@@ -109,14 +294,16 @@ impl Map<'_> {
     }
 
     pub fn search(self, q: &Query, now: f64) -> Result<Value> {
+        q.lengths(&[("cursor", 200)])?;
         let s = q.get("q").unwrap_or("");
         ensure!((2..=253).contains(&s.chars().count()), bad());
-        let s = s.trim().to_lowercase();
+        let s = s.trim();
+        if s.chars().count() < 2 {
+            return Ok(json!({"server_time":now,"items":[],"next_cursor":null}));
+        }
+        let s = casefold(s);
         let (before, id) = cursor(q.get("cursor"))?;
-        let mut items = if s.chars().count() < 2 {
-            vec![]
-        } else {
-            rows(self.db,"WITH matched AS (
+        let mut items = rows(self.db,"WITH matched AS (
             SELECT id, node_id, node_name, target, started_at, ended_at, last_at,
                    row_number() OVER (PARTITION BY node_id, target ORDER BY
                        (instr(casefold(node_name), ?) > 0 AND target='') DESC, started_at DESC, id DESC) AS position
@@ -126,10 +313,63 @@ impl Map<'_> {
                                    AND instr(casefold(name), ?) > 0))))
         ) SELECT id, node_id, node_name, target, started_at, ended_at, last_at
           FROM matched WHERE position=1 AND (? IS NULL OR (started_at, id) < (?, ?))
-          ORDER BY started_at DESC, id DESC LIMIT 51",params![s,self.id,s,s,s,self.id,s,before,before,id])?
-        };
+          ORDER BY started_at DESC, id DESC LIMIT 51",params![s,self.id,s,s,s,self.id,s,before,before,id])?;
         let next = paginate(&mut items, 50);
         Ok(json!({"server_time":now,"items":items,"next_cursor":next}))
+    }
+
+    // At most two detail queries per 500 intervals. A baseline change at
+    // display_start belongs to the interval itself, not its later changes.
+    fn details(self, batch: &mut [Value], since: f64, until: f64, now: f64) -> Result<bool> {
+        let mut positions = HashMap::new();
+        for (index, item) in batch.iter_mut().enumerate() {
+            item["stale"] = json!(item["interrupted"] == 1);
+            item["ongoing"] = json!(item["ended_at"].is_null() && item["stale"] == false);
+            item["detail_changes"] = json!([]);
+            let id = item["id"].as_i64().unwrap();
+            if id > 0 {
+                positions.insert(id, index);
+            }
+        }
+        if positions.is_empty() {
+            return Ok(true);
+        }
+        let ids = serde_json::to_string(&positions.keys().collect::<Vec<_>>())?;
+        let mut baseline = self.db.prepare_cached(
+            "SELECT h.id,(SELECT detail FROM history_detail d WHERE d.history_id=h.id
+               AND d.observed_at<=max(h.started_at,?2) ORDER BY observed_at DESC LIMIT 1)
+             FROM history h NOT INDEXED WHERE h.id IN (SELECT value FROM json_each(?1))",
+        )?;
+        let mut rows = baseline.query((&ids, since))?;
+        while let Some(row) = rows.next()? {
+            if let Some(detail) = row.get::<_, Option<String>>(1)? {
+                batch[positions[&row.get::<_, i64>(0)?]]["detail"] = Value::String(detail);
+            }
+        }
+        let mut changes = self.db.prepare_cached(
+            "SELECT history_id,observed_at,detail FROM history_detail
+             WHERE history_id IN (SELECT value FROM json_each(?1)) AND observed_at>?2
+               AND observed_at<?3 AND observed_at<=?4 ORDER BY history_id,observed_at LIMIT 5001",
+        )?;
+        let mut rows = changes.query((&ids, since, until, now))?;
+        let mut count = 0;
+        while let Some(row) = rows.next()? {
+            count += 1;
+            let item = &mut batch[positions[&row.get::<_, i64>(0)?]];
+            let ts = row.get::<_, f64>(1)?;
+            let detail = row.get::<_, String>(2)?;
+            let left = item["display_start"].as_f64().unwrap();
+            let changes = item["detail_changes"].as_array_mut().unwrap();
+            if count > 5000 || changes.len() >= 500 {
+                return Ok(false);
+            }
+            if ts <= left {
+                item["detail"] = Value::String(detail);
+            } else {
+                changes.push(json!({"observed_at":ts,"detail":detail}));
+            }
+        }
+        Ok(true)
     }
 
     pub fn history(
@@ -141,65 +381,27 @@ impl Map<'_> {
         sites: bool,
         zone: &str,
     ) -> Result<Value> {
-        let until = q.number("until", now)?;
-        let since = q.number("since", until - 86400.)?;
-        ensure!(
-            until.is_finite() && since.is_finite() && since < until && (until - since).is_finite(),
-            fail(400, "Начало периода должно быть раньше конца")
-        );
-        let download = !sites && q.flag("download")?;
-        let level = if sites {
-            "node"
-        } else {
-            q.get("level").unwrap_or("address")
-        };
-        let node = q.get("node_id");
-        let target = q.get("target");
-        let ids = q.all("node_ids");
-        let status = q.get("status");
-        let max = 10000;
-        let limit = if sites || download {
-            max
-        } else {
-            q.number("limit", 200usize)?
-        };
-        ensure!(
-            matches!(level, "node" | "address")
-                && (sites || download || (1..=500).contains(&limit))
-                && ids.len() <= 200
-                && ids.iter().all(|n| n.len() <= 100)
-                && matches!(status, None | Some("down" | "gap" | "error")),
-            bad()
-        );
-        let filter = if ids.is_empty() || node.is_some() {
-            None
-        } else {
-            Some(serde_json::to_string(&ids)?)
-        };
-        let (before, ident) = cursor(if download { None } else { q.get("cursor") })?;
-        let problems = sites || q.flag("problems")?;
+        let filters = Filters::new(q, now, sites)?;
+        let Filters {
+            since,
+            until,
+            download,
+            limit,
+            node,
+            level,
+            target,
+            before,
+            ..
+        } = filters;
         let select = |summary: bool| -> Result<Vec<Value>> {
-            let result = rows(
-                self.db,
-                include_str!("intervals.sql"),
-                params![
-                    self.id,
-                    now,
-                    stale,
-                    since,
-                    until,
-                    node,
-                    filter,
-                    level,
-                    target,
-                    !summary && problems,
-                    if summary { None } else { status },
-                    before,
-                    ident,
-                    if summary { max + 1 } else { limit + 1 }
-                ],
-            )?;
-            ensure!(!(summary || sites) || result.len() <= max, overflow());
+            let result = filters.query(self, now, stale, summary, |names, mut cursor| {
+                let mut result = Vec::new();
+                while let Some(row) = cursor.next()? {
+                    result.push(row_json(row, names)?);
+                }
+                Ok(result)
+            })?;
+            ensure!(!(summary || sites) || result.len() <= MAX_ROWS, overflow());
             Ok(result)
         };
         let mut items = select(false)?;
@@ -209,35 +411,26 @@ impl Map<'_> {
         let next = paginate(&mut items, limit);
         let mut out =
             json!({"since":since,"until":until,"server_time":now,"recorded_since":self.since()?});
-        let mut bytes = 0;
+        if download {
+            out["timezone"] = json!(zone);
+        }
+        let mut bytes = serde_json::to_vec(&out)?.len() + 32;
         let mut count = 0;
-        for (i, item) in items.iter_mut().enumerate() {
-            let id = item["id"].as_i64().unwrap();
-            item["stale"] = json!(item["interrupted"] == 1);
-            item["ongoing"] = json!(item["ended_at"].is_null() && item["stale"] == false);
-            if id > 0 {
-                let left = item["display_start"].as_f64().unwrap();
-                if let Some(detail)=self.db.prepare_cached("SELECT detail FROM history_detail WHERE history_id=? AND observed_at<=? ORDER BY observed_at DESC LIMIT 1")?
-                    .query_row((id,left),|r|r.get::<_,String>(0)).optional()?{item["detail"]=json!(detail);}
-                let changes = rows(
-                    self.db,
-                    "SELECT observed_at,detail FROM history_detail WHERE history_id=? AND observed_at>? AND observed_at<? AND observed_at<=? ORDER BY observed_at LIMIT 501",
-                    (id, left, until, now),
-                )?;
-                ensure!(changes.len() <= 500, overflow());
-                item["detail_changes"] = Value::Array(changes);
-            } else {
-                item["detail_changes"] = json!([]);
-            }
-            bytes += serde_json::to_vec(&item)?.len() + 1;
-            if bytes > crate::model::MAX_BODY - 1024 {
+        'batches: for batch in items.chunks_mut(BATCH) {
+            if !self.details(batch, since, until, now)? {
                 ensure!(download, overflow());
                 break;
             }
-            count = i + 1;
+            for item in batch {
+                bytes += serde_json::to_vec(item)?.len() + 1;
+                if bytes > crate::model::MAX_BODY {
+                    ensure!(download, overflow());
+                    break 'batches;
+                }
+                count += 1;
+            }
         }
         if download {
-            out["timezone"] = json!(zone);
             if !next.is_null() || count < items.len() {
                 out["truncated"] = json!(true);
                 items.truncate(count);
@@ -245,9 +438,9 @@ impl Map<'_> {
         } else {
             out["next_cursor"] = next;
             out["summary"] = Value::Null;
-            if let Some(n) =
-                node.filter(|_| before.is_none() && (level == "node" || target.is_some()))
-            {
+            if let Some(n) = node.filter(|_| {
+                before.is_none() && (level == "node" || target.is_some_and(|s| !s.is_empty()))
+            }) {
                 let end = until.min(now).max(since);
                 let (spans, legacy) = self.work_spans(n, g, since, end)?;
                 let mut timeline = vec![];
@@ -291,13 +484,16 @@ impl Map<'_> {
         since: f64,
         end: f64,
     ) -> Result<(Vec<(f64, f64)>, bool)> {
+        if end <= since {
+            return Ok((vec![], false));
+        }
         let current = g.index().get(id).map(|n| n.site.as_str());
         let changes = rows(
             self.db,
             "SELECT changed_at,site,added FROM node_context WHERE map_id=? AND node_id=? ORDER BY changed_at,rowid LIMIT 10001",
             (self.id, id),
         )?;
-        ensure!(changes.len() <= 10000, overflow());
+        ensure!(changes.len() <= MAX_ROWS, overflow());
         let time = |i: usize| {
             changes
                 .get(i)
@@ -327,7 +523,10 @@ impl Map<'_> {
                 legacy = true;
                 spans.push((left, right.min(time(0))));
             }
-            for (i, change) in changes.iter().enumerate() {
+            let first = changes
+                .partition_point(|c| c["changed_at"].as_f64().unwrap() <= left)
+                .saturating_sub(1);
+            for (i, change) in changes.iter().enumerate().skip(first) {
                 if time(i) >= right {
                     break;
                 }
@@ -335,7 +534,7 @@ impl Map<'_> {
                 let b = right.min(time(i + 1));
                 if change["site"] == w["site"] && a < b {
                     spans.push((a, b));
-                    ensure!(spans.len() <= 10000, overflow());
+                    ensure!(spans.len() <= MAX_ROWS, overflow());
                 }
             }
         }

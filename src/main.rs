@@ -1,12 +1,21 @@
+mod access;
+mod accounts;
+mod admin;
 mod api;
+mod auth;
 mod diagnostics;
+mod enrich;
 mod friendly;
 mod history;
 mod icmp;
 mod import;
+mod map_backup;
+mod migrations;
 mod model;
 mod monitor;
 mod netwatch;
+mod rehearse;
+mod runtime;
 mod statistics;
 mod store;
 #[cfg(test)]
@@ -14,22 +23,49 @@ mod tests;
 
 use anyhow::{Context, Result, bail, ensure};
 use clap::Parser;
+#[cfg(test)]
 use model::Graph;
-use monitor::{Monitor, Policy};
+#[cfg(test)]
+use monitor::Policy;
+use runtime::Core;
 use std::{
     env,
     net::IpAddr,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
-    time::{Instant, SystemTime, UNIX_EPOCH},
+    time::{SystemTime, UNIX_EPOCH},
 };
-use store::{Map, Store, has_table};
+use store::{Map, Store};
 use tokio::sync::{Notify, Semaphore};
 
+#[derive(clap::Subcommand)]
+enum Command {
+    /// Transfer one map, including its history and probe statistics.
+    #[command(subcommand)]
+    MapBackup(map_backup::Command),
+    /// Enrich a map from local inventory, labels and comments.
+    Enrich(enrich::Command),
+    /// Validate migration and compare measurements on a disposable database copy.
+    Rehearse {
+        #[arg(long)]
+        db: PathBuf,
+    },
+}
+
 #[derive(Parser)]
-#[command(about = "Netmap Pinger · local single-map server")]
+#[command(about = "Netmap Pinger", args_conflicts_with_subcommands = true)]
 #[command(group(clap::ArgGroup::new("destination").args(["db","output_json"])))]
 struct Args {
+    #[command(subcommand)]
+    command: Option<Command>,
+    #[command(flatten)]
+    accounts_cli: auth::Cli,
+    /// Use the private Unix listener passed by systemd behind an HTTPS proxy.
+    #[arg(long, conflicts_with_all = ["host", "port"])]
+    fd: Option<i32>,
+    /// URL prefix stripped by the HTTPS proxy (for example /netmap).
+    #[arg(long, requires = "fd", default_value = "")]
+    root_path: String,
     #[arg(long, default_value = "127.0.0.1")]
     host: String,
     #[arg(long, default_value_t = 55474)]
@@ -57,86 +93,12 @@ fn wall() -> f64 {
         .as_secs_f64()
 }
 
-struct Core {
-    store: Store,
-    graph: Graph,
-    monitor: Monitor,
-    mail: netwatch::MailState,
-    policy: Policy,
-    data_version: i64,
-    history_days: u32,
-    wall_high: f64,
-    observed: f64,
-    clock: fn() -> f64,
-    last_diagnostic: Option<Instant>,
-}
-
-impl Core {
-    fn new(store: Store, running: bool, mail: netwatch::MailState) -> Result<Self> {
-        let db = &store.db;
-        if has_table(db, "users")? && db.prepare("SELECT 1 FROM users LIMIT 1")?.exists([])? {
-            bail!("Для базы с аккаунтами нужен сервер Python")
-        }
-        ensure!(
-            !db.prepare("SELECT 1 FROM topology WHERE id<>1")?
-                .exists([])?,
-            "Поддерживается только исходная карта"
-        );
-        ensure!(mail.enabled || !db.prepare(
-            "SELECT 1 FROM netwatch_outbox UNION ALL SELECT 1 FROM netwatch_outages WHERE announced=1 LIMIT 1"
-        )?.exists([])?, "Netwatch ожидает отправки или восстановления. Настройте SMTP.");
-        let map = Map { db, id: 1 };
-        let graph = map.graph()?;
-        let observed = map.latest()?.unwrap_or_default();
-        let policy = Policy::load(map)?;
-        let data_version = db.query_row("PRAGMA data_version", [], |row| row.get(0))?;
-        let mut monitor = Monitor::default();
-        monitor.running = running;
-        Ok(Self {
-            store,
-            graph,
-            policy,
-            data_version,
-            history_days: 0,
-            wall_high: observed,
-            monitor,
-            mail,
-            observed,
-            clock: wall,
-            last_diagnostic: None,
-        })
-    }
-    fn map(&self) -> Map<'_> {
-        Map {
-            db: &self.store.db,
-            id: 1,
-        }
-    }
-    fn check_writer(&self) -> Result<()> {
-        let current: i64 = self
-            .store
-            .db
-            .query_row("PRAGMA data_version", [], |r| r.get(0))?;
-        ensure!(
-            current == self.data_version,
-            api::fail(503, "Базу изменил другой процесс. Перезапустите Netmap.")
-        );
-        Ok(())
-    }
-    fn now(&mut self) -> f64 {
-        let t = (self.clock)();
-        self.monitor.clock_error = t < self.wall_high;
-        self.wall_high = self.wall_high.max(t);
-        t.max(self.observed)
-    }
-    fn tick(&mut self) -> f64 {
-        self.observed = self.now().max(self.observed.next_up());
-        self.observed
-    }
-}
-
 #[derive(Clone)]
 struct App {
+    auth: Arc<auth::Auth>,
+    proxy: bool,
+    root_path: Arc<str>,
+    watch: Option<Arc<PathBuf>>,
     core: Arc<Mutex<Core>>,
     generation: Arc<str>,
     hosts: Arc<Vec<String>>,
@@ -147,9 +109,9 @@ struct App {
     mailer: Option<Arc<netwatch::Mailer>>,
     test_mail: Arc<Semaphore>,
     dns: Arc<Semaphore>,
-    collector_dns: Arc<Semaphore>,
+    pools: Arc<monitor::Pools>,
     cache: Arc<monitor::DnsCache>,
-    diagnostics: Arc<Semaphore>,
+    diagnostics: Arc<diagnostics::Limits>,
     history: Arc<Semaphore>,
 }
 
@@ -184,12 +146,17 @@ impl App {
         );
         let mut random = [0u8; 16];
         getrandom::fill(&mut random).map_err(|e| anyhow::anyhow!("{e}"))?;
+        let core = Core::new(
+            store,
+            running,
+            netwatch::MailState::new(mailer.is_some(), zone),
+        )?;
         Ok(Self {
-            core: Arc::new(Mutex::new(Core::new(
-                store,
-                running,
-                netwatch::MailState::new(mailer.is_some(), zone),
-            )?)),
+            auth: Arc::new(auth::Auth::new(core.accounts)),
+            proxy: false,
+            root_path: "".into(),
+            watch: None,
+            core: Arc::new(Mutex::new(core)),
             mailer,
             mail_wake: Arc::new(Notify::new()),
             test_mail: Arc::new(Semaphore::new(1)),
@@ -199,9 +166,9 @@ impl App {
             guard,
             wake: Arc::new(Notify::new()),
             dns: Arc::new(Semaphore::new(3)),
-            collector_dns: Arc::new(Semaphore::new(3)),
+            pools: Arc::default(),
             cache: Arc::default(),
-            diagnostics: Arc::new(Semaphore::new(1)),
+            diagnostics: Arc::default(),
             history: Arc::new(Semaphore::new(3)),
         })
     }
@@ -221,18 +188,33 @@ impl App {
     }
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
     let args = Args::parse();
+    if let Some(command) = args.command {
+        return match command {
+            Command::MapBackup(cmd) => cmd.run(),
+            Command::Enrich(cmd) => cmd.run(),
+            Command::Rehearse { db } => rehearse::run(&db),
+        };
+    }
     if let Some(bundle) = args.import_friendly {
         return import::convert_file(&bundle, args.db.as_deref(), args.output_json.as_deref());
     }
     let db = args
         .db
+        .clone()
         .unwrap_or_else(|| PathBuf::from("var/netmap-rust.sqlite"));
+    if args.accounts_cli.run(&db)? {
+        return Ok(());
+    }
     if let Some(path) = args.backup {
         return store::backup(&db, &path);
     }
+    serve(args, db)
+}
+
+#[tokio::main]
+async fn serve(args: Args, db: PathBuf) -> Result<()> {
     let host: IpAddr = if args.host == "localhost" {
         "127.0.0.1"
     } else {
@@ -246,19 +228,17 @@ async fn main() -> Result<()> {
         ),
         "Разрешены только 127.0.0.1 и ::1"
     );
-    for key in [
-        "NETMAP_ACCOUNTS",
-        "NETMAP_PASSWORD_FILE",
-        "NETMAP_WATCH_INDEX",
-        "NETMAP_AUDIT_RETENTION_DAYS",
-    ] {
-        if let Some(value) = env::var_os(key)
-            && !value.is_empty()
-            && value != "0"
-        {
-            bail!("{key} требует сервера Python")
-        }
-    }
+    let socket = listener(args.fd, host, args.port).await?;
+    ensure!(
+        args.root_path.is_empty()
+            || (args.root_path.starts_with('/')
+                && args
+                    .root_path
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"/_-.".contains(&c))
+                && !args.root_path.split('/').any(|p| p == ".." || p == ".")),
+        "Некорректный --root-path"
+    );
     let zone = env::var("NETMAP_TIMEZONE")
         .unwrap_or_else(|_| "Europe/Moscow".into())
         .parse()
@@ -267,14 +247,46 @@ async fn main() -> Result<()> {
         .unwrap_or_else(|_| "0".into())
         .parse::<u32>()
         .context("NETMAP_HISTORY_RETENTION_DAYS")?;
-    let listener = tokio::net::TcpListener::bind((host, args.port)).await?;
+    let audit_days = env::var("NETMAP_AUDIT_RETENTION_DAYS")
+        .unwrap_or_else(|_| "0".into())
+        .parse::<u32>()
+        .context("NETMAP_AUDIT_RETENTION_DAYS")?;
     let mailer = if args.no_monitor {
         None
     } else {
         netwatch::Mailer::from_env()?
     };
     let mut app = App::new(Store::open(&db)?, &db, !args.no_monitor, zone, mailer)?;
-    if let Ok(allowed) = env::var("NETMAP_HOSTS") {
+    app.proxy = args.fd.is_some();
+    ensure!(
+        app.proxy || !app.auth.password_change(),
+        "NETMAP_PASSWORD_FILE требует приватного сокета за HTTPS и Apache Basic Auth"
+    );
+    app.root_path = args.root_path.trim_end_matches('/').into();
+    app.watch = env::var_os("NETMAP_WATCH_INDEX")
+        .filter(|p| !p.is_empty())
+        .map(|p| Arc::new(p.into()));
+    if app.proxy {
+        let hosts = env::var("NETMAP_HOSTS").context("Для прокси задайте NETMAP_HOSTS")?;
+        let names = hosts
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        ensure!(
+            !names.is_empty()
+                && names.iter().all(|s| !s.contains('*')
+                    && !s.contains('@')
+                    && s.parse::<axum::http::uri::Authority>().is_ok()),
+            "Укажите допустимые имена NETMAP_HOSTS"
+        );
+        app.hosts = Arc::new(names);
+        ensure!(
+            app.core.lock().unwrap().accounts || app.auth.password_change(),
+            "Для прокси включите NETMAP_ACCOUNTS=1 или настройте legacy Basic Auth"
+        );
+    } else if let Ok(allowed) = env::var("NETMAP_HOSTS") {
         Arc::make_mut(&mut app.hosts).retain(|host| {
             allowed
                 .split(',')
@@ -285,24 +297,30 @@ async fn main() -> Result<()> {
             "NETMAP_HOSTS не содержит разрешённых локальных имён"
         );
     }
-    app.work(move |c| {
-        c.history_days = history_days;
-        Ok(())
-    })
-    .await?;
     let task = (!args.no_monitor).then(|| tokio::spawn(monitor::collect(app.clone())));
+    let retention = (!args.no_monitor && (history_days > 0 || audit_days > 0))
+        .then(|| tokio::spawn(runtime::prune(app.clone(), history_days, audit_days)));
     let stop = Arc::new(Notify::new());
     let delivery = app
         .mailer
         .clone()
         .map(|m| tokio::spawn(netwatch::worker(app.clone(), m, stop.clone())));
-    println!("http://{}/", listener.local_addr()?);
-    axum::serve(listener, api::router(app))
-        .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
-        })
-        .await?;
-    if let Some(task) = task {
+    let router = api::router(app);
+    match socket {
+        Listener::Tcp(listener) => {
+            println!("http://{}/", listener.local_addr()?);
+            axum::serve(listener, router)
+                .with_graceful_shutdown(shutdown())
+                .await?;
+        }
+        #[cfg(unix)]
+        Listener::Unix(listener) => {
+            axum::serve(listener, router)
+                .with_graceful_shutdown(shutdown())
+                .await?;
+        }
+    }
+    for task in [task, retention].into_iter().flatten() {
         task.abort();
         let _ = task.await;
     }
@@ -311,4 +329,39 @@ async fn main() -> Result<()> {
         delivery.await?;
     }
     Ok(())
+}
+
+enum Listener {
+    Tcp(tokio::net::TcpListener),
+    #[cfg(unix)]
+    Unix(tokio::net::UnixListener),
+}
+
+async fn listener(fd: Option<i32>, host: IpAddr, port: u16) -> Result<Listener> {
+    match fd {
+        None => Ok(Listener::Tcp(
+            tokio::net::TcpListener::bind((host, port)).await?,
+        )),
+        #[cfg(unix)]
+        Some(3) => {
+            let socket = listenfd::ListenFd::from_env()
+                .take_unix_listener(0)?
+                .context("systemd не передал Unix-сокет")?;
+            socket.set_nonblocking(true)?;
+            Ok(Listener::Unix(tokio::net::UnixListener::from_std(socket)?))
+        }
+        Some(_) => bail!("Поддерживается --fd 3 от systemd на Unix"),
+    }
+}
+
+async fn shutdown() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        if let Ok(mut term) = signal(SignalKind::terminate()) {
+            tokio::select! { _=term.recv()=>{}, _=tokio::signal::ctrl_c()=>{} }
+            return;
+        }
+    }
+    let _ = tokio::signal::ctrl_c().await;
 }

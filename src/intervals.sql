@@ -1,10 +1,11 @@
 -- Project a stopped collector's unobserved tail as a gap without changing the last sample.
 WITH observations AS (
-    SELECT *, 0 AS interrupted FROM history
-    WHERE map_id=?1 AND ended_at>=?4 AND started_at<=min(?2,?5)
+    SELECT *, 0 AS interrupted FROM history INDEXED BY /*closed_index*/
+    WHERE map_id=?1 AND ended_at>=?4 AND started_at<=min(?2,?5) /*objects*/
     UNION ALL
     SELECT *, (status NOT IN ('paused','unmonitored','unknown','gap') AND last_at<?2-?3)
-    FROM history WHERE map_id=?1 AND ended_at IS NULL AND started_at<=min(?2,?5)
+    FROM history INDEXED BY history_open
+    WHERE map_id=?1 AND ended_at IS NULL AND started_at<=min(?2,?5) /*objects*/
 ), intervals AS (
     SELECT id,node_id,node_name,target,status,started_at,last_at,
            CASE WHEN interrupted THEN last_at ELSE ended_at END AS ended_at,
@@ -25,9 +26,7 @@ FROM intervals
 WHERE ((started_at<min(?2,?5) AND coalesce(ended_at,?2)>max(started_at,?4)) OR
        (last_at=started_at AND coalesce(ended_at,?2)=started_at AND started_at BETWEEN ?4 AND ?2
         AND started_at<?5 AND status IN ('up','down','partial','error')))
-  AND (?6 IS NULL OR node_id=?6)
-  AND (?7 IS NULL OR node_id IN (SELECT value FROM json_each(?7)))
-  AND (target='')=(?8='node') AND (?9 IS NULL OR target=?9)
+  AND (target='')=(?8='node')
   AND (NOT ?10 OR status IN ('down','partial','error','gap','stale'))
   AND (?11 IS NULL OR status=?11)
   AND (?12 IS NULL OR (started_at,id)<(?12,?13))

@@ -12,10 +12,16 @@ use std::{
     fs::{self, File, OpenOptions},
     path::Path,
 };
+use unicode_casefold::UnicodeCaseFold;
 
 pub struct Store {
     pub db: Connection,
     _lock: Option<File>,
+    next_optimize: f64,
+}
+
+pub fn casefold(s: &str) -> String {
+    s.case_fold().collect()
 }
 
 pub fn private_file(path: &Path) -> Result<File> {
@@ -35,61 +41,79 @@ pub fn has_table(db: &Connection, name: &str) -> Result<bool> {
         |r| r.get(0),
     )?)
 }
+pub(crate) fn writer_lock(path: &Path) -> Result<File> {
+    let mut filename = path.canonicalize()?.into_os_string();
+    filename.push(".lock");
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(filename)?;
+    file.try_lock()
+        .context("База занята другим процессом Netmap")?;
+    Ok(file)
+}
+
 impl Store {
     pub fn open(path: &Path) -> Result<Self> {
         let mut lock = None;
         if path != Path::new(":memory:") {
+            let mut guard = path.as_os_str().to_owned();
+            guard.push(".deploying");
+            ensure!(
+                !Path::new(&guard).try_exists()?,
+                "Идёт проверка новой версии"
+            );
             if let Some(dir) = path.parent() {
                 fs::create_dir_all(dir)?
             }
             if !path.try_exists()? {
                 private_file(path)?;
             }
-            let mut filename = path.canonicalize()?.into_os_string();
-            filename.push(".lock");
-            let file = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .open(filename)?;
-            file.try_lock()
-                .context("База занята другим процессом Netmap")?;
-            lock = Some(file);
+            lock = Some(writer_lock(path)?);
         }
         let mut db = Connection::open(path)?;
+        db.pragma_update(None, "trusted_schema", false)?;
         db.pragma_update(None, "foreign_keys", true)?;
-        let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        ensure!(
-            (0..=2).contains(&version),
-            "Неподдерживаемая версия базы Netmap"
-        );
-        if version == 0 {
-            let tx = db.transaction()?;
-            ensure!(
-                !tx.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master)", [], |r| r
-                    .get::<_, bool>(0))?,
-                "Сначала обновите старую базу штатным сервером Python"
-            );
-            tx.execute_batch(include_str!("schema.sql"))?;
-            tx.execute(
-                "INSERT INTO topology VALUES(1,0,?)",
-                [serde_json::to_string(&Graph::default())?],
-            )?;
-            tx.pragma_update(None, "user_version", 1)?;
-            tx.commit()?;
-        }
-        if version == 2 {
-            ensure!(
-                has_table(&db, "users")? && has_table(&db, "map_probe_policy")?,
-                "Неполная схема аккаунтов"
-            )
-        }
-        db.prepare("SELECT version FROM maintenance_windows LIMIT 0")?;
-        db.prepare("SELECT generation,observed_at FROM probe_memberships LIMIT 0")?;
+        crate::migrations::initialize(&mut db, crate::wall())?;
         Self::register(&db)?;
         db.pragma_update(None, "journal_mode", "WAL")?;
-        Ok(Self { db, _lock: lock })
+        let mut store = Self {
+            db,
+            _lock: lock,
+            next_optimize: 0.,
+        };
+        store.optimize(crate::wall())?;
+        Ok(store)
+    }
+
+    pub fn file_size(&self, suffix: &str) -> u64 {
+        self.db
+            .path()
+            .filter(|s| !s.is_empty())
+            .and_then(|path| fs::metadata(format!("{path}{suffix}")).ok())
+            .map_or(0, |m| m.len())
+    }
+
+    pub fn optimize(&mut self, now: f64) -> Result<()> {
+        if now < self.next_optimize {
+            return Ok(());
+        }
+        self.next_optimize = now + 86400.;
+        self.db.execute_batch("PRAGMA optimize")?;
+        if self.file_size("-wal") > 64 * 1024 * 1024 {
+            let timeout: i64 = self
+                .db
+                .query_row("PRAGMA busy_timeout", [], |row| row.get(0))?;
+            self.db.pragma_update(None, "busy_timeout", 25)?;
+            let result = self
+                .db
+                .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+            self.db.pragma_update(None, "busy_timeout", timeout)?;
+            result?;
+        }
+        Ok(())
     }
 
     pub fn register(db: &Connection) -> Result<()> {
@@ -97,7 +121,7 @@ impl Store {
             "casefold",
             1,
             FunctionFlags::SQLITE_DETERMINISTIC | FunctionFlags::SQLITE_UTF8,
-            |ctx| Ok(ctx.get::<String>(0)?.to_lowercase()),
+            |ctx| Ok(casefold(&ctx.get::<String>(0)?)),
         )?;
         Ok(())
     }
@@ -146,23 +170,27 @@ pub fn rows(db: &Connection, sql: &str, args: impl Params) -> Result<Vec<Value>>
     let mut result = vec![];
     let mut it = stmt.query(args)?;
     while let Some(row) = it.next()? {
-        let mut obj = serde_json::Map::new();
-        for (i, key) in names.iter().enumerate() {
-            let v = match row.get_ref(i)? {
-                ValueRef::Null => Value::Null,
-                ValueRef::Integer(n) => json!(n),
-                ValueRef::Real(n) => json!(n),
-                ValueRef::Text(s) => json!(std::str::from_utf8(s)?),
-                ValueRef::Blob(_) => anyhow::bail!("unexpected database field"),
-            };
-            obj.insert(key.clone(), v);
-        }
-        result.push(Value::Object(obj));
+        result.push(row_json(row, &names)?);
     }
     Ok(result)
 }
 
-fn topology_status(
+pub(crate) fn row_json(row: &rusqlite::Row, names: &[String]) -> Result<Value> {
+    let mut obj = serde_json::Map::new();
+    for (i, key) in names.iter().enumerate() {
+        let v = match row.get_ref(i)? {
+            ValueRef::Null => Value::Null,
+            ValueRef::Integer(n) => json!(n),
+            ValueRef::Real(n) => json!(n),
+            ValueRef::Text(s) => json!(std::str::from_utf8(s)?),
+            ValueRef::Blob(_) => anyhow::bail!("unexpected database field"),
+        };
+        obj.insert(key.clone(), v);
+    }
+    Ok(Value::Object(obj))
+}
+
+pub(crate) fn topology_status(
     node: Option<&&Node>,
     target: &str,
     old: Option<&&Node>,
@@ -191,7 +219,7 @@ impl Map<'_> {
             [self.id],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
-        let mut graph = Graph::parse(body.as_bytes()).context("Не удалось прочитать карту")?;
+        let mut graph = Graph::stored(body.as_bytes()).context("Не удалось прочитать карту")?;
         graph.revision = revision;
         Ok(graph)
     }
@@ -369,6 +397,18 @@ impl Map<'_> {
     }
 
     pub fn save(self, old: &Graph, new: &Graph, now: f64, gap: f64, snapshot: bool) -> Result<()> {
+        self.save_as(old, new, now, gap, snapshot, None)
+    }
+
+    pub fn save_as(
+        self,
+        old: &Graph,
+        new: &Graph,
+        now: f64,
+        gap: f64,
+        snapshot: bool,
+        user: Option<&crate::auth::User>,
+    ) -> Result<()> {
         let db = self.db;
         let id = self.id;
         let tx = db.unchecked_transaction()?;
@@ -418,6 +458,22 @@ impl Map<'_> {
             tx.execute(
                 "DELETE FROM probes WHERE map_id=? AND target=?",
                 (id, *target),
+            )?;
+        }
+        if id != 1 && has_table(db, "personal_usage")? {
+            crate::accounts::saved(self, new, now, gap)?;
+        }
+        if let Some(user) = user {
+            crate::accounts::audit(
+                db,
+                &user.username,
+                now,
+                if snapshot { "import" } else { "edit_map" },
+                crate::accounts::Audit {
+                    map_id: Some(id),
+                    revisions: Some((old.revision, new.revision)),
+                    ..Default::default()
+                },
             )?;
         }
         tx.commit()?;

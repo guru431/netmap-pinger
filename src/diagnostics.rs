@@ -1,5 +1,6 @@
 use crate::{
     App,
+    access::Access,
     api::{bad, fail},
     model::{Iperf, ports},
     monitor::{DENIED, Sample, UNRESOLVED, resolve},
@@ -13,10 +14,11 @@ use futures_util::stream;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
+    collections::{HashMap, HashSet},
     io,
     net::{IpAddr, SocketAddr},
     process::Stdio,
-    sync::LazyLock,
+    sync::{Arc, LazyLock, Mutex},
     time::{Duration, Instant},
 };
 use tokio::{
@@ -175,53 +177,125 @@ async fn execute(job: Job, tx: &Sender, ip: IpAddr) -> io::Result<()> {
     }
 }
 
-pub async fn diagnostic(app: App, body: &[u8]) -> Result<Response> {
-    let req: Request = serde_json::from_slice(body).map_err(|_| bad())?;
+#[derive(Default)]
+pub struct Limits {
+    running: Mutex<Running>,
+}
+#[derive(Default)]
+struct Running {
+    checking: HashSet<i64>,
+    active: HashMap<i64, bool>,
+    last: HashMap<i64, Instant>,
+}
+pub struct Reservation {
+    limits: Arc<Limits>,
+    owner: i64,
+    check: bool,
+}
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        let mut running = self.limits.running.lock().unwrap();
+        if self.check {
+            running.checking.remove(&self.owner);
+        } else {
+            running.active.remove(&self.owner);
+        }
+    }
+}
+impl Limits {
+    pub fn check(self: &Arc<Self>, owner: i64) -> Result<Reservation> {
+        let mut running = self.running.lock().unwrap();
+        ensure!(
+            running.checking.len() < 3 && running.checking.insert(owner),
+            fail(429, "Проверка адреса уже выполняется")
+        );
+        Ok(Reservation {
+            limits: self.clone(),
+            owner,
+            check: true,
+        })
+    }
+
+    fn reserve(self: &Arc<Self>, owner: i64, initial: bool) -> Result<Reservation> {
+        let mut running = self.running.lock().unwrap();
+        running
+            .last
+            .retain(|_, when| when.elapsed() < Duration::from_secs(1));
+        ensure!(
+            !running.last.contains_key(&owner)
+                && !running.active.contains_key(&owner)
+                && running.active.len() < 3
+                && (initial || running.active.values().filter(|&&v| !v).count() < 2),
+            fail(429, "Лимит диагностики. Повторите позже.")
+        );
+        running.active.insert(owner, initial);
+        running.last.insert(owner, Instant::now());
+        Ok(Reservation {
+            limits: self.clone(),
+            owner,
+            check: false,
+        })
+    }
+}
+pub async fn diagnostic(app: App, access: Access, body: &[u8]) -> Result<Response> {
+    let mut req: Request = crate::model::parse_object(body).map_err(|_| bad())?;
+    ensure!(
+        (1..=100).contains(&req.node_id.chars().count())
+            && (1..=253).contains(&req.target.chars().count()),
+        bad()
+    );
     ensure!(req.command == "tcp" || req.ports.is_none(), bad());
     let iperf = matches!(req.command.as_str(), "iperf" | "iperf-reverse");
+    ensure!(
+        iperf || matches!(req.command.as_str(), "ping" | "trace" | "tcp"),
+        bad()
+    );
     ensure!(iperf || req.options.is_none(), bad());
-    let busy = || fail(429, "Лимит диагностики. Повторите позже.");
-    let permit = app
-        .diagnostics
-        .clone()
-        .try_acquire_owned()
-        .map_err(|_| busy())?;
+    if let Some(ports_to_check) = &mut req.ports {
+        ports(ports_to_check).map_err(|_| bad())?;
+    }
+    if let Some(options) = &req.options {
+        let settings: Iperf =
+            serde_json::from_value(Value::Object(options.clone())).map_err(|_| bad())?;
+        settings.validate().map_err(|_| bad())?;
+    }
     let target = req.target.clone();
     let node = req.node_id.clone();
-    let secs = app
+    let check = access.clone();
+    let (scope, secs) = app
         .work(move |c| {
+            let scope = check.resolve(c, "POST", "/api/diagnostics")?;
+            let runtime = &c.maps[&scope.id];
             ensure!(
-                c.graph
+                runtime
+                    .graph
                     .nodes
                     .iter()
                     .any(|n| n.id == node && n.addresses.contains(&target)),
                 fail(404, "Адрес не найден у выбранного узла")
             );
-            ensure!(!c.policy.blocked(), fail(403, DENIED));
-            ensure!(
-                c.last_diagnostic
-                    .is_none_or(|t| t.elapsed() >= Duration::from_secs(1)),
-                fail(429, "Лимит диагностики. Повторите позже.")
-            );
-            c.last_diagnostic = Some(Instant::now());
-            Ok(c.graph.settings.timeout.min(5.))
+            ensure!(!runtime.policy.blocked(), fail(403, DENIED));
+            Ok((scope, runtime.graph.settings.timeout.min(5.)))
         })
         .await?;
-    let ip = resolve(&req.target, secs, app.dns.clone())
-        .await
-        .ok_or_else(|| fail(422, UNRESOLVED))?;
+    let permit = app.diagnostics.reserve(scope.actor(), scope.id == 1)?;
+    let ip = resolve(&req.target, secs, app.dns.clone()).await;
     let target = req.target;
     let node = req.node_id;
-    let (n, settings) = app
+    let (n, settings, ip) = app
         .work(move |c| {
-            ensure!(c.policy.permits(ip), fail(403, DENIED));
-            let n = c
+            let scope = access.resolve(c, "POST", "/api/diagnostics")?;
+            let runtime = &c.maps[&scope.id];
+            let n = runtime
                 .graph
                 .nodes
                 .iter()
                 .find(|n| n.id == node && n.addresses.contains(&target))
                 .ok_or_else(|| fail(404, "Адрес не найден у выбранного узла"))?;
-            Ok((n.clone(), c.graph.settings.iperf.clone()))
+            ensure!(!runtime.policy.blocked(), fail(403, DENIED));
+            let ip = ip.ok_or_else(|| fail(422, UNRESOLVED))?;
+            ensure!(runtime.policy.permits(ip), fail(403, DENIED));
+            Ok((n.clone(), runtime.graph.settings.iperf.clone(), ip))
         })
         .await?;
     let mut start = json!({"type":"start","command":req.command,"target":ip});
@@ -253,9 +327,8 @@ pub async fn diagnostic(app: App, body: &[u8]) -> Result<Response> {
             Job::Process(cmd)
         }
         "tcp" => {
-            let mut p = req.ports.unwrap_or(n.tcp_ports);
-            ports(&mut p).map_err(|_| bad())?;
-            ensure!(!p.is_empty(), bad());
+            let p = req.ports.unwrap_or(n.tcp_ports);
+            ensure!(!p.is_empty(), fail(422, "Укажите хотя бы один TCP-порт"));
             Job::Tcp(p)
         }
         "iperf" | "iperf-reverse" => {

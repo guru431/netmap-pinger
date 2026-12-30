@@ -79,7 +79,9 @@ Click any image to open it at full size. The [gallery](docs/screenshots/README.m
 
 ## Getting started
 
-An [experimental Rust server](docs/rust.ru.md) runs one local map without Python. Build with `cargo build --release --locked` and start `target/release/netmap-pinger --port 55474`. It embeds the existing web UI and defaults to a separate SQLite file. Keep using the Python server below for accounts, multiple maps and shared deployments.
+The [Rust server](docs/rust.ru.md) embeds the web UI and runs without Python. Build with `cargo build --release --locked` and start `target/release/netmap-pinger --port 55474`. It defaults to a separate local SQLite file. For multiple maps and sign-in, run `target/release/netmap-pinger --create-admin` before starting the server. To check a Python database without upgrading the original, run `target/release/netmap-pinger rehearse --db var/netmap.sqlite`.
+
+The following instructions cover the Python server, which is still used by the supplied release installer.
 
 | Component | Requirement |
 | --- | --- |
