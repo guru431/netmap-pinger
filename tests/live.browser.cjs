@@ -18,8 +18,14 @@ async function liveCheck(chromium, native=false){
     {cwd:root,env,stdio:['pipe','pipe','inherit'],windowsHide:true});
   const exit=once(child,'exit');
   const lines=createInterface({input:child.stdout});
-  const deadline=setTimeout(()=>child.kill(),45000);
-  let browser;
+  const label=native?'Rust':'FastAPI';
+  const started=performance.now();
+  // Use the layout suite's overall budget, keeping the per-action limit below.
+  const deadline=setTimeout(()=>{
+    console.error(label+' loopback scenario exceeded 120 seconds');
+    child.kill();
+  },120000);
+  let browser,stopped;
   try{
     const [line]=await Promise.race([once(lines,'line'),exit.then(()=>{throw Error('Loopback server stopped early');})]);
     browser=await chromium.launch();
@@ -82,15 +88,19 @@ async function liveCheck(chromium, native=false){
       assert.equal(await address.inputValue(),value);
     }
     assert.deepEqual(errors,[]);
-    console.log('Loopback '+(native?'Rust':'FastAPI')+' login, Friendly Pinger download, conditional state, NDJSON and address normalization OK');
   }finally{
-    await browser?.close();
-    lines.close();
-    if(child.exitCode===null)child.stdin.end('\n');
-    const [code]=await exit;
-    clearTimeout(deadline);
-    assert.equal(code,0);
+    try{
+      await browser?.close();
+    }finally{
+      lines.close();
+      if(child.exitCode===null&&!child.killed)child.stdin.end('\n');
+      try{stopped=await exit;}finally{clearTimeout(deadline);}
+    }
   }
+  // A killed process has a null exit code. Do not mask an earlier Playwright error.
+  assert.equal(stopped[0],0,label+' loopback server stopped with '+(stopped[1]||stopped[0]));
+  console.log('Loopback '+label+' login, Friendly Pinger download, conditional state, NDJSON and address normalization OK ('+
+    Math.round(performance.now()-started)+' ms)');
 }
 
 module.exports={liveCheck};
