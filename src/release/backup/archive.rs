@@ -122,7 +122,7 @@ impl Options {
         Ok(())
     }
 
-    pub(super) fn archive(&self, archive: &Path) -> Result<()> {
+    pub(super) fn archive(&self, archive: &Path, running: impl Fn() -> Result<()>) -> Result<()> {
         let mount = self
             .backup_mount
             .as_deref()
@@ -133,6 +133,7 @@ impl Options {
             "Invalid encrypted backup retention"
         );
         let verify_mount = || -> Result<()> {
+            running()?;
             no_symlinks(archive)?;
             #[cfg(unix)]
             {

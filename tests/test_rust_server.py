@@ -21,7 +21,7 @@ from netmap.accounts import Accounts, hash_password
 from netmap.app import create_app
 from netmap.export_friendly import DiagramLayout, export_friendly
 from netmap.import_friendly import convert
-from netmap.model import Graph, replacement_preview
+from netmap.model import Graph, address, replacement_preview
 from netmap.store import Store, writer_lock
 
 pytestmark = pytest.mark.integration
@@ -135,6 +135,39 @@ def test_native_database_round_trip_and_guards(binary, tmp_path):
     with closing(Store(dest, clock=lambda: 1300)) as copy:
         assert copy.graph().name == "Second"
         assert copy.conn.execute("SELECT COUNT(*) FROM probe_statistics").fetchone()[0] == 3
+
+
+def test_native_editor_follows_python_json_and_idna_forms(binary, tmp_path):
+    names = ["ſite.example", "ͅ.test", "пример。рф", "✈️.test", "STRAẞE.example", "xn--a.example",
+             "Μάϊος.test", "Ꭰ.test", "Ⴀ.test", "גיל.example", "Сеть_1.test", "💻.test"]
+    rejected = ["foo。", "name..test", "xn--я.test", "אabc.test", "bad\ue000.example"]
+    def row(value):
+        try:
+            return {"target": address(value)}
+        except ValueError as exc:
+            return {"error": str(exc)}
+    data = {"revision": "0.0", "settings": {"timeout": ".4", "concurrency": 3.0},
+            "nodes": [{"id": "test", "x": "1_000", "y": "-3e1", "name": "Office", "addresses": names,
+                       "enabled": "YES", "netwatch": 0, "allow_offline": "on"}],
+            "edges": [{"id": "line", "points": [["-5", 2], [1, "7.0"]]}]}
+    graph = Graph.model_validate(data)
+    graph.revision = 1
+    with serve(binary, tmp_path / "forms.sqlite") as call:
+        assert call("api/map/addresses", names + rejected)["rows"] == [row(n) for n in names + rejected]
+        call("api/map", data, "PUT", 422, **{"Content-Type": "text/plain"})
+        call("api/map?map_id=1.0", data, "PUT", 422)
+        assert call("api/map?import_revision=0.0", data, "PUT",
+                    **{"Content-Type": "application/vnd.netmap+json"}) == graph.model_dump(mode="json")
+        state = call("api/state?map_id=1.0")
+        for key in graph.nodes[0].addresses:
+            if "xn--" in key:
+                try:
+                    displayed = key.encode("ascii").decode("idna")
+                except UnicodeError:
+                    assert key not in state["idna"]
+                else:
+                    assert state["idna"][key] == displayed
+        assert "graph" not in call("api/state?revision=1.0&generation=" + state["generation"])
 
 
 def test_restricted_monitor_and_automatic_account_mode(binary, tmp_path):
@@ -481,6 +514,8 @@ def test_loopback_tcp_diagnostics_and_external_writer(binary, tmp_path):
 @pytest.mark.parametrize("standalone", [False, True])
 def test_netwatch_local_smtp_fixture(binary, tmp_path, standalone):
     # This fixture implements only an in-memory sink. It cannot deliver or forward mail.
+    from email import message_from_bytes, policy
+
     received = []
 
     def smtp(server):
@@ -496,8 +531,10 @@ def test_netwatch_local_smtp_fixture(binary, tmp_path, standalone):
                     return
                 if command == b"DATA":
                     client.sendall(b"354 Ready\r\n")
+                    message = bytearray()
                     while (chunk := stream.readline()) not in (b".\r\n", b""):
-                        received.append(chunk)
+                        message.extend(chunk)
+                    received.append(bytes(message))
                     accepted += 1
                     if standalone and accepted == 2:
                         client.sendall(b"554 private server response\r\n")
@@ -536,6 +573,11 @@ def test_netwatch_local_smtp_fixture(binary, tmp_path, standalone):
         assert not worker.is_alive()
     assert b"recipient@example.invalid" in b"".join(received)
     assert b"".join(received).count(b"@netmap.invalid>") == 2
+    for raw in received:
+        message = message_from_bytes(raw, policy=policy.default)
+        assert message["Date"] and message["MIME-Version"] == "1.0"
+        assert message.get_content_charset() == "utf-8"
+        assert message.get_content().strip() == ("sample" if standalone else "Проверка настроек Netwatch.")
 
 
 def test_native_smtp_worker_rejects_bad_batches_without_disclosing_fields(binary, tmp_path):

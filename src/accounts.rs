@@ -1,18 +1,15 @@
 //! SQLite transactions shared by account administration, topology writes and offline restores.
 use crate::{
-    api::{fail, quota_error},
+    api::{bad, fail, quota_error},
     auth::User,
     model::Graph,
     store::{Map, rows, topology_status},
 };
 use anyhow::{Result, ensure};
-use ipnet::{IpNet, Ipv4Net};
+use ipnet::IpNet;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde_json::{Value, json};
-use std::{
-    collections::HashMap,
-    net::{IpAddr, Ipv4Addr},
-};
+use std::{collections::HashMap, net::IpAddr};
 
 const PERSONAL_MAPS: i64 = 5;
 const PERSONAL_TARGETS: i64 = 500;
@@ -221,6 +218,11 @@ pub fn check_quota(
 /// Insert in the caller's transaction. Restore inserts an archived map, so callers
 /// decide whether active polling quota applies before using this function.
 pub fn insert_map(db: &Connection, graph: &Graph, owner: Option<i64>) -> Result<i64> {
+    let policy = if owner.is_some() {
+        network_values(probe_policy(db, None)?)
+    } else {
+        Value::Null
+    };
     db.execute(
         "INSERT INTO topology(revision,body) VALUES(0,?)",
         [serde_json::to_string(graph)?],
@@ -230,31 +232,76 @@ pub fn insert_map(db: &Connection, graph: &Graph, owner: Option<i64>) -> Result<
         db.execute("INSERT INTO map_owners VALUES (?,?)", (id, owner))?;
         update_usage(db, id, graph, true)?;
         check_storage(db, owner, 0)?;
-        // No setting means block all. An explicitly saved JSON null removes network restrictions.
-        db.execute("INSERT INTO map_probe_policy
-            SELECT ?,networks FROM (SELECT coalesce((SELECT networks FROM personal_probe_defaults WHERE id=1),'[]') AS networks)
-            WHERE networks<>'null'", [id])?;
+        if !policy.is_null() {
+            db.execute(
+                "INSERT INTO map_probe_policy VALUES (?,?)",
+                (id, policy.to_string()),
+            )?;
+        }
     }
     Ok(id)
 }
 
-pub fn parse_network(raw: &str) -> Result<IpNet> {
-    let s = raw.trim();
-    let mut net = if let Ok(ip) = s.parse::<IpAddr>() {
-        IpNet::from(ip)
-    } else if let Some((addr, mask)) = s.split_once('/')
-        && mask.contains('.')
-    {
-        // Python ip_network accepts dotted IPv4 netmasks and inverse masks.
-        let addr = addr.parse::<Ipv4Addr>()?;
-        let mask = mask.parse::<Ipv4Addr>()?;
-        IpNet::V4(
-            Ipv4Net::with_netmask(addr, mask)
-                .or_else(|_| Ipv4Net::with_netmask(addr, Ipv4Addr::from(!u32::from(mask))))?,
+pub(crate) fn networks(raw: &Value) -> Result<Option<Vec<IpNet>>> {
+    if raw.is_null() {
+        return Ok(None);
+    }
+    let values = raw
+        .as_array()
+        .filter(|values| values.len() <= 100)
+        .ok_or_else(bad)?;
+    let mut result = Vec::new();
+    for value in values {
+        let s = value
+            .as_str()
+            .filter(|s| s.chars().count() <= 60)
+            .ok_or_else(bad)?;
+        let net =
+            parse_network(s).map_err(|_| fail(422, "Укажите адреса или сети в формате CIDR"))?;
+        if !result.contains(&net) {
+            result.push(net)
+        }
+    }
+    Ok(Some(result))
+}
+
+pub(crate) fn network_values(nets: Option<Vec<IpNet>>) -> Value {
+    json!(nets.map(|v| v.iter().map(ToString::to_string).collect::<Vec<_>>()))
+}
+
+pub(crate) fn probe_policy(db: &Connection, id: Option<i64>) -> Result<Option<Vec<IpNet>>> {
+    let raw = if let Some(id) = id {
+        db.query_row(
+            "SELECT CASE WHEN p.map_id IS NOT NULL THEN coalesce(p.networks,'null') END
+             FROM topology t LEFT JOIN map_probe_policy p ON p.map_id=t.id WHERE t.id=?",
+            [id],
+            |r| r.get::<_, Option<String>>(0),
         )
+        .optional()?
+        .ok_or_else(|| fail(404, "Карта не найдена"))?
     } else {
-        s.parse::<IpNet>()?
+        Some(
+            db.query_row(
+                "SELECT networks FROM personal_probe_defaults WHERE id=1",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or_else(|| "[]".into()),
+        )
     };
+    let Some(raw) = raw else { return Ok(None) };
+    let parsed = networks(&serde_json::from_str(&raw)?)?;
+    // Only the default can store JSON null. An unrestricted map has no row at all.
+    ensure!(
+        id.is_none() || parsed.is_some(),
+        "Некорректная политика опроса"
+    );
+    Ok(parsed)
+}
+
+fn parse_network(raw: &str) -> Result<IpNet> {
+    let mut net = crate::model::ip_interface(raw.trim())?;
     ensure!(net == net.trunc(), "Некорректная сеть");
     if let IpAddr::V6(v6) = net.addr()
         && net.prefix_len() >= 96

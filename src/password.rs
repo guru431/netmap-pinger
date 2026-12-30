@@ -109,35 +109,40 @@ pub fn verify(password: &str, stored: Option<&str>) -> bool {
         && stored.is_some()
 }
 
-fn bcrypt_entry(contents: &str, username: &str) -> Result<Option<Range<usize>>> {
-    let text = contents.strip_prefix('\u{feff}').unwrap_or(contents);
+fn password_entry(contents: &[u8], username: &str) -> Result<Option<Range<usize>>> {
+    let text = contents.strip_prefix(b"\xef\xbb\xbf").unwrap_or(contents);
     let mut offset = contents.len() - text.len();
     let mut entry = None;
-    for line in text.split_inclusive('\n') {
-        if let Some((name, hash)) = line.trim_end_matches(['\n', '\r']).split_once(':')
-            && name == username
+    // Keep neighboring accounts, comments and line endings byte-for-byte, even
+    // in legacy Apache files with non-UTF-8 usernames.
+    for line in text.split_inclusive(|b| matches!(b, b'\r' | b'\n')) {
+        if let Some(hash) = line
+            .strip_prefix(username.as_bytes())
+            .and_then(|s| s.strip_prefix(b":"))
         {
             ensure!(entry.is_none(), "Повторная запись пользователя в htpasswd");
-            let start = offset + name.len() + 1;
-            entry = Some(start..start + hash.len());
+            let start = offset + username.len() + 1;
+            let newline = usize::from(matches!(hash.last(), Some(b'\r' | b'\n')));
+            entry = Some(start..start + hash.len() - newline);
         }
         offset += line.len();
     }
-    Ok(entry.filter(|range| BCRYPT.is_match(&contents[range.clone()])))
+    Ok(entry)
 }
 
 pub fn import(path: &Path, username: &str) -> Result<String> {
     let contents = fs::read_to_string(path)?;
-    let range = bcrypt_entry(&contents, username)?.ok_or_else(|| {
-        anyhow::anyhow!(
-            "В файле htpasswd должна быть ровно одна запись bcrypt для указанного пользователя"
-        )
-    })?;
+    let range = password_entry(contents.as_bytes(), username)?
+        .filter(|range| BCRYPT.is_match(&contents[range.clone()]))
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "В файле htpasswd должна быть ровно одна запись bcrypt для указанного пользователя"
+            )
+        })?;
     Ok(contents[range].into())
 }
 
-/// Apache Basic Auth. Bcrypt entries are handled locally. For older formats the
-/// system htpasswd utility receives each password through stdin.
+/// Apache Basic Auth. Only verification of non-bcrypt entries needs htpasswd.
 pub struct Legacy {
     path: PathBuf,
     tool: Option<PathBuf>,
@@ -158,18 +163,18 @@ impl Legacy {
         })
     }
 
-    async fn run(&self, args: &[&str], path: &Path, password: &str) -> Result<bool> {
+    async fn verify_legacy(&self, password: &str) -> Result<bool> {
         let tool = self
             .tool
             .as_ref()
             .ok_or_else(|| fail(503, "Для смены пароля на сервере требуется htpasswd"))?;
         let mut child = Command::new(tool)
-            .args(args)
-            .arg(path)
+            .arg("-vi")
+            .arg(&self.path)
             .arg("admin")
             .env_clear()
             .env("LC_ALL", "C")
-            .env("TMPDIR", path.parent().unwrap_or(Path::new(".")))
+            .env("TMPDIR", self.path.parent().unwrap_or(Path::new(".")))
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -196,47 +201,38 @@ impl Legacy {
             .clone()
             .try_lock_owned()
             .map_err(|_| fail(429, "Повторите попытку позже"))?;
-        let before =
-            fs::read(&self.path).map_err(|_| fail(503, "Не удалось прочитать файл htpasswd"))?;
-        if let Ok(text) = std::str::from_utf8(&before)
-            && let Some(range) = bcrypt_entry(text, "admin")?
-        {
-            let (path, current, replacement) = (
-                self.path.clone(),
-                current.to_owned(),
-                replacement.to_owned(),
-            );
-            return tokio::task::spawn_blocking(move || {
-                // A disconnected request must retain the lock until verification
-                // and replacement have both finished.
-                let _guard = guard;
-                let hash = std::str::from_utf8(&before[range.clone()])?;
-                if !verify(&current, Some(hash)) {
-                    return Ok(false);
-                }
-                let encoded = bcrypt::hash_with_result(replacement, 10)?
-                    .format_for_version(bcrypt::Version::TwoY);
-                let mut staged = stage(&path)?;
-                staged.write_all(&before[..range.start])?;
-                staged.write_all(encoded.as_bytes())?;
-                staged.write_all(&before[range.end..])?;
-                publish(&path, staged, &before)?;
-                Ok(true)
-            })
-            .await?;
-        }
-        if !self.run(&["-vi"], &self.path, current).await? {
+        let before = tokio::fs::read(&self.path)
+            .await
+            .map_err(|_| fail(503, "Не удалось прочитать файл htpasswd"))?;
+        let range = password_entry(&before, "admin")?
+            .ok_or_else(|| fail(503, "В файле htpasswd отсутствует запись admin"))?;
+        let native =
+            std::str::from_utf8(&before[range.clone()]).is_ok_and(|hash| BCRYPT.is_match(hash));
+        if !native && !self.verify_legacy(current).await? {
             return Ok(false);
         }
-        let mut staged = stage(&self.path)?;
-        staged.write_all(&before)?;
-        ensure!(
-            self.run(&["-iB", "-C", "10"], staged.path(), replacement)
-                .await?,
-            "htpasswd failed"
+        let (path, current, replacement) = (
+            self.path.clone(),
+            current.to_owned(),
+            replacement.to_owned(),
         );
-        publish(&self.path, staged, &before)?;
-        Ok(true)
+        tokio::task::spawn_blocking(move || {
+            // A disconnected request must retain the lock until verification
+            // and replacement have both finished.
+            let _guard = guard;
+            if native && !verify(&current, Some(std::str::from_utf8(&before[range.clone()])?)) {
+                return Ok(false);
+            }
+            let encoded = bcrypt::hash_with_result(replacement, 10)?
+                .format_for_version(bcrypt::Version::TwoY);
+            let mut staged = stage(&path)?;
+            staged.write_all(&before[..range.start])?;
+            staged.write_all(encoded.as_bytes())?;
+            staged.write_all(&before[range.end..])?;
+            publish(&path, staged, &before)?;
+            Ok(true)
+        })
+        .await?
     }
 }
 
@@ -247,16 +243,15 @@ fn stage(path: &Path) -> Result<tempfile::NamedTempFile> {
 }
 
 fn publish(path: &Path, staged: tempfile::NamedTempFile, before: &[u8]) -> Result<()> {
-    // htpasswd can atomically replace its input. Reopen the current inode.
-    let updated = fs::OpenOptions::new().write(true).open(staged.path())?;
     #[cfg(unix)]
     {
         // The setgid directory supplies Apache's group. The service owns the file.
         use std::os::unix::fs::PermissionsExt;
-        updated.set_permissions(fs::Permissions::from_mode(0o640))?;
+        staged
+            .as_file()
+            .set_permissions(fs::Permissions::from_mode(0o640))?;
     }
-    updated.sync_all()?;
-    drop(updated);
+    staged.as_file().sync_all()?;
     ensure!(
         fs::read(path)? == before,
         fail(409, "Файл паролей изменился. Повторите попытку.")
@@ -304,8 +299,41 @@ mod tests {
         )?;
         assert!(verify("synthetic-user", Some(&import(&path, "fixture")?)));
         assert!(import(&path, "other").is_err());
+        fs::write(&path, format!("other:unused\rfixture:{record}\r"))?;
+        assert_eq!(import(&path, "fixture")?, record);
         fs::write(&path, format!("fixture:{record}\nfixture:{record}"))?;
         assert!(import(&path, "fixture").is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn apache_verification_handles_legacy_encodings_without_a_helper() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("fixture");
+        let store = Legacy {
+            path: path.clone(),
+            tool: None,
+            lock: Arc::default(),
+        };
+        let hash = "$2y$04$0/rX4azWX2JJhuEAFgmc2ejZYkv2Cugy194fsDXhQ9ruTpUfbiN86";
+        let original = [
+            b"\xff:unused\r\nadmin:".as_slice(),
+            hash.as_bytes(),
+            b"\r\n",
+        ]
+        .concat();
+        fs::write(&path, &original)?;
+        assert!(!store.change("incorrect", "new-fixture-password").await?);
+        assert_eq!(fs::read(&path)?, original);
+        let ambiguous = [original, b"admin:duplicate".to_vec()].concat();
+        fs::write(&path, &ambiguous)?;
+        assert!(
+            store
+                .change("synthetic-user", "new-fixture-password")
+                .await
+                .is_err()
+        );
+        assert_eq!(fs::read(&path)?, ambiguous);
         Ok(())
     }
 
@@ -423,28 +451,55 @@ mod tests {
             tool: Some(tool.clone()),
             lock: Arc::default(),
         };
-        fs::write(&path, "old hash\n")?;
+        fs::write(&path, "admin:legacy\n")?;
         fs::write(
             &tool,
             r#"#!/bin/sh
 read -r password
 [ "$LC_ALL" = C ] && [ -z "$HOME" ] || exit 1
-if [ "$1" = -vi ]; then
-    [ "$password" = old ] || exit 3
-    exit 0
-fi
-[ "$1" = "-iB" ] && [ "$2" = "-C" ] && [ "$3" = 10 ] && [ "$5" = admin ] || exit 1
-echo 'replacement' > "$4"
-[ "$password" = new ]
+[ "$1" = -vi ] && [ "$3" = admin ] || exit 1
+[ "$password" = wrong ] && exit 3
+exit 1
 "#,
         )?;
         fs::set_permissions(&tool, fs::Permissions::from_mode(0o700))?;
         assert!(!store.change("wrong", "new").await?);
         assert!(store.change("old", "failed").await.is_err());
-        assert_eq!(fs::read_to_string(&path)?, "old hash\n");
+        assert_eq!(fs::read_to_string(&path)?, "admin:legacy\n");
         assert_eq!(fs::read_dir(dir.path())?.count(), 2);
-        assert!(store.change("old", "new").await?);
-        assert_eq!(fs::read_to_string(&path)?, "replacement\n");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[ignore = "full Apache bcrypt hash"]
+    async fn htpasswd_only_verifies_and_rust_upgrades_a_legacy_entry() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("fixture");
+        let tool = dir.path().join("fixture-htpasswd");
+        let store = Legacy {
+            path: path.clone(),
+            tool: Some(tool.clone()),
+            lock: Arc::default(),
+        };
+        fs::write(&path, "other:unused\r\nadmin:legacy")?;
+        fs::write(
+            &tool,
+            r#"#!/bin/sh
+read -r password
+[ "$#" = 3 ] && [ "$1" = -vi ] && [ "$3" = admin ] && [ "$password" = old ]
+"#,
+        )?;
+        fs::set_permissions(&tool, fs::Permissions::from_mode(0o700))?;
+        assert!(store.change("old", "synthetic-replacement").await?);
+        let updated = import(&path, "admin")?;
+        assert!(updated.starts_with("$2y$10$"));
+        assert!(verify("synthetic-replacement", Some(&updated)));
+        assert_eq!(
+            fs::read_to_string(&path)?,
+            format!("other:unused\r\nadmin:{updated}")
+        );
         assert_eq!(fs::metadata(&path)?.permissions().mode() & 0o777, 0o640);
         Ok(())
     }

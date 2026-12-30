@@ -77,19 +77,60 @@ fn service_must_monitor_the_guarded_database() -> Result<()> {
     };
     assert!(check("--fd 3").is_ok());
     assert!(check("--fd=3 --no-monitor").is_err());
+    assert!(check("--fd=3 --root-path /map").is_ok());
+    assert!(check("--fd=3 --root-path /map/../invalid").is_err());
     assert!(check("--fd=3 --db=other.sqlite").is_err());
     assert!(check("--fd=3 --create-admin").is_err());
     assert!(check("--port 0").is_err());
-    assert!(check_config("NETMAP_SMTP_LOCAL=1\nNETMAP_SMTP_HOST='127.0.0.1'").is_ok());
+    assert!(
+        check_config(
+            "NETMAP_SMTP_LOCAL=1\nNETMAP_SMTP_HOST='127.0.0.1'",
+            "localhost"
+        )
+        .is_ok()
+    );
+    assert!(check_config("NETMAP_HOSTS='host.example, localhost'", "HOST.EXAMPLE:443").is_ok());
     for line in [
         "NETMAP_HISTORY_RETENTION_DAYS=-1",
+        "NETMAP_HOSTS=*",
+        "NETMAP_HOSTS=unrelated.invalid",
+        "NETMAP_SMTP_PORT",
         "NETMAP_SMTP_PORT=0",
         "NETMAP_SMTP_TLS=plain",
+        "NETMAP_SMTP_HOST=smtp.invalid\nNETMAP_SMTP_SENDER=invalid",
         "NETMAP_TIMEZONE=Invalid",
         "NETMAP_SMTP_LOCAL=1\nNETMAP_SMTP_HOST=example.invalid",
     ] {
-        assert!(check_config(line).is_err());
+        assert!(check_config(line, "localhost").is_err());
     }
+    Ok(())
+}
+
+#[test]
+fn service_rehearsal_must_describe_the_installers_actual_copy() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let path = temp.path().join("verify.sqlite");
+    let db = rusqlite::Connection::open(&path)?;
+    db.execute_batch("CREATE TABLE probes(ts INTEGER)")?;
+    assert!(preflight_input(&path).is_err());
+    db.execute_batch(
+        r#"CREATE TABLE topology(id INTEGER PRIMARY KEY,revision INTEGER,body TEXT);
+        INSERT INTO topology VALUES(1,8,'{"nodes":[],"edges":[]}');
+        CREATE TABLE history(started_at REAL,last_at REAL);
+        INSERT INTO history VALUES(10,12);"#,
+    )?;
+    let original = preflight_input(&path)?;
+    let mut report = json!({"before":original.0,"after":original.0,"guarded":true,
+        "contents":{"before":original.1,"after":original.1,"differences":[]}});
+    let valid = serde_json::to_vec(&report)?;
+    assert_eq!(preflight_output(&valid, &original)?, report);
+    db.execute_batch("UPDATE topology SET revision=9")?;
+    let newer = preflight_input(&path)?;
+    assert_eq!(original.0, newer.0);
+    assert!(preflight_output(&valid, &newer).is_err());
+    report["contents"]["before"]["history"]["count"] = json!(0);
+    report["contents"]["after"]["history"]["count"] = json!(0);
+    assert!(preflight_output(&serde_json::to_vec(&report)?, &original).is_err());
     Ok(())
 }
 
@@ -110,6 +151,9 @@ enum Scenario {
     Incompatible,
     BrokenSchema,
     FailedRollback,
+    PreflightFailed,
+    SchemaRace,
+    Interrupted,
 }
 
 struct TestService<'a> {
@@ -120,10 +164,18 @@ struct TestService<'a> {
 
 impl install::Service for TestService<'_> {
     fn preflight(&self, release: &Path, database: &Path) -> Result<Value> {
+        ensure!(
+            self.scenario != Scenario::PreflightFailed,
+            "Required program is missing"
+        );
         if self.scenario == Scenario::Incompatible && release == Path::new("old") {
             bail!("Previous topology reader rejected the candidate");
         }
-        let hash = backup::with_database(database, rehearse::schema)?;
+        let hash = if self.scenario == Scenario::SchemaRace {
+            "0".repeat(64)
+        } else {
+            backup::with_database(database, rehearse::schema)?
+        };
         let changed = self.scenario == Scenario::Changed;
         Ok(json!({"before":hash,"after":hash,"guarded":true,
             "contents":{"before":{"nodes":1},"after":{"nodes":if changed {2} else {1}},"differences":[]}}))
@@ -132,6 +184,9 @@ impl install::Service for TestService<'_> {
     fn units(&self, action: &str) -> Result<()> {
         assert!(self.options.guard().exists());
         self.actions.borrow_mut().push(action.to_owned());
+        if self.scenario == Scenario::Interrupted && action == "start" {
+            self.options.interrupted.store(true, Ordering::Release);
+        }
         Ok(())
     }
 
@@ -178,6 +233,9 @@ fn failed_deployment_preserves_compatible_writes_and_backs_up_incompatible_ones(
         (Incompatible, false, "rolled_back"),
         (BrokenSchema, false, "rolled_back"),
         (FailedRollback, false, "rollback_failed"),
+        (PreflightFailed, false, "preflight_failed"),
+        (SchemaRace, false, "rolled_back"),
+        (Interrupted, false, "rolled_back"),
     ] {
         let dir = tempfile::tempdir()?;
         let mut opts = Wrapper::try_parse_from([
@@ -214,8 +272,18 @@ fn failed_deployment_preserves_compatible_writes_and_backs_up_incompatible_ones(
         let data: Value = serde_json::from_slice(&fs::read(report)?)?;
         assert_eq!(data["result"], result);
         let actions = service.actions.borrow();
-        if scenario == Changed {
+        if matches!(scenario, Changed | PreflightFailed) {
             assert!(actions.is_empty());
+        } else if scenario == SchemaRace {
+            assert_eq!(data["failed_stage"], "backup_database");
+            assert_eq!(actions[..], ["stop", "stop", "start", "verify"]);
+        } else if scenario == Interrupted {
+            assert_eq!(data["failed_stage"], "start_candidate");
+            assert_eq!(data["error"], "Release interrupted");
+            assert_eq!(
+                actions[..],
+                ["stop", "new", "start", "stop", "old", "start", "verify"]
+            );
         } else {
             assert_eq!(actions[..4], ["stop", "new", "start", "verify"]);
             if first {
@@ -229,7 +297,13 @@ fn failed_deployment_preserves_compatible_writes_and_backs_up_incompatible_ones(
                 Ok(db.query_row("SELECT ts FROM probes", [], |r| r.get::<_, i64>(0))?)
             })
         };
-        if matches!(scenario, Incompatible | BrokenSchema) {
+        if matches!(
+            scenario,
+            Changed | PreflightFailed | SchemaRace | Interrupted
+        ) {
+            assert_eq!(value(&opts.database)?, 1);
+            assert!(data["candidate_backup"].is_null());
+        } else if matches!(scenario, Incompatible | BrokenSchema) {
             assert_eq!(value(&opts.database)?, 1);
             assert_eq!(
                 value(
@@ -240,7 +314,7 @@ fn failed_deployment_preserves_compatible_writes_and_backs_up_incompatible_ones(
                 )?,
                 2
             );
-        } else if scenario != Changed {
+        } else {
             assert_eq!(value(&opts.database)?, 2);
             assert!(data["candidate_backup"].is_null());
         }

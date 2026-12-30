@@ -3,7 +3,7 @@ use crate::{
     model::{CHANNELS, Graph, Node},
     store::Map,
 };
-use anyhow::{Result, ensure};
+use anyhow::{Context as _, Result, ensure};
 use rusqlite::{OptionalExtension, Row, functions::Context, params};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet};
@@ -13,6 +13,20 @@ mod tests;
 
 pub(crate) const RETENTION: [(i64, i64); 3] = [(300, 2), (3600, 32), (86400, 367)];
 type Histogram = BTreeMap<i32, i64>;
+
+/// Python floors timestamps before grouping them into whole UTC buckets.
+/// A float-to-integer cast alone truncates pre-epoch observations toward zero.
+pub(crate) fn bucket(ts: f64, step: i64) -> Result<i64> {
+    let seconds = ts.floor();
+    ensure!(
+        (i64::MIN as f64..i64::MAX as f64).contains(&seconds),
+        "Invalid statistics timestamp"
+    );
+    (seconds as i64)
+        .div_euclid(step)
+        .checked_mul(step)
+        .context("Invalid statistics bucket")
+}
 
 // Keep the read/modify/write inside SQLite. The conflict clause skips this
 // function entirely for retries or samples older than the current bucket.
@@ -111,6 +125,66 @@ impl Measures {
             "loss":(self.sent>0).then(||100.*(self.sent-self.received) as f64/self.sent as f64)})
     }
 }
+pub(crate) struct Filters<'a> {
+    duration: i64,
+    step: i64,
+    selection: Selection<'a>,
+}
+
+enum Selection<'a> {
+    Compare(Vec<(&'a str, &'a str)>),
+    Page { query: &'a Query, number: usize },
+}
+
+impl<'a> Filters<'a> {
+    pub fn new(q: &'a Query, compare: bool) -> Result<Self> {
+        let (duration, step) = match q.get("period").unwrap_or("3h") {
+            "3h" => (10800, 300),
+            "1d" => (86400, 300),
+            "1w" => (7 * 86400, 3600),
+            "1m" => (30 * 86400, 7200),
+            "1y" => (365 * 86400, 86400),
+            _ => return Err(bad()),
+        };
+        let selection = if compare {
+            let series = q.all("series");
+            ensure!((2..=4).contains(&series.len()), bad());
+            ensure!(
+                series.iter().collect::<HashSet<_>>().len() == series.len(),
+                fail(422, "Выберите разные адреса для сравнения")
+            );
+            let mut bindings = Vec::new();
+            for binding in series {
+                let invalid = || fail(422, "Укажите узел и адрес");
+                let (id, t) = binding.split_once(':').ok_or_else(invalid)?;
+                ensure!(
+                    !t.is_empty() && id.chars().count() <= 100 && t.chars().count() <= 253,
+                    invalid()
+                );
+                bindings.push((id, t));
+            }
+            Selection::Compare(bindings)
+        } else {
+            q.lengths(&[("node_id", 100), ("site", 100), ("target", 253)])?;
+            let page = q.count("page", 1)?;
+            ensure!(
+                (1..=1_000_000).contains(&page)
+                    && q.get("channel").is_none_or(|s| CHANNELS.contains(&s)),
+                bad()
+            );
+            Selection::Page {
+                query: q,
+                number: page,
+            }
+        };
+        Ok(Self {
+            duration,
+            step,
+            selection,
+        })
+    }
+}
+
 impl Map<'_> {
     pub fn boundary(self, node: &str, target: &str) -> Result<Option<f64>> {
         let args = (self.id, node, target);
@@ -165,7 +239,7 @@ impl Map<'_> {
                 histogram=merge_rtt_histograms(histogram,excluded.histogram), last_at=excluded.last_at
             WHERE excluded.last_at > probe_statistics.last_at")?;
         for (step, _) in RETENTION {
-            let bucket = (ts / step as f64).floor() as i64 * step;
+            let bucket = bucket(ts, step)?;
             write.execute(params![
                 self.id,
                 target,
@@ -190,7 +264,7 @@ impl Map<'_> {
         for (step, days) in RETENTION {
             removed+=self.db.execute("DELETE FROM probe_statistics WHERE map_id=?1 AND (target,resolution,bucket) IN
                 (SELECT target,resolution,bucket FROM probe_statistics WHERE map_id=?1 AND resolution=?2 AND bucket<?3 ORDER BY bucket LIMIT 2000)",
-                (self.id,step,((ts - (days * 86400) as f64) / step as f64).floor() as i64 * step))?;
+                (self.id,step,bucket(ts - (days * 86400) as f64, step)?))?;
         }
         Ok(removed)
     }
@@ -217,7 +291,7 @@ impl Map<'_> {
                 let mut item = m.summary();
                 item["time"] = json!(bucket);
                 item["since"] = json!(boundary.map_or(bucket as f64, |b| b.max(bucket as f64)));
-                item["until"] = json!(((bucket + step) as f64).min(now));
+                item["until"] = json!((bucket as f64 + step as f64).min(now));
                 item
             })
             .collect();
@@ -227,76 +301,60 @@ impl Map<'_> {
             "summary":overall.summary(),"points":points}),
         )
     }
-    pub fn statistics(self, g: &Graph, q: &Query, now: f64, compare: bool) -> Result<Value> {
-        let (duration, step) = match q.get("period").unwrap_or("3h") {
-            "3h" => (10800, 300),
-            "1d" => (86400, 300),
-            "1w" => (7 * 86400, 3600),
-            "1m" => (30 * 86400, 7200),
-            "1y" => (365 * 86400, 86400),
-            _ => return Err(bad()),
-        };
-        let since = ((now - duration as f64) / step as f64).floor() as i64 * step;
+    pub fn statistics(self, g: &Graph, filters: Filters, now: f64) -> Result<Value> {
+        let Filters {
+            duration,
+            step,
+            selection,
+        } = filters;
+        let since = bucket(now - duration as f64, step)?;
         let mut out = json!({"since":since,"until":now,"step":step});
         let mut items = vec![];
-        if compare {
-            let series = q.all("series");
-            ensure!((2..=4).contains(&series.len()), bad());
-            ensure!(
-                series.iter().collect::<HashSet<_>>().len() == series.len(),
-                fail(422, "Выберите разные адреса для сравнения")
-            );
-            for binding in series {
-                let invalid = || fail(422, "Укажите узел и адрес");
-                let (id, t) = binding.split_once(':').ok_or_else(invalid)?;
-                ensure!(
-                    !t.is_empty() && id.chars().count() <= 100 && t.chars().count() <= 253,
-                    invalid()
-                );
-                let n = g
-                    .nodes
-                    .iter()
-                    .find(|n| n.id == id && n.addresses.iter().any(|a| a == t))
-                    .ok_or_else(|| fail(404, "Адрес не найден у выбранного узла"))?;
-                items.push(self.series(n, t, since, now, step)?);
-            }
-        } else {
-            q.lengths(&[("node_id", 100), ("site", 100), ("target", 253)])?;
-            let page = q.number("page", 1usize)?;
-            ensure!(
-                (1..=1000000).contains(&page)
-                    && q.get("channel").is_none_or(|s| CHANNELS.contains(&s)),
-                bad()
-            );
-            let mut count = 0;
-            for n in &g.nodes {
-                if q.get("node_id").is_some_and(|s| s != n.id)
-                    || q.get("site").is_some_and(|s| s != n.site)
-                {
-                    continue;
+        match selection {
+            Selection::Compare(series) => {
+                for (id, t) in series {
+                    let n = g
+                        .nodes
+                        .iter()
+                        .find(|n| n.id == id && n.addresses.iter().any(|a| a == t))
+                        .ok_or_else(|| fail(404, "Адрес не найден у выбранного узла"))?;
+                    items.push(self.series(n, t, since, now, step)?);
                 }
-                for t in n
-                    .addresses
-                    .iter()
-                    .map(String::as_str)
-                    .chain(n.addresses.is_empty().then_some(""))
-                {
-                    if q.get("target").is_some_and(|s| s != t)
-                        || q.get("channel").is_some_and(|s| {
-                            n.address_channels.get(t).map(String::as_str) != Some(s)
-                        })
+            }
+            Selection::Page {
+                query: q,
+                number: page,
+            } => {
+                let mut count = 0;
+                for n in &g.nodes {
+                    if q.get("node_id").is_some_and(|s| s != n.id)
+                        || q.get("site").is_some_and(|s| s != n.site)
                     {
                         continue;
                     }
-                    if count / 8 == page - 1 {
-                        items.push(self.series(n, t, since, now, step)?)
+                    for t in n
+                        .addresses
+                        .iter()
+                        .map(String::as_str)
+                        .chain(n.addresses.is_empty().then_some(""))
+                    {
+                        if q.get("target").is_some_and(|s| s != t)
+                            || q.get("channel").is_some_and(|s| {
+                                n.address_channels.get(t).map(String::as_str) != Some(s)
+                            })
+                        {
+                            continue;
+                        }
+                        if count / 8 == page - 1 {
+                            items.push(self.series(n, t, since, now, step)?)
+                        }
+                        count += 1;
                     }
-                    count += 1;
                 }
+                out["total"] = json!(count);
+                out["page"] = json!(page);
+                out["page_size"] = json!(8);
             }
-            out["total"] = json!(count);
-            out["page"] = json!(page);
-            out["page_size"] = json!(8);
         }
         out["items"] = Value::Array(items);
         Ok(out)

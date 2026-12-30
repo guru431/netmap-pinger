@@ -1,19 +1,35 @@
 //! One echo per approved address. Manual diagnostics continue to stream the OS utilities.
-use crate::monitor::Sample;
-use std::{net::IpAddr, time::Duration};
+use crate::monitor::{ProbeSlots, Sample};
+use std::{net::IpAddr, sync::Arc, time::Duration};
 
 fn down() -> Sample {
     Sample::new("down", None, "Нет ответа ICMP")
 }
 
+#[cfg(any(windows, all(test, target_os = "linux")))]
+async fn blocking<T: Send + 'static>(
+    slots: &Arc<ProbeSlots>,
+    operation: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    // Skip queued work if its binding was removed. Once IP Helper starts it
+    // owns the buffers and both concurrency slots until the OS call returns.
+    let slots = Arc::downgrade(slots);
+    tokio::task::spawn_blocking(move || {
+        let _slots = slots.upgrade()?;
+        Some(operation())
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
 #[cfg(windows)]
-async fn native(ip: IpAddr, deadline: Duration) -> Option<Sample> {
+async fn native(ip: IpAddr, deadline: Duration, slots: &Arc<ProbeSlots>) -> Option<Sample> {
     use ping_rs::{IpStatus, PingError};
-    // The blocking IP Helper API owns the buffers until it returns, including on timeout.
-    let result =
-        tokio::task::spawn_blocking(move || ping_rs::send_ping(&ip, deadline, &[0; 32], None))
-            .await
-            .ok()?;
+    let result = blocking(slots, move || {
+        ping_rs::send_ping(&ip, deadline, &[0; 32], None)
+    })
+    .await?;
     match result {
         Ok(reply) if reply.address == ip => {
             let rtt = if reply.rtt == 0 {
@@ -45,7 +61,7 @@ async fn native(ip: IpAddr, deadline: Duration) -> Option<Sample> {
 }
 
 #[cfg(target_os = "linux")]
-async fn native(ip: IpAddr, deadline: Duration) -> Option<Sample> {
+async fn native(ip: IpAddr, deadline: Duration, _slots: &Arc<ProbeSlots>) -> Option<Sample> {
     use socket2::{Domain, Protocol, Socket, Type};
     use tokio::{
         net::UdpSocket,
@@ -88,9 +104,9 @@ async fn native(ip: IpAddr, deadline: Duration) -> Option<Sample> {
     }
 }
 
-pub async fn ping(ip: IpAddr, seconds: f64) -> Sample {
+pub async fn ping(ip: IpAddr, seconds: f64, slots: Arc<ProbeSlots>) -> Sample {
     #[cfg(any(windows, target_os = "linux"))]
-    if let Some(sample) = native(ip, Duration::from_secs_f64(seconds)).await {
+    if let Some(sample) = native(ip, Duration::from_secs_f64(seconds), &slots).await {
         return sample;
     }
     crate::diagnostics::ping(ip, seconds).await
@@ -99,11 +115,43 @@ pub async fn ping(ip: IpAddr, seconds: f64) -> Sample {
 #[cfg(all(test, any(windows, target_os = "linux")))]
 mod tests {
     use super::*;
+    use tokio::sync::{Semaphore, oneshot};
+
+    #[tokio::test]
+    async fn cancelling_a_blocking_probe_preserves_global_and_owner_limits() {
+        let pool = Arc::new(Semaphore::new(1));
+        let owner = Arc::new(Semaphore::new(1));
+        let slots = Arc::new((
+            pool.clone().acquire_owned().await.unwrap(),
+            Some(owner.clone().acquire_owned().await.unwrap()),
+        ));
+        let (entered, started) = oneshot::channel();
+        let (release, wait) = oneshot::channel();
+        let task = tokio::spawn(async move {
+            blocking(&slots, move || {
+                entered.send(()).unwrap();
+                wait.blocking_recv().unwrap();
+            })
+            .await
+        });
+        started.await.unwrap();
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert!(pool.try_acquire().is_err() && owner.try_acquire().is_err());
+        release.send(()).unwrap();
+        let _pool_slot = pool.acquire().await.unwrap();
+        let _owner_slot = owner.acquire().await.unwrap();
+    }
+
     #[tokio::test]
     #[ignore = "requires local ICMP for IPv4 and IPv6"]
     async fn native_loopback() {
         for ip in ["127.0.0.1", "::1"] {
-            let sample = native(ip.parse().unwrap(), Duration::from_secs(2))
+            let slots = Arc::new((
+                Arc::new(Semaphore::new(1)).acquire_owned().await.unwrap(),
+                None,
+            ));
+            let sample = native(ip.parse().unwrap(), Duration::from_secs(2), &slots)
                 .await
                 .expect("native ICMP unavailable");
             assert_eq!(sample.status, "up", "{ip}");

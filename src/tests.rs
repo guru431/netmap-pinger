@@ -4,6 +4,7 @@ use axum::{
     body::{Body, to_bytes},
     http::{HeaderMap, Request},
 };
+use history::Filters;
 use monitor::Sample;
 use serde_json::{Value, json};
 use tower::ServiceExt;
@@ -75,7 +76,7 @@ fn graph() -> Value {
     json!({"nodes":[{"id":"a","name":"Маршрутизатор","site":"HQ","addresses":["192.0.2.1","HOST.EXAMPLE."],
         "address_channels":{"host.example":"wan"},"tcp_ports":[80,80,443],"x":30,"y":50}]})
 }
-async fn request(
+pub(super) async fn request(
     app: &App,
     method: &str,
     url: &str,
@@ -85,6 +86,7 @@ async fn request(
     let mut req = Request::builder()
         .method(method)
         .uri(url)
+        .header("content-type", "application/json")
         .header("host", "localhost");
     if let Some(g) = generation {
         req = req
@@ -103,6 +105,75 @@ async fn request(
         serde_json::from_slice(&raw).unwrap_or_default(),
     )
 }
+#[tokio::test]
+async fn declared_size_and_streamed_body_use_the_same_route_limit() {
+    let app = fixture();
+    for (url, size, status) in [
+        ("/api/map/addresses", 512 * 1024 + 1, 413),
+        ("/api/diagnostics", 8193, 413),
+        ("/api/map?map_id=2", model::MAX_BODY + 1, 404),
+        ("/api/map/preview", model::MAX_BODY + 1, 413),
+    ] {
+        let body = Body::from_stream(futures_util::stream::poll_fn(
+            |_| -> std::task::Poll<Option<Result<String, std::io::Error>>> {
+                panic!("rejected request body was polled")
+            },
+        ));
+        let res = api::router(app.clone())
+            .oneshot(
+                Request::post(url)
+                    .header("host", "localhost")
+                    .header("content-type", "application/json")
+                    .header("content-length", size)
+                    .header("x-netmap-request", "1")
+                    .body(body)
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status().as_u16(), status);
+    }
+    let req = Request::post("/api/maintenance")
+        .header("host", "localhost")
+        .header("content-type", "application/json")
+        .header("x-netmap-request", "1")
+        .body(Body::from_stream(futures_util::stream::iter([
+            Ok::<_, std::io::Error>(" ".repeat(4096)),
+            Ok(" ".to_owned()),
+        ])))
+        .unwrap();
+    assert_eq!(api::router(app).oneshot(req).await.unwrap().status(), 413);
+}
+
+#[tokio::test]
+async fn map_body_requires_json_after_authorization() {
+    let app = fixture();
+    for (url, content, expected) in [
+        ("/api/map?map_id=2", None, 404),
+        ("/api/map", None, 422),
+        ("/api/map", Some("text/plain"), 422),
+        (
+            "/api/map",
+            Some("Application/vnd.netmap+json; charset=UTF-8"),
+            200,
+        ),
+    ] {
+        let mut req = Request::builder()
+            .method("PUT")
+            .uri(url)
+            .header("host", "localhost")
+            .header("x-netmap-request", "1");
+        if let Some(content) = content {
+            req = req.header("content-type", content);
+        }
+        let res = api::router(app.clone())
+            .oneshot(req.body(Body::from(graph().to_string())).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(res.status().as_u16(), expected, "{url} {content:?}");
+    }
+}
+
 #[tokio::test]
 async fn map_boundary_and_conflicts() {
     let app = fixture();
@@ -154,6 +225,13 @@ async fn map_boundary_and_conflicts() {
         .2;
     assert_eq!(version["revision"], 2);
     assert_eq!(version["nodes"], saved.2["nodes"]);
+    for key in ["0", "2", "99999999999999999999999"] {
+        let url = format!("/api/map/versions/{key}");
+        let result = request(&app, "GET", &url, Value::Null, None).await;
+        assert_eq!(result.0, 404);
+        assert_eq!(result.2["detail"], "Версия карты не найдена");
+        assert!(!result.1.contains_key("x-netmap-error"));
+    }
 }
 
 #[tokio::test]
@@ -258,6 +336,43 @@ fn validates_before_normalization() {
     assert!(Graph::parse(v.to_string().as_bytes()).is_err());
 }
 #[tokio::test]
+async fn history_authorization_and_invalid_filters_precede_the_sqlite_snapshot() -> Result<()> {
+    let app = fixture();
+    // Deliberately leave the in-memory revision behind. Opening a report
+    // reader for this map would return a conflict.
+    app.core
+        .lock()
+        .unwrap()
+        .store
+        .db
+        .execute("UPDATE topology SET revision=1 WHERE id=1", [])?;
+    for (url, status) in [
+        ("/api/history?since=5&until=4&map_id=2", 404),
+        ("/api/history?since=5&until=4", 400),
+        ("/api/history?download=true&until=NaN", 400),
+        ("/api/history/sites?since=0&until=Infinity", 400),
+        ("/api/history?cursor=invalid", 400),
+        ("/api/history/objects?q=x", 422),
+        ("/api/history/objects?q=ab&cursor=invalid", 400),
+        ("/api/statistics?period=10m", 422),
+        ("/api/statistics?channel=bogus", 422),
+        ("/api/statistics?page=2.1", 422),
+        ("/api/statistics/compare?series=x:one&series=x:one", 422),
+        ("/api/statistics/compare?series=x:one&series=y", 422),
+        ("/api/statistics?page=2.0", 409),
+        ("/api/history?since=1_000&until=2_000&limit=1.0", 409),
+        ("/api/history?since=4&until=5", 409),
+    ] {
+        assert_eq!(
+            request(&app, "GET", url, Value::Null, None).await.0,
+            status,
+            "{url}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn reports_take_logical_time_from_their_sqlite_snapshot() -> Result<()> {
     let app = fixture();
     let generation = Some(app.generation.as_ref());
@@ -282,6 +397,7 @@ async fn reports_take_logical_time_from_their_sqlite_snapshot() -> Result<()> {
             .contains("netmap-history.json")
     );
     assert_eq!(history.2["until"], 1600_f64.next_up());
+    assert_eq!(history.2["since"], 1200. - 86400.);
     assert_eq!(history.2["items"][0]["status"], "up");
     let stats = request(&app, "GET", "/api/statistics", Value::Null, None).await;
     assert_eq!(stats.0, 200);
@@ -318,10 +434,10 @@ fn atomic_probes_gaps_and_reassignment() -> Result<()> {
     flush(&mut c, 1, &mut data)?;
     let map = c.map(1);
     let query = Query::parse("node_id=a&target=192.0.2.1&since=1100&until=1300");
-    let stats = map.statistics(&g, &query, 1300., false)?;
+    let stats = map.statistics(&g, statistics::Filters::new(&query, false)?, 1300.)?;
     assert_eq!(stats["items"][0]["summary"]["loss"], 50.);
     assert_eq!(stats["items"][0]["summary"]["rtt_ms"]["p95"], 24.);
-    let history = map.history(&query, &g, 1300., 45., false)?;
+    let history = map.history(Filters::new(&query, 1300., false)?, 1300., 45.)?;
     // At a tie the measured point (positive id) precedes its projected gap (negative id).
     assert_eq!(history["items"][0]["status"], "down");
     assert_eq!(history["items"][1]["status"], "gap");
@@ -333,7 +449,7 @@ fn atomic_probes_gaps_and_reassignment() -> Result<()> {
     c.maps.get_mut(&1).unwrap().graph = new;
     assert!(!flush(&mut c, 1, &mut data)?);
     assert_eq!(
-        c.state(1, 1302., false, None, (0, 2))?["nodes"]["b"]["addresses"][0]["status"],
+        c.state(1, 1302., false, None, None, (0, 2))?["nodes"]["b"]["addresses"][0]["status"],
         "unknown"
     );
     assert_eq!(c.map(1).boundary("b", t)?, Some(1301.));
@@ -409,14 +525,18 @@ fn shared_address_has_one_series_and_two_histories() -> Result<()> {
     data[0].1 = Sample::new("up", Some(1.0), "");
     flush(&mut c, 1, &mut data)?;
     let q = Query::parse("series=a:192.0.2.5&series=b:192.0.2.5");
-    let result = c.map(1).statistics(&c.maps[&1].graph, &q, 1220., true)?;
+    let result = c.map(1).statistics(
+        &c.maps[&1].graph,
+        statistics::Filters::new(&q, true)?,
+        1220.,
+    )?;
     assert_eq!(result["items"][0]["summary"]["sent"], 2);
     assert_eq!(result["items"][0]["summary"], result["items"][1]["summary"]);
     for id in ["a", "b"] {
         let query = Query::parse(&format!("since=1190&until=1220&node_id={id}&limit=1"));
         let history = c
             .map(1)
-            .history(&query, &c.maps[&1].graph, 1220., 45., false)?;
+            .history(Filters::new(&query, 1220., false)?, 1220., 45.)?;
         assert_eq!(history["items"][0]["status"], "up");
         let more = Query::parse(&format!(
             "since=1190&until=1220&node_id={id}&cursor={}",
@@ -424,7 +544,7 @@ fn shared_address_has_one_series_and_two_histories() -> Result<()> {
         ));
         assert_eq!(
             c.map(1)
-                .history(&more, &c.maps[&1].graph, 1220., 45., false)?["items"][0]["status"],
+                .history(Filters::new(&more, 1220., false)?, 1220., 45.)?["items"][0]["status"],
             "down"
         );
     }
@@ -448,11 +568,11 @@ fn site_overlap_retention_and_history_details() -> Result<()> {
         map.record((node, node, ""), "up", ts + 10., 45., "")?;
     }
     let q = Query::parse("since=1090&until=1120");
-    let group = map.history(&q, &g, 1120., 45., true)?;
+    let group = map.history(Filters::new(&q, 1120., true)?, 1120., 45.)?;
     assert_eq!(group["items"][0]["overlap_seconds"], 5.);
     assert_eq!(group["items"][0]["peak_nodes"], 2);
     let q = Query::parse("since=1101&until=1104&level=node&node_id=a");
-    let past = map.history(&q, &g, 1120., 45., false)?;
+    let past = map.history(Filters::new(&q, 1120., false)?, 1120., 45.)?;
     assert_eq!(past["items"][0]["detail"], "initial");
     map.prune_history(1116.)?;
     assert_eq!(map.since()?, Some(1110.));

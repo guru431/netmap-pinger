@@ -110,7 +110,18 @@ fn export(database: &Path, id: i64, output: &Path, clock: fn() -> f64) -> Result
     }
     let mut source = read_only(database)?;
     let db = source.transaction()?;
-    let mut graph = Map { db: &db, id }.graph()?;
+    // Export the stored document itself, as netmap.map_backup does. The
+    // server's compatibility reader can omit addresses from old maps.
+    let body: String = db
+        .query_row(
+            "SELECT CAST(body AS TEXT) FROM topology WHERE id=?",
+            [id],
+            |r| r.get(0),
+        )
+        .optional()?
+        .context("Map does not exist")?;
+    let mut graph =
+        Graph::strict_saved(body.as_bytes()).context("Invalid source map for backup")?;
     graph.settings.netwatch_recipient.clear();
     let latest: Option<f64> = db.query_row(
         "SELECT max(t) FROM (
@@ -282,7 +293,8 @@ fn restore_archive(
             .all(|&t| names.contains(t)),
         "Not a map backup"
     );
-    let mut header = archive.prepare("SELECT version,map_id,graph FROM map_data LIMIT 2")?;
+    let mut header =
+        archive.prepare("SELECT version,map_id,CAST(graph AS TEXT) FROM map_data LIMIT 2")?;
     let mut data = header.query([])?;
     let row = data.next()?.context("Missing map backup header")?;
     let version: i64 = row.get(0)?;
@@ -299,7 +311,7 @@ fn restore_archive(
     } else {
         None
     };
-    let mut graph = Graph::parse(raw.as_bytes())?;
+    let mut graph = Graph::strict_saved(raw.as_bytes())?;
     let revision = graph.revision;
     graph.revision = 0;
     graph.settings.netwatch_recipient.clear();
@@ -355,6 +367,9 @@ fn restore_archive(
 
 fn valid_target(target: &str) -> bool {
     address(target).is_ok_and(|clean| clean == target)
+        || target
+            .parse::<std::net::Ipv6Addr>()
+            .is_ok_and(|v| v.to_ipv4_mapped().is_some() && v.to_string() == target)
 }
 
 fn restore_history(

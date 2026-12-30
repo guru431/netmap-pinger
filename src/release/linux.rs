@@ -41,6 +41,31 @@ fn output(command: &mut Command) -> Result<String> {
     Ok(String::from_utf8(run(command, 90)?)?.trim().to_owned())
 }
 
+// Catch cancellation before creating the deployment marker. Finish any
+// in-flight filesystem/systemd operation, then take the normal rollback path.
+fn watch_interrupts(interrupted: Arc<AtomicBool>) -> Result<tokio::runtime::Runtime> {
+    use tokio::signal::unix::{SignalKind, signal};
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_io()
+        .build()?;
+    let (mut stop, mut interrupt) = {
+        let _entered = runtime.enter();
+        (
+            signal(SignalKind::terminate())?,
+            signal(SignalKind::interrupt())?,
+        )
+    };
+    runtime.spawn(async move {
+        tokio::select! {
+            _ = stop.recv() => {},
+            _ = interrupt.recv() => {}
+        }
+        interrupted.store(true, Ordering::Release);
+    });
+    Ok(runtime)
+}
+
 impl Options {
     pub fn execute(mut self) -> Result<()> {
         self.root = self.root.canonicalize()?;
@@ -87,7 +112,7 @@ impl Options {
                 self.backup.backup_archive.is_some(),
                 "Specify --backup-archive"
             );
-            return self.backup.rotate();
+            return self.backup.rotate(|| self.check_interrupted());
         }
         let sha = self.sha.as_deref().unwrap();
         let release = self.stage(sha)?;
@@ -120,6 +145,7 @@ impl Options {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => return Err(e.into()),
         };
+        let _signals = watch_interrupts(self.interrupted.clone())?;
         self.deploy(&self, &release, previous.as_deref())?;
         println!("Release active: {sha}");
         Ok(())
@@ -247,7 +273,10 @@ impl Options {
             "Service GID outside ping_group_range"
         );
         if self.env_file.try_exists()? {
-            check_config(&fs::read_to_string(&self.env_file)?)?;
+            check_config(
+                &fs::read_to_string(&self.env_file)?,
+                self.host.as_deref().context("Missing --host")?,
+            )?;
         }
         Ok(())
     }
@@ -285,8 +314,12 @@ impl Service for Options {
             .tempdir()?;
         let copy = scratch.path().join("verify.sqlite");
         backup::copy_database(database, &copy)?;
-        let before = backup::with_database(&copy, rehearse::schema)?;
-        chown(&copy, Some(uid), Some(gid))?;
+        let original = preflight_input(&copy)?;
+        for path in backup::files(&copy) {
+            if path.try_exists()? {
+                chown(&path, Some(uid), Some(gid))?;
+            }
+        }
         chown(scratch.path(), Some(uid), Some(gid))?;
         let (status, data) = capture(
             Command::new("runuser")
@@ -296,15 +329,11 @@ impl Service for Options {
                 .arg(copy),
             90,
         )?;
-        let report: Value = serde_json::from_slice(&data)?;
+        let report = preflight_output(&data, &original)?;
         // A failed rehearsal can still describe a data change. Keep that report for the operator.
         ensure!(
             status.success() || changed(&report)?,
             "Candidate preflight failed with {status}"
-        );
-        ensure!(
-            report["before"] == before,
-            "Candidate checked a different schema"
         );
         Ok(report)
     }
@@ -335,12 +364,20 @@ impl Service for Options {
     }
 
     fn verify(&self, release: &Path) -> Result<()> {
+        let sha = release
+            .file_name()
+            .and_then(|s| s.to_str())
+            .context("Missing release ID")?;
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
         let started = Instant::now();
         let mut progress = Progress::default();
         loop {
+            // A cancellation must not abort verification of the rollback.
+            if self.sha.as_deref() == Some(sha) {
+                self.check_interrupted()?;
+            }
             let data = self
                 .request(&runtime, "/api/health")
                 .ok()
@@ -367,10 +404,6 @@ impl Service for Options {
             "Service is running a different release"
         );
         // On rollback compare against the previous commit's page, not the installer's assets.
-        let sha = release
-            .file_name()
-            .and_then(|s| s.to_str())
-            .context("Missing release ID")?;
         let page = run(
             Command::new("git")
                 .arg("--no-replace-objects")

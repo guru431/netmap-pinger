@@ -209,14 +209,15 @@ fn measurements(db: &Connection, table: &str, first_column: &str, maps: &Value) 
     Ok(json!({"count":count,"first_at":first,"last_at":last,"by_map":parts}))
 }
 
-fn contents(db: &Connection) -> Result<Value> {
+pub(crate) fn contents(db: &Connection) -> Result<Value> {
     ensure!(
         !has_table(db, "map_data")? && has_table(db, "topology")? && has_table(db, "probes")?,
         "Expected a complete Netmap database, including topology and probes"
     );
     let mut maps = json!({});
     let mut nodes = 0;
-    let mut query = db.prepare("SELECT id, revision, body FROM topology ORDER BY id")?;
+    let mut query =
+        db.prepare("SELECT id, revision, CAST(body AS TEXT) FROM topology ORDER BY id")?;
     let mut rows = query.query([])?;
     while let Some(row) = rows.next()? {
         let id: i64 = row.get(0)?;
@@ -256,10 +257,9 @@ fn validate_maps(db: &Connection) -> Result<()> {
         map.graph()
             .with_context(|| format!("Invalid topology for map {id}"))?;
         let policy_error = || format!("Invalid probe policy for map {id}");
-        admin::current(db, Some(id)).with_context(policy_error)?;
         Policy::load(map).with_context(policy_error)?;
     }
-    let mut versions = db.prepare("SELECT id,body FROM topology_backups")?;
+    let mut versions = db.prepare("SELECT id,CAST(body AS TEXT) FROM topology_backups")?;
     let mut rows = versions.query([])?;
     while let Some(row) = rows.next()? {
         let id: i64 = row.get(0)?;

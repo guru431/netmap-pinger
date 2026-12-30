@@ -17,6 +17,10 @@ use std::{
     io::{Read, Seek, Write},
     path::{Path, PathBuf},
     process::{Command, ExitStatus, Stdio},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -60,6 +64,8 @@ pub struct Options {
     /// Number of recent releases to keep in addition to protected versions (0 disables cleanup).
     #[arg(long, default_value_t = 0)]
     keep_releases: usize,
+    #[arg(skip)]
+    interrupted: Arc<AtomicBool>,
 }
 
 fn run(command: &mut Command, seconds: u64) -> Result<Vec<u8>> {
@@ -156,6 +162,28 @@ fn changed(schema: &Value) -> Result<bool> {
     Ok(content["differences"] != json!([]) || content["before"] != content["after"])
 }
 
+// Record both schema and data from the private copy before handing it to the
+// service account. A schema hash alone cannot identify the maps in a snapshot.
+fn preflight_input(path: &Path) -> Result<(String, Value)> {
+    backup::with_database(path, |db| {
+        Ok((rehearse::schema(db)?, rehearse::contents(db)?))
+    })
+}
+
+fn preflight_output(bytes: &[u8], original: &(String, Value)) -> Result<Value> {
+    let report: Value =
+        serde_json::from_slice(bytes).context("Invalid release preflight report")?;
+    ensure!(
+        report["before"] == original.0,
+        "Candidate checked a different schema"
+    );
+    ensure!(
+        report["contents"]["before"] == original.1,
+        "Candidate checked different maps or measurements"
+    );
+    Ok(report)
+}
+
 #[derive(Default)]
 struct Progress {
     last: Option<(Value, Duration)>,
@@ -226,6 +254,7 @@ fn service_command(data: &str, current: &Path, database: &Path) -> Result<()> {
         .map_err(|_| anyhow::anyhow!("Invalid service arguments"))?;
     ensure!(
         parsed.fd == Some(3)
+            && crate::valid_root_path(&parsed.root_path)
             && !parsed.no_monitor
             && parsed.backup.is_none()
             && parsed.import_friendly.is_none()
@@ -242,14 +271,29 @@ fn service_command(data: &str, current: &Path, database: &Path) -> Result<()> {
     Ok(())
 }
 
-fn check_config(text: &str) -> Result<()> {
+fn check_config(text: &str, host: &str) -> Result<()> {
     let mut values = std::collections::BTreeMap::new();
     for line in text.lines() {
-        if let Some((key, value)) = line.split_once('=')
-            && key.trim().starts_with("NETMAP_")
-        {
+        let (key, value) = line.split_once('=').unwrap_or((line, ""));
+        if key.trim().starts_with("NETMAP_") {
             values.insert(key.trim(), value.trim().trim_matches(['\'', '"']));
         }
+    }
+    if let Some(raw) = values.get("NETMAP_HOSTS") {
+        let names = raw
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        ensure!(crate::valid_hosts(&names), "Invalid NETMAP_HOSTS");
+        let authority = host.parse::<axum::http::uri::Authority>()?;
+        ensure!(
+            names
+                .iter()
+                .any(|name| name.eq_ignore_ascii_case(authority.host())),
+            "--host is not permitted by NETMAP_HOSTS"
+        );
     }
     let get = |key, default| values.get(key).copied().unwrap_or(default);
     ensure!(
@@ -269,6 +313,14 @@ fn check_config(text: &str) -> Result<()> {
                 "localhost" | "127.0.0.1" | "::1"
             ),
             "Invalid local relay"
+        );
+    }
+    if let Some(sender) = values.get("NETMAP_SMTP_SENDER")
+        && !get("NETMAP_SMTP_HOST", "").is_empty()
+    {
+        ensure!(
+            sender.parse::<lettre::message::Mailbox>().is_ok(),
+            "Invalid NETMAP_SMTP_SENDER"
         );
     }
     for key in [

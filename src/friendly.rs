@@ -11,6 +11,7 @@ type Point = [u32; 2];
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Layout {
+    #[serde(deserialize_with = "crate::model::coerce::integer")]
     revision: i64,
     positions: BTreeMap<String, Point>,
     bends: BTreeMap<String, Vec<Point>>,
@@ -91,7 +92,8 @@ fn cp1251(text: &str) -> Vec<u8> {
         }
         let mut buf = [0; 4];
         let (data, _, err) = encoding_rs::WINDOWS_1251.encode(c.encode_utf8(&mut buf));
-        if err {
+        // 0x98 has no mapping in the original CP1251 codec.
+        if err || data.as_ref() == [0x98] {
             out.push(b'?')
         } else {
             out.extend_from_slice(&data)
@@ -241,6 +243,11 @@ pub fn export(g: &Graph, layout: Option<Layout>) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cp1251_export_replaces_unassigned_and_unrepresentable_characters() {
+        assert_eq!(cp1251("A\u{98}⛰Я"), b"A??\xDF");
+    }
 
     #[test]
     fn friendly_names_and_device_types_follow_unicode_matching() -> Result<()> {

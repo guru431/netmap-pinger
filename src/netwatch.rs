@@ -9,7 +9,7 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use lettre::{
     Message,
-    message::Mailbox,
+    message::{Mailbox, header::ContentType},
     transport::smtp::{
         self,
         authentication::{Credentials, DEFAULT_MECHANISMS},
@@ -194,6 +194,7 @@ impl Mailer {
                 .to(m.recipient.parse()?)
                 .message_id(Some(m.id))
                 .subject(&m.subject)
+                .header(ContentType::TEXT_PLAIN)
                 .body(m.body)?)
         };
         let Ok(message) = build() else {
@@ -490,8 +491,8 @@ fn remove(db: &Connection, id: &str, reason: &str) -> Result<()> {
     Ok(())
 }
 impl Core {
-    pub fn queue_size(&self, now: f64) -> Result<(usize, Option<f64>)> {
-        Ok(self.store.db.query_row(
+    pub fn queue_size(&self, now: f64) -> rusqlite::Result<(usize, Option<f64>)> {
+        self.store.db.query_row(
             "SELECT count(*),(SELECT queued_at FROM netwatch_outbox ORDER BY id LIMIT 1) FROM netwatch_outbox",
             [],
             |r| {
@@ -500,11 +501,11 @@ impl Core {
                     r.get::<_, Option<f64>>(1)?.map(|t| (now - t).max(0.)),
                 ))
             },
-        )?)
+        )
     }
     pub fn mail_info(&self, now: f64) -> Result<Value> {
+        use rusqlite::ErrorCode::{DatabaseBusy, DatabaseLocked, Unknown};
         let db = &self.store.db;
-        let (queued, oldest) = self.queue_size(now)?;
         let last: Option<f64> = db
             .query_row(
                 "SELECT last_delivered FROM netwatch_delivery WHERE id=1",
@@ -512,6 +513,29 @@ impl Core {
                 |r| r.get(0),
             )
             .optional()?;
+        let (queued, oldest) = match self.queue_size(now) {
+            Ok(size) => size,
+            Err(error)
+                if matches!(
+                    error.sqlite_error_code(),
+                    Some(DatabaseBusy | DatabaseLocked | Unknown)
+                ) || matches!(
+                    error,
+                    rusqlite::Error::InvalidColumnType(..) | rusqlite::Error::SqlInputError { .. }
+                ) =>
+            {
+                // Only an isolated queue failure gets a partial operations response.
+                // Propagate database-wide failures and never invent an empty queue.
+                db.query_row("SELECT revision FROM topology WHERE id=1", [], |row| {
+                    row.get::<_, i64>(0)
+                })?;
+                return Ok(
+                    json!({"status":"database_error","queued":null,"oldest_age":null,
+                    "last_delivered":last,"head":null,"events":[],"events_total":null}),
+                );
+            }
+            Err(error) => return Err(error.into()),
+        };
         let events=rows(db,"SELECT node_id,node_name,event,queued_at,attempts,delivered_at,failure FROM netwatch_delivery_events
             WHERE queued_at>=?1 OR delivered_at>=?1 OR message_id IN (SELECT message_id FROM netwatch_outbox) ORDER BY queued_at DESC,rowid DESC LIMIT 100",[now-30.*86400.])?;
         let count:i64=db.query_row("SELECT count(*) FROM netwatch_delivery_events WHERE queued_at>=?1 OR delivered_at>=?1 OR message_id IN (SELECT message_id FROM netwatch_outbox)",[now-30.*86400.],|r|r.get(0))?;
@@ -531,24 +555,29 @@ impl Core {
         tx.commit()?;
         Ok(())
     }
-    fn pending(&mut self) -> Result<Vec<Outgoing>> {
+    fn pending(&mut self) -> Result<(Vec<Outgoing>, Duration)> {
         let recipient = &self.maps[&1].graph.settings.netwatch_recipient;
+        let now = (self.clock)();
+        let idle = Duration::from_secs(RETRY_SECONDS);
         let mut stmt = self.store.db.prepare_cached(
             "SELECT message_id,subject,body,attempts,retry_at FROM netwatch_outbox ORDER BY id LIMIT ?",
         )?;
         let mut rows = stmt.query([MAIL_BATCH])?;
         let mut batch = Vec::new();
         while let Some(row) = rows.next()? {
-            if row.get::<_, f64>(4)? > (self.clock)() {
+            let retry_at = row.get::<_, f64>(4)?;
+            if retry_at > now {
                 if batch.is_empty() {
                     self.mail.status = "smtp_error";
-                    return Ok(batch);
+                    // A restart or a queue notification may leave less than a minute.
+                    let delay = (retry_at - now).min(idle.as_secs_f64());
+                    return Ok((batch, Duration::from_secs_f64(delay)));
                 }
                 break;
             }
             if recipient.is_empty() {
                 self.mail.status = "waiting_for_recipient";
-                return Ok(batch);
+                return Ok((batch, idle));
             }
             batch.push(Outgoing {
                 id: row.get(0)?,
@@ -564,7 +593,7 @@ impl Core {
         } else {
             "idle"
         };
-        Ok(batch)
+        Ok((batch, idle))
     }
 
     fn acknowledge(&mut self, receipts: &[Receipt], now: f64) -> Result<()> {
@@ -622,22 +651,22 @@ pub async fn test(
     access: crate::access::Access,
     revision: Option<i64>,
 ) -> Result<Value> {
-    let mailer = app
-        .mailer
-        .clone()
-        .ok_or_else(|| fail(409, "Настройте SMTP"))?;
     let recipient = app
         .work(move |c| {
             access.resolve(c, "POST", "/api/netwatch/test")?;
             let g = &c.maps[&1].graph;
             ensure!(revision.is_none_or(|r| r == g.revision), conflict());
-            ensure!(
-                !g.settings.netwatch_recipient.is_empty(),
-                fail(409, "Сохраните адрес получателя")
-            );
             Ok(g.settings.netwatch_recipient.clone())
         })
         .await?;
+    let mailer = app
+        .mailer
+        .clone()
+        .ok_or_else(|| fail(409, "Настройте SMTP"))?;
+    ensure!(
+        !recipient.is_empty(),
+        fail(409, "Сохраните адрес получателя")
+    );
     let slot = app
         .test_mail
         .clone()
@@ -708,13 +737,13 @@ pub async fn worker(app: App, mailer: Arc<Mailer>, stop: Arc<Notify>) {
         }
         let guarded = || !matches!(app.guarded(), Ok(false));
         let can_send = !guarded();
-        tokio::select! {
+        let delay = tokio::select! {
             biased;
             _=stop.notified()=>break,
             next=app.work(|c| {
-                c.pending().map(|batch| (batch,c.clock)).inspect_err(|_| c.mail.status = "database_error")
+                c.pending().map(|(batch,delay)| (batch,delay,c.clock)).inspect_err(|_| c.mail.status = "database_error")
             }), if can_send=>match next {
-                Ok((messages, clock)) if !messages.is_empty()=>{
+                Ok((messages, _, clock)) if !messages.is_empty()=>{
                     let session = tokio::sync::Mutex::new(None);
                     let receipts = send_batch(messages, guarded, |msg| async {
                         let mut connection = session.lock().await;
@@ -726,15 +755,18 @@ pub async fn worker(app: App, mailer: Arc<Mailer>, stop: Arc<Notify>) {
                     }
                     continue;
                 }
-                Ok(_)=>{},
-                Err(_)=>eprintln!("Netwatch queue unavailable")
+                Ok((_, delay, _))=>delay,
+                Err(_)=>{
+                    eprintln!("Netwatch queue unavailable");
+                    Duration::from_secs(RETRY_SECONDS)
+                }
             },
             _=tokio::time::sleep(Duration::from_secs(2)),if !can_send=>continue,
-        }
+        };
         tokio::select! {
             _=stop.notified()=>break,
             _=app.mail_wake.notified()=>{},
-            _=tokio::time::sleep(Duration::from_secs(RETRY_SECONDS))=>{}
+            _=tokio::time::sleep(delay)=>{}
         }
     }
 }
@@ -763,7 +795,7 @@ mod tests {
             c.store.db.execute("INSERT INTO netwatch_outbox(message_id,subject,body,queued_at) VALUES(?,'test','test',?)", (&id,900-i))?;
             c.store.db.execute("INSERT INTO netwatch_delivery_events(message_id,node_id,node_name,event,queued_at) VALUES(?,'n','fixture','outage',?)", (&id,900-i))?;
         }
-        let batch = c.pending()?;
+        let (batch, _) = c.pending()?;
         assert_eq!(batch.len(), 10);
         assert_eq!(c.queue_size(1000.)?, (12, Some(100.)));
         let receipts = send_batch(
@@ -793,7 +825,7 @@ mod tests {
         // A release can be staged between messages. The unsent suffix stays untouched.
         let guard = std::cell::Cell::new(false);
         let receipts = send_batch(
-            c.pending()?,
+            c.pending()?.0,
             || guard.get(),
             async |msg| {
                 assert_eq!(msg.id, "fixture-2");
@@ -804,13 +836,17 @@ mod tests {
         .await;
         c.acknowledge(&receipts, 1001.)?;
         assert_eq!(head(&c.store.db)?.unwrap(), "fixture-3");
-        let receipts = send_batch(c.pending()?, || false, async |_| Delivery::TimedOut).await;
+        let receipts = send_batch(c.pending()?.0, || false, async |_| Delivery::TimedOut).await;
         c.acknowledge(&receipts, 1002.)?;
         let info = c.mail_info(1002.)?;
         assert_eq!(info["events"][3]["attempts"], 1);
         assert_eq!(info["last_error"], "TimeoutError");
         assert_eq!(info["events"][4]["attempts"], 0);
-        assert!(c.pending()?.is_empty());
+        assert!(c.pending()?.0.is_empty());
+        c.clock = || 1060.25;
+        let (early, delay) = c.pending()?;
+        assert!(early.is_empty());
+        assert_eq!(delay, Duration::from_millis(1750));
         c.clock = || 1062.;
         c.maps
             .get_mut(&1)
@@ -818,7 +854,7 @@ mod tests {
             .graph
             .settings
             .netwatch_recipient = "other@example.invalid".into();
-        let batch = c.pending()?;
+        let (batch, _) = c.pending()?;
         assert_eq!(batch[0].id, "fixture-3");
         assert_eq!(batch[0].recipient, "other@example.invalid");
         Ok(())
@@ -882,19 +918,19 @@ mod tests {
         assert_eq!(c.queue_size(960.)?.0, 0);
         run(&c, "down", 980.)?;
         assert_eq!(c.queue_size(1000.)?.0, 1);
-        let batch = c.pending()?;
+        let (batch, _) = c.pending()?;
         assert!(batch[0].subject.contains("обрыв · 3"));
         assert!(c.skip(&batch[0].id).is_err());
         let failed = send_batch(batch, || false, async |_| Delivery::SmtpError(None)).await;
         c.acknowledge(&failed, 1000.)?;
-        assert!(c.pending()?.is_empty());
+        assert!(c.pending()?.0.is_empty());
         c.clock = || 1061.;
-        let retry = c.pending()?;
+        let (retry, _) = c.pending()?;
         assert_eq!(retry[0].id, failed[0].id);
         let sent = send_batch(retry, || false, async |_| Delivery::Accepted).await;
         c.acknowledge(&sent, 1061.)?;
         run(&c, "partial", 1070.)?;
-        let recovery = c.pending()?;
+        let (recovery, _) = c.pending()?;
         assert!(recovery[0].subject.contains("восстановление · 3"));
         let rejected = send_batch(recovery, || false, async |_| Delivery::Rejected).await;
         c.acknowledge(&rejected, 1070.)?;

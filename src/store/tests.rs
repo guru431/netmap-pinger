@@ -2,6 +2,73 @@ use super::*;
 use crate::api::status;
 
 #[test]
+fn single_samples_are_atomic_and_retries_cannot_revive_removed_probes() -> Result<()> {
+    let store = Store::open(Path::new(":memory:"))?;
+    let db = &store.db;
+    let map = Map { db, id: 1 };
+    let graph = Graph::parse(
+        br#"{"revision":1,"nodes":[
+        {"id":"a","name":"A","x":0,"y":0,"addresses":["a.example"]},
+        {"id":"b","name":"B","x":1,"y":0,"addresses":["a.example"]}]}"#,
+    )?;
+    map.save(&map.graph()?, &graph, -120., 45., false)?;
+    let owners = [&graph.nodes[0], &graph.nodes[1]];
+    let mut sample = Sample::new("up", Some(4.), "");
+    sample.checked_at = -23.5;
+    db.execute_batch(
+        "CREATE TRIGGER broken BEFORE INSERT ON history WHEN NEW.node_id='b'
+           BEGIN SELECT RAISE(ABORT,'storage failure'); END;",
+    )?;
+    assert!(map.sample("a.example", &sample, &owners, 45.).is_err());
+    for sql in [
+        "SELECT 1 FROM probes",
+        "SELECT 1 FROM probe_statistics",
+        "SELECT 1 FROM history",
+        "SELECT 1 FROM probe_memberships WHERE observed_at IS NOT NULL",
+    ] {
+        assert!(!db.prepare(sql)?.exists([])?);
+    }
+    db.execute_batch("DROP TRIGGER broken")?;
+    assert!(map.sample("a.example", &sample, &owners, 45.)?);
+    db.execute("DELETE FROM probes", [])?;
+    for t in [-86400., -100., -23.5] {
+        sample.checked_at = t;
+        assert!(!map.sample("a.example", &sample, &owners, 45.)?);
+    }
+    assert!(!db.prepare("SELECT 1 FROM probes")?.exists([])?);
+    let tx = db.unchecked_transaction()?;
+    sample.checked_at = 1.;
+    assert!(map.sample("a.example", &sample, &owners, 45.)?);
+    tx.rollback()?;
+    assert_eq!(map.latest()?, Some(-23.5));
+    assert_eq!(
+        rows(
+            db,
+            "SELECT bucket,sent FROM probe_statistics ORDER BY resolution",
+            []
+        )?,
+        [-300, -3600, -86400].map(|bucket| json!({"bucket":bucket,"sent":1})),
+    );
+    Ok(())
+}
+
+#[test]
+fn revision_exhaustion_cannot_publish_an_unreadable_graph() -> Result<()> {
+    let store = Store::open(Path::new(":memory:"))?;
+    let db = &store.db;
+    let map = Map { db, id: 1 };
+    db.execute("UPDATE topology SET revision=? WHERE id=1", [i64::MAX - 1])?;
+    let original = map.graph()?;
+    let mut next = original.clone();
+    next.revision += 1;
+    let error = map.save(&original, &next, 110., 45., true).unwrap_err();
+    assert_eq!(status(&error), Some(409));
+    assert_eq!(map.graph()?, original);
+    assert!(!db.prepare("SELECT 1 FROM topology_backups")?.exists([])?);
+    Ok(())
+}
+
+#[test]
 fn report_keeps_its_snapshot_without_holding_the_writer() -> Result<()> {
     let temp = tempfile::tempdir()?;
     for path in [Path::new(":memory:"), &temp.path().join("live.sqlite")] {

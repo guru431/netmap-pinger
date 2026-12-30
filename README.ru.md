@@ -81,7 +81,9 @@ Netmap Pinger работает на вашем сервере и продолж�
 
 [Сервер на Rust](docs/rust.ru.md) работает без Python, включает веб-интерфейс и по умолчанию использует отдельный файл SQLite. Соберите его командой `cargo build --release --locked` и запустите `target/release/netmap-pinger --port 55474`. Для входа по паролю и работы с несколькими картами до запуска выполните `target/release/netmap-pinger --create-admin`. Команда `target/release/netmap-pinger rehearse --db var/netmap.sqlite` проверит переход с Python на временной копии базы.
 
-В Linux команда `release` проверяет коммит Git, устанавливает бинарник, делает проверенную копию SQLite и выполняет откат при неудачном обновлении. См. [выкладку Rust](docs/rust.ru.md#обновление-службы-на-rust) и [настройку systemd](netmap/deploy/rust.conf). Перед запуском проверьте `NETMAP_DB`. Теперь оба сервера читают эту переменную, если пропустить `--db`.
+В Linux команда `release` проверяет коммит Git, устанавливает бинарник, делает проверенную копию SQLite и выполняет откат при неудачном обновлении. См. [выкладку Rust](docs/rust.ru.md#обновление-службы-на-rust) и [настройку systemd](netmap/deploy/rust.conf). Перед запуском проверьте `NETMAP_DB`. Оба сервера читают эту переменную, если пропустить `--db`.
+
+Для [проверки Rust в браузере](tests/live.browser.cjs) без Python установите Playwright для Node.js и Chromium, затем выполните `cargo build --locked --features fixtures` и `node tests/live.browser.cjs`. Сценарий использует карту в памяти и синтетический ответ диагностики. Для выкладки используйте обычную сборку.
 
 Далее приведена инструкция для Python-сервера с отдельным установщиком.
 

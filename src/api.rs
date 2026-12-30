@@ -1,8 +1,9 @@
 use crate::{
     App, Core,
     access::{Access, Scope},
-    accounts, admin, auth, friendly,
+    accounts, admin, auth, history,
     model::{self, Graph, MAX_BODY},
+    statistics,
     store::{Map, rows},
 };
 use anyhow::{Result, ensure};
@@ -16,9 +17,10 @@ use axum::{
 use rusqlite::{OptionalExtension, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{fmt, net::IpAddr, str::FromStr, time::Duration};
+use std::{fmt, net::IpAddr, time::Duration};
 
 mod files;
+mod topology;
 
 #[derive(Debug)]
 struct Problem(u16, String, Option<&'static str>);
@@ -120,9 +122,28 @@ impl Query {
             .map(|x| x.1.as_str())
             .collect()
     }
-    pub fn number<T: FromStr>(&self, key: &str, default: T) -> Result<T> {
+    pub fn timestamp(&self, key: &str, default: f64) -> Result<f64> {
+        self.get(key).map_or(Ok(default), |s| {
+            // Period validation distinguishes non-finite times from bad syntax.
+            s.trim()
+                .parse()
+                .ok()
+                .or_else(|| model::coerce::decimal_number(s))
+                .ok_or_else(bad)
+        })
+    }
+    pub fn count(&self, key: &str, default: usize) -> Result<usize> {
+        self.nonnegative(key)?
+            .map_or(Ok(default), |n| usize::try_from(n).map_err(|_| bad()))
+    }
+    fn nonnegative(&self, key: &str) -> Result<Option<i64>> {
         self.get(key)
-            .map_or(Ok(default), |s| s.parse().map_err(|_| bad()))
+            .map(|s| {
+                model::coerce::whole_number(s)
+                    .filter(|v| *v >= 0)
+                    .ok_or_else(bad)
+            })
+            .transpose()
     }
     pub fn lengths(&self, limits: &[(&str, usize)]) -> Result<()> {
         ensure!(
@@ -134,11 +155,8 @@ impl Query {
         Ok(())
     }
     pub fn flag(&self, key: &str) -> Result<bool> {
-        match self.get(key).map(str::to_ascii_lowercase).as_deref() {
-            None | Some("false" | "0" | "off" | "f" | "no" | "n") => Ok(false),
-            Some("true" | "1" | "on" | "t" | "yes" | "y") => Ok(true),
-            _ => Err(bad()),
-        }
+        self.get(key)
+            .map_or(Ok(false), |s| model::coerce::flag(s).ok_or_else(bad))
     }
 }
 pub fn router(app: App) -> Router {
@@ -243,6 +261,23 @@ fn boundary(headers: &mut HeaderMap, write: bool, app: &App, path: &str) -> Resu
     }
     Ok(())
 }
+pub fn json_body(headers: &HeaderMap) -> bool {
+    let mut types = headers.get_all(header::CONTENT_TYPE).iter();
+    let Some(value) = types.next().and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    let mime = value
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    types.next().is_none()
+        && mime.strip_prefix("application/").is_some_and(|kind| {
+            kind == "json" || (kind.ends_with("+json") && !kind.contains(['/', ',', ' ', '\t']))
+        })
+}
+
 async fn dispatch(app: App, req: Request) -> Result<Response> {
     let (mut parts, body) = req.into_parts();
     let path = parts.uri.path().to_owned();
@@ -253,23 +288,73 @@ async fn dispatch(app: App, req: Request) -> Result<Response> {
         return files::asset(&path, &method, &parts.headers);
     }
     let q = Query::parse(parts.uri.query().unwrap_or(""));
+    let map_body = matches!(
+        path.as_str(),
+        "/api/map"
+            | "/api/map/preview"
+            | "/api/map/addresses"
+            | "/api/map/target-check"
+            | "/api/diagnostics"
+            | "/api/export/diagram"
+    );
+    let limit = match path.as_str() {
+        "/api/map" | "/api/map/preview" | "/api/export/diagram" => MAX_BODY,
+        "/api/map/addresses" => 512 * 1024,
+        path if path.contains("/probe-policy") || path.ends_with("personal-probe-policy") => 8192,
+        _ => 4096,
+    };
+    let length = parts
+        .headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<u64>().ok());
     let preflight = async {
         boundary(&mut parts.headers, write, &app, &path)?;
+        // TCP forwarding headers were discarded at the boundary. Use the actual peer
+        // for transport checks, rate limits and the audit, including early denials.
+        if !app.proxy
+            && let Some(peer) = parts
+                .extensions
+                .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        {
+            parts
+                .headers
+                .insert("x-forwarded-for", peer.0.ip().to_string().parse()?);
+        }
         let requested = q
             .get("map_id")
-            .map(|s| s.parse::<i64>().ok().filter(|v| *v > 0).ok_or_else(bad))
+            .map(|raw| {
+                model::coerce::whole_number(raw)
+                    .filter(|&v| v > 0 && !(map_body && raw.contains('.')))
+                    .ok_or_else(|| fail(422, "Некорректный ID карты"))
+            })
             .transpose()?;
         let mut access = Access {
             headers: parts.headers.clone(),
             requested,
         };
-        if write {
-            let (check, method, path) = (access.clone(), method.clone(), path.clone());
+        if auth::handles(method.as_str(), &path) {
+            auth::preflight(&app, &path, &access).await?;
+        } else if write {
+            let (check, verb, target) = (access.clone(), method.clone(), path.clone());
             let id = app
-                .work(move |c| Ok(check.resolve(c, method.as_str(), &path)?.id))
+                .work(move |c| Ok(check.resolve(c, verb.as_str(), &target)?.id))
                 .await?;
             // If the default map changes during upload, never apply the body to a different one.
             access.requested = Some(id);
+            ensure!(
+                length.is_none_or(|n| n <= limit as u64),
+                fail(413, "Размер запроса превышает допустимый объём")
+            );
+            if map_body
+                || admin::handles(method.as_str(), &path)
+                || matches!(path.as_str(), "/api/maintenance" | "/api/netwatch/skip")
+                || (method == "PUT"
+                    && path.starts_with("/api/maintenance/")
+                    && path.ends_with("/mail"))
+            {
+                ensure!(json_body(&parts.headers), bad());
+            }
         }
         Ok(access)
     }
@@ -279,14 +364,7 @@ async fn dispatch(app: App, req: Request) -> Result<Response> {
         Err(err) => {
             // A TCP close with unread data can reset the connection before the browser sees a 409.
             // Discard small requests without decoding them. Never wait for a bulk import.
-            if write
-                && parts
-                    .headers
-                    .get(header::CONTENT_LENGTH)
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(|s| s.parse::<usize>().ok())
-                    .is_some_and(|len| len <= 8192)
-            {
+            if write && length.is_some_and(|len| len <= 8192) {
                 let _ =
                     tokio::time::timeout(Duration::from_millis(500), to_bytes(body, 8192)).await;
             }
@@ -305,12 +383,6 @@ async fn dispatch(app: App, req: Request) -> Result<Response> {
             fail(403, "Загрузите историю из веб-карты")
         );
     }
-    let limit = match path.as_str() {
-        "/api/map" | "/api/map/preview" | "/api/export/diagram" => MAX_BODY,
-        "/api/map/addresses" => 512 * 1024,
-        path if path.contains("/probe-policy") || path.ends_with("personal-probe-policy") => 8192,
-        _ => 4096,
-    };
     let data = if write {
         let bytes = tokio::time::timeout(Duration::from_secs(30), to_bytes(body, limit))
             .await
@@ -326,32 +398,30 @@ async fn dispatch(app: App, req: Request) -> Result<Response> {
         Bytes::new()
     };
     if auth::handles(method.as_str(), &path) {
-        // The boundary has already discarded forwarding headers supplied over TCP.
-        // Preserve the actual peer for rate limits and the account audit, as on FastAPI.
-        if !app.proxy
-            && let Some(peer) = parts
-                .extensions
-                .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
-        {
-            parts
-                .headers
-                .insert("x-forwarded-for", peer.0.ip().to_string().parse()?);
-        }
         return auth::route(&app, method.as_str(), &path, &parts.headers, &data).await;
     }
     if admin::handles(method.as_str(), &path) {
         return admin::route(&app, method.as_str(), &path, &parts.headers, &q, &data).await;
     }
+    if matches!(
+        (method.as_str(), path.as_str()),
+        ("PUT", "/api/map")
+            | (
+                "POST",
+                "/api/map/preview" | "/api/map/addresses" | "/api/export/diagram"
+            )
+            | ("GET", "/api/export")
+    ) {
+        return tokio::task::spawn_blocking(move || {
+            topology::request(&app, access, method.as_str(), &path, &q, data)
+        })
+        .await?;
+    }
     if method == "POST" && path == "/api/diagnostics" {
         return crate::diagnostics::diagnostic(app, access, &data).await;
     }
     if method == "POST" && path == "/api/netwatch/test" {
-        let revision = q
-            .get("revision")
-            .map(|v| v.parse::<i64>())
-            .transpose()
-            .map_err(|_| bad())?;
-        ensure!(revision.is_none_or(|v| v >= 0), bad());
+        let revision = q.nonnegative("revision")?;
         return Ok(Json(crate::netwatch::test(&app, access, revision).await?).into_response());
     }
     if method == "POST" && path == "/api/map/target-check" {
@@ -412,20 +482,45 @@ async fn dispatch(app: App, req: Request) -> Result<Response> {
             .map_err(|_| fail(429, "Слишком много запросов истории. Повторите позже."))?;
         let zone = app.zone.name();
         if path == "/api/history" && q.flag("download")? {
-            let body = crate::history::stream(move |sink| {
+            let body = history::stream(move |sink| {
                 let _slot = slot;
-                snapshot(&app, &access, &path, |map, now, gap| {
-                    map.download(&q, now, gap, zone, sink)
-                })
+                snapshot(
+                    &app,
+                    &access,
+                    &path,
+                    |now| history::Filters::new(&q, now, false),
+                    |map, now, gap, filters| map.download(filters, now, gap, zone, sink),
+                )
             })
             .await?;
             return Ok(attachment("netmap-history.json", "application/json", body));
         }
         return tokio::task::spawn_blocking(move || {
             let _slot = slot;
-            snapshot(&app, &access, &path, |map, now, gap| {
-                report(map, &path, &q, now, gap)
-            })
+            let result = match path.as_str() {
+                "/api/statistics" | "/api/statistics/compare" => snapshot(
+                    &app,
+                    &access,
+                    &path,
+                    |_| statistics::Filters::new(&q, path.ends_with("/compare")),
+                    |map, now, _, filters| map.statistics(&map.graph()?, filters, now),
+                ),
+                "/api/history/objects" => snapshot(
+                    &app,
+                    &access,
+                    &path,
+                    |_| history::Search::new(&q),
+                    |map, now, _, search| map.search(search, now),
+                ),
+                _ => snapshot(
+                    &app,
+                    &access,
+                    &path,
+                    |now| history::Filters::new(&q, now, path.ends_with("/sites")),
+                    |map, now, gap, filters| map.history(filters, now, gap),
+                ),
+            }?;
+            Ok(Json(result).into_response())
         })
         .await?;
     }
@@ -436,24 +531,25 @@ async fn dispatch(app: App, req: Request) -> Result<Response> {
         })
         .await
 }
-fn snapshot<T>(
+fn snapshot<F, T>(
     app: &App,
     access: &Access,
     path: &str,
-    read: impl FnOnce(Map, f64, f64) -> Result<T>,
+    validate: impl FnOnce(f64) -> Result<F>,
+    read: impl FnOnce(Map, f64, f64, F) -> Result<T>,
 ) -> Result<T> {
-    let mut core = app
-        .core
-        .lock()
-        .map_err(|_| anyhow::anyhow!("Database unavailable"))?;
-    core.check_writer()?;
-    let id = access.resolve(&mut core, "GET", path)?.id;
-    let now = core.now(id);
-    let state = &core.maps[&id];
-    let gap = state.monitor.stale(&state.graph.settings);
-    let db = core.store.report_reader(id, state.graph.revision)?;
-    core.check_writer()?;
-    drop(core);
+    let (id, now, filters, gap, db) = app.with_core(|core| {
+        let id = access.resolve(core, "GET", path)?.id;
+        let now = core.now(id);
+        // Validate after authorization but before pinning the WAL or copying
+        // a potentially large in-memory database.
+        let filters = validate(now)?;
+        let state = &core.maps[&id];
+        let gap = state.monitor.stale(&state.graph.settings);
+        let db = core.store.report_reader(id, state.graph.revision)?;
+        core.check_writer()?;
+        Ok((id, now, filters, gap, db))
+    })?;
     let map = Map { db: &db, id };
     // Edits can create history after the last collector tick. When the wall
     // clock moves back, keep those rows inside the report's half-open period.
@@ -461,22 +557,21 @@ fn snapshot<T>(
         .latest()?
         .filter(|&t| t >= now)
         .map_or(now, f64::next_up);
-    read(map, now, gap)
+    read(map, now, gap, filters)
+}
+fn resource_id(key: &str, absent: fn() -> anyhow::Error) -> Result<i64> {
+    let id = model::coerce::whole_number(key).ok_or_else(|| {
+        let digits = key.trim().trim_start_matches(['-', '+']);
+        if digits.len() >= 19 && digits.bytes().all(|b| b.is_ascii_digit()) {
+            absent()
+        } else {
+            bad()
+        }
+    })?;
+    ensure!(id > 0, absent());
+    Ok(id)
 }
 
-fn report(map: Map, path: &str, q: &Query, now: f64, stale: f64) -> Result<Response> {
-    let result = match path {
-        "/api/statistics" | "/api/statistics/compare" => {
-            map.statistics(&map.graph()?, q, now, path.ends_with("/compare"))?
-        }
-        "/api/history/objects" => map.search(q, now)?,
-        "/api/history" | "/api/history/sites" => {
-            map.history(q, &map.graph()?, now, stale, path.ends_with("/sites"))?
-        }
-        _ => return Err(missing()),
-    };
-    Ok(Json(result).into_response())
-}
 fn parse<T: serde::de::DeserializeOwned>(data: &[u8]) -> Result<T> {
     model::parse_object(data).map_err(|_| bad())
 }
@@ -515,7 +610,6 @@ impl Core {
         let runtime = &self.maps[&id];
         let g = &runtime.graph;
         let map = self.map(id);
-        let stale = runtime.monitor.stale(&g.settings);
         let generation = app.generation.as_ref();
         let parts: Vec<_> = path.trim_start_matches('/').split('/').collect();
         let result = match (method, parts.as_slice()) {
@@ -525,42 +619,21 @@ impl Core {
                     ("selected_node", 100),
                     ("state_version", 64),
                 ])?;
-                let revision = q
-                    .get("revision")
-                    .map(|v| v.parse::<u64>())
-                    .transpose()
-                    .map_err(|_| bad())?;
-                let known =
-                    q.get("generation") == Some(generation) && revision == Some(g.revision as u64);
-                let selected = q.get("selected_node");
+                let revision = q.nonnegative("revision")?;
+                let known = q.get("generation") == Some(generation) && revision == Some(g.revision);
                 let mut out = self.state(
                     id,
                     now,
                     known,
-                    if selected.is_some() {
-                        None
-                    } else {
-                        q.get("state_version")
-                    },
+                    q.get("state_version"),
+                    q.get("selected_node"),
                     (scope.actor(), scope.level),
                 )?;
-                if id == 1
-                    && let Some(node) =
-                        selected.and_then(|id| g.nodes.iter().find(|n| n.id == id && n.watched()))
-                {
-                    out["nodes"][&node.id]["netwatch"] = map.watch_state(
-                        node,
-                        now,
-                        stale,
-                        g.settings.netwatch_minutes,
-                        self.mail.enabled && !g.settings.netwatch_recipient.is_empty(),
-                    )?;
-                }
                 scope.state(app, self, &mut out);
                 out
             }
             ("GET", ["api", "health"]) => {
-                let mut info = runtime.monitor.health(&g.settings);
+                let mut info = runtime.monitor.health(&g.settings, now);
                 if self.accounts {
                     info.as_object_mut().unwrap().retain(|k, _| {
                         matches!(
@@ -586,15 +659,20 @@ impl Core {
                         let collector = if let Some(reason) = self.paused.get(&key) {
                             json!({"status":"stopped","paused_reason":reason})
                         } else {
-                            let m = &self.maps[&key];
-                            m.monitor.health(&m.graph.settings)
+                            let m = self.maps.get_mut(&key).ok_or_else(missing)?;
+                            let at = if key == id {
+                                now
+                            } else {
+                                m.now((self.clock)())
+                            };
+                            m.monitor.health(&m.graph.settings, at)
                         };
                         visible.push(json!({"id":key,"name":entry["name"],"personal":entry["personal"],"collector":collector}));
                     }
                     visible
                 } else {
                     vec![
-                        json!({"id":1,"name":g.name,"collector":runtime.monitor.health(&g.settings)}),
+                        json!({"id":1,"name":g.name,"collector":runtime.monitor.health(&g.settings,now)}),
                     ]
                 };
                 let (mail, storage) = if scope.netwatch() {
@@ -607,7 +685,7 @@ impl Core {
             ("GET", ["api", "metrics"])
                 if std::env::var("NETMAP_METRICS").as_deref() == Ok("1") =>
             {
-                let info = runtime.monitor.health(&g.settings);
+                let info = runtime.monitor.health(&g.settings, now);
                 let mut text = String::new();
                 let mut gauge = |k: &str, v: f64| {
                     text.push_str(&format!("# TYPE netmap_{k} gauge\nnetmap_{k} {v}\n"))
@@ -640,7 +718,7 @@ impl Core {
                 gauge("outbox_queued", queued as f64);
                 gauge("outbox_oldest_seconds", oldest.unwrap_or_default());
                 text.push_str("# TYPE netmap_nodes gauge\n");
-                let state = self.state(id, now, true, None, (0, 2))?;
+                let state = self.state(id, now, true, None, None, (0, 2))?;
                 for (k, v) in state["counts"].as_object().unwrap() {
                     text.push_str(&format!("netmap_nodes{{status=\"{k}\"}} {v}\n"));
                 }
@@ -665,106 +743,20 @@ impl Core {
                 runtime.wake.notify_one();
                 json!({"scheduled":true,"round_number":n})
             }
-            ("POST", ["api", "map", "addresses"]) => {
-                let values: Vec<String> = serde_json::from_slice(&data).map_err(|_| bad())?;
-                ensure!(
-                    values.len() <= 5000 && values.iter().all(|v| v.chars().count() <= 512),
-                    bad()
-                );
-                let items: Vec<_> = values
-                    .iter()
-                    .map(|v| match model::address(v) {
-                        Ok(a) => json!({"target":a}),
-                        Err(e) => json!({"error":e.to_string()}),
-                    })
-                    .collect();
-                json!({"rows":items})
-            }
-            ("POST", ["api", "map", "preview"]) | ("PUT", ["api", "map"]) => {
-                let mut proposed = match Graph::parse(&data) {
-                    Ok(graph) => graph,
-                    Err(err) => {
-                        let detail = model::validation_detail(&err).ok_or_else(bad)?;
-                        return Ok((
-                            StatusCode::UNPROCESSABLE_ENTITY,
-                            Json(json!({"detail":detail})),
-                        )
-                            .into_response());
-                    }
-                };
-                let import = q.get("import_revision").is_some();
-                proposed.revision = q.number("import_revision", proposed.revision)?;
-                ensure!(proposed.revision >= 0, bad());
-                ensure!(proposed.revision == g.revision, conflict());
-                scope.preserve(&mut proposed, g);
-                let prior = g.targets();
-                for t in proposed
-                    .nodes
-                    .iter()
-                    .filter(|n| n.enabled)
-                    .flat_map(|n| &n.addresses)
-                {
-                    if !prior.contains(t.as_str())
-                        && let Ok(ip) = t.parse::<IpAddr>()
-                        && !(runtime.policy.permits(ip)
-                            || (scope.personal && runtime.policy.blocked()))
-                    {
-                        return Ok((
-                            StatusCode::UNPROCESSABLE_ENTITY,
-                            Json(json!({"detail":{"message":"Адрес {0} запрещён политикой опроса","params":[t]}})),
-                        ).into_response());
-                    }
-                }
-                let mut updated = proposed.clone();
-                updated.revision = updated.revision.checked_add(1).ok_or_else(conflict)?;
-                ensure!(
-                    serde_json::to_vec(&updated)?.len() <= MAX_BODY
-                        || serde_json::to_vec(&proposed)?.len() < serde_json::to_vec(g)?.len(),
-                    fail(413, "После нормализации карта превышает допустимый размер")
-                );
-                if method == "POST" {
-                    let mut preview = model::preview(
-                        g,
-                        &proposed,
-                        map.transition(g, &proposed, now, stale, false)?,
-                    );
-                    if scope.personal {
-                        preview["quota"] =
-                            accounts::quota(db, scope.actor(), Some(&proposed), Some(id))?;
-                    }
-                    preview
-                } else if import && g == &proposed {
-                    scope.payload(g)
-                } else {
-                    map.save_as(g, &updated, now, stale, import, scope.user.as_ref())?;
-                    let runtime = self.maps.get_mut(&id).unwrap();
-                    runtime.graph = updated;
-                    // Interrupt any in-flight DNS or probes. The supervisor starts the new revision.
-                    runtime.lifetime.send_replace(());
-                    if id == 1 {
-                        app.mail_wake.notify_one();
-                    }
-                    let out = scope.payload(&runtime.graph);
-                    if self.paused.get(&id) == Some(&"quota") {
-                        self.sync_maps()?;
-                        app.wake.notify_one();
-                    }
-                    out
-                }
-            }
             ("GET", ["api", "map", "versions"]) => {
                 json!({"versions":rows(db,"SELECT id,revision,created_at,CASE WHEN json_valid(body) THEN json_extract(body,'$.name') END AS name FROM topology_backups WHERE map_id=? ORDER BY id DESC",[map.id])?})
             }
             ("GET", ["api", "map", "versions", key]) => {
-                let id: i64 = key.parse().map_err(|_| bad())?;
+                let absent = || fail(404, "Версия карты не найдена");
+                let id = resource_id(key, absent)?;
                 let body: String = db
                     .query_row(
-                        "SELECT body FROM topology_backups WHERE map_id=? AND id=?",
+                        "SELECT CAST(body AS TEXT) FROM topology_backups WHERE map_id=? AND id=?",
                         (map.id, id),
                         |r| r.get(0),
                     )
                     .optional()?
-                    .ok_or_else(missing)?;
+                    .ok_or_else(absent)?;
                 let mut previous = Graph::stored(body.as_bytes())
                     .map_err(|_| fail(422, "Не удалось прочитать сохранённую версию карты"))?;
                 previous.revision = g.revision;
@@ -778,34 +770,9 @@ impl Core {
                 scope.preserve(&mut previous, g);
                 scope.payload(&previous)
             }
-            ("GET", ["api", "export"]) | ("POST", ["api", "export", "diagram"]) => {
-                let date = chrono::DateTime::from_timestamp(now as i64, 0)
-                    .ok_or_else(bad)?
-                    .with_timezone(&app.zone)
-                    .date_naive();
-                let name = format!("netmap-{id}-r{}-{date}", g.revision);
-                if method == "POST" || q.get("format") == Some("friendly") {
-                    let layout = if method == "POST" {
-                        Some(parse(&data)?)
-                    } else {
-                        None
-                    };
-                    return Ok(attachment(
-                        &format!("{name}.map"),
-                        "application/octet-stream",
-                        friendly::export(g, layout)?,
-                    ));
-                }
-                ensure!(q.get("format").is_none_or(|s| s == "json"), bad());
-                return Ok(attachment(
-                    &format!("{name}.json"),
-                    "application/json",
-                    serde_json::to_vec(&scope.payload(g))?,
-                ));
-            }
             ("GET", ["api", "maintenance"]) => {
-                let a = q.number("since", f64::NAN)?;
-                let b = q.number("until", f64::NAN)?;
+                let a = q.timestamp("since", f64::NAN)?;
+                let b = q.timestamp("until", f64::NAN)?;
                 ensure!(
                     a.is_finite() && b.is_finite() && a < b,
                     fail(422, "Начало периода должно быть раньше конца")
@@ -829,10 +796,12 @@ impl Core {
                 struct Window {
                     node_id: Option<String>,
                     site: Option<String>,
+                    #[serde(deserialize_with = "model::coerce::float")]
                     since: f64,
+                    #[serde(deserialize_with = "model::coerce::float")]
                     until: f64,
                     reason: String,
-                    #[serde(default)]
+                    #[serde(default, deserialize_with = "model::coerce::boolean")]
                     suppress_mail: bool,
                 }
                 let w: Window = parse(&data)?;
@@ -880,7 +849,9 @@ impl Core {
             | ("PUT", ["api", "maintenance", key, "mail"]) => {
                 #[derive(Deserialize)]
                 struct Mail {
+                    #[serde(deserialize_with = "model::coerce::boolean")]
                     suppress_mail: bool,
+                    #[serde(default, deserialize_with = "model::coerce::optional_integer")]
                     version: Option<i64>,
                 }
                 let mail: Option<Mail> = if method == "PUT" {
@@ -892,20 +863,11 @@ impl Core {
                 let version = if let Some(m) = &mail {
                     m.version
                 } else {
-                    q.get("version")
-                        .map(|v| v.parse::<i64>())
-                        .transpose()
-                        .map_err(|_| bad())?
+                    q.nonnegative("version")?
                 };
                 ensure!(version.is_none_or(|v| v >= 0), bad());
                 let absent = || fail(404, "Окно работ не найдено");
-                let id = key.parse::<i64>().map_err(|e| match e.kind() {
-                    std::num::IntErrorKind::PosOverflow | std::num::IntErrorKind::NegOverflow => {
-                        absent()
-                    }
-                    _ => bad(),
-                })?;
-                ensure!(id > 0, absent());
+                let id = resource_id(key, absent)?;
                 let tx = rusqlite::Transaction::new_unchecked(
                     db,
                     rusqlite::TransactionBehavior::Immediate,
@@ -942,7 +904,7 @@ impl Core {
                     message_id: String,
                 }
                 let body: Skip = parse(&data)?;
-                ensure!(body.message_id.len() <= 255, bad());
+                ensure!(body.message_id.chars().count() <= 255, bad());
                 self.skip(&body.message_id)?;
                 app.mail_wake.notify_one();
                 json!({"skipped":true})

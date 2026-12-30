@@ -7,12 +7,15 @@ const {readFile}=require('node:fs/promises');
 const path=require('node:path');
 const assert=require('node:assert/strict');
 
-async function liveCheck(chromium){
+async function liveCheck(chromium, native=false){
   const root=path.dirname(__dirname);
   const localPython=path.join(root,'.venv',process.platform==='win32'?'Scripts/python.exe':'bin/python');
   const python=process.env.VIRTUAL_ENV||!require('node:fs').existsSync(localPython)?'python':localPython;
+  const rust=process.env.NETMAP_RUST_BIN||path.join(root,'target','debug',
+    process.platform==='win32'?'netmap-pinger.exe':'netmap-pinger');
   const env=Object.fromEntries(Object.entries(process.env).filter(([name])=>!name.startsWith('NETMAP_')));
-  const child=spawn(python,['-m','tests.browser_server'],{cwd:root,env,stdio:['pipe','pipe','inherit'],windowsHide:true});
+  const child=spawn(native?rust:python,native?['fixture','login']:['-m','tests.browser_server'],
+    {cwd:root,env,stdio:['pipe','pipe','inherit'],windowsHide:true});
   const exit=once(child,'exit');
   const lines=createInterface({input:child.stdout});
   const deadline=setTimeout(()=>child.kill(),45000);
@@ -79,7 +82,7 @@ async function liveCheck(chromium){
       assert.equal(await address.inputValue(),value);
     }
     assert.deepEqual(errors,[]);
-    console.log('Loopback FastAPI login, Friendly Pinger download, conditional state, NDJSON and address normalization OK');
+    console.log('Loopback '+(native?'Rust':'FastAPI')+' login, Friendly Pinger download, conditional state, NDJSON and address normalization OK');
   }finally{
     await browser?.close();
     lines.close();
@@ -91,3 +94,8 @@ async function liveCheck(chromium){
 }
 
 module.exports={liveCheck};
+
+if(require.main===module){
+  liveCheck(require(process.argv[2]||'playwright').chromium,true)
+    .catch(error=>{console.error(error);process.exitCode=1;});
+}

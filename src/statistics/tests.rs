@@ -33,7 +33,7 @@ fn sqlite_histograms_merge_in_the_upsert_without_recounting_retries() -> Result<
     ] {
         map.aggregate("a.example", status, at, rtt)?;
     }
-    let report = map.statistics(&graph()?, &Query::parse(""), 1000., false)?;
+    let report = map.statistics(&graph()?, Filters::new(&Query::parse(""), false)?, 1000.)?;
     let series = &report["items"][0];
     let summary = &series["summary"];
     assert_eq!(summary["sent"], 4);
@@ -56,7 +56,7 @@ fn decimal_rounding_matches_python_at_the_binary_midpoint() -> Result<()> {
         id: 1,
     };
     map.aggregate("a.example", "up", 10., Some(0.0005))?;
-    let report = map.statistics(&graph()?, &Query::parse(""), 20., false)?;
+    let report = map.statistics(&graph()?, Filters::new(&Query::parse(""), false)?, 20.)?;
     let timing = &report["items"][0]["summary"]["rtt_ms"];
     assert_eq!(timing["median"], 0.001);
     assert_eq!(timing["mean"], 0.001);
@@ -79,7 +79,7 @@ fn retention_and_coarser_buckets_follow_all_five_periods() -> Result<()> {
     let graph = graph()?;
     for (period, expected) in [("3h", 2), ("1d", 2), ("1w", 3), ("1m", 4), ("1y", 5)] {
         let query = Query::parse(&format!("period={period}"));
-        let report = map.statistics(&graph, &query, now, false)?;
+        let report = map.statistics(&graph, Filters::new(&query, false)?, now)?;
         assert_eq!(report["items"][0]["summary"]["sent"], expected);
     }
     for (step, count) in [(300, 2), (3600, 4), (86400, 5)] {

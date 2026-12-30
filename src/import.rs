@@ -1,6 +1,6 @@
 //! Prepared Friendly Pinger JSON bundles. Preserve INI order and ambiguous line ends.
 use crate::{
-    model::Graph,
+    model::{self, Graph},
     store::{self, Map, Store},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -152,12 +152,12 @@ fn label<'a>(key: &str, v: &'a Value, notes: &mut Vec<String>) -> Vec<&'a str> {
 }
 
 fn numeric(obj: &Value, key: &str, default: &str) -> Result<f64> {
-    let n = obj[key].as_str().unwrap_or(default).trim().parse::<f64>()?;
-    ensure!(n.is_finite(), "Некорректное число");
-    Ok(n)
+    model::coerce::decimal_number(obj[key].as_str().unwrap_or(default).trim())
+        .with_context(|| format!("{key}: некорректное число"))
 }
 fn convert(input: &str) -> Result<Graph> {
-    let bundle: Bundle = serde_json::from_str(input.trim_start_matches('\u{feff}'))?;
+    let bundle: Bundle =
+        model::parse_object(input.strip_prefix('\u{feff}').unwrap_or(input).as_bytes())?;
     let raw = STANDARD.decode(bundle.map)?;
     ensure!(!raw.contains(&0x98), "Некорректная кодировка Windows-1251");
     let (text, err) = encoding_rs::WINDOWS_1251.decode_without_bom_handling(&raw);
@@ -304,6 +304,18 @@ pub fn convert_file(bundle: &Path, db: Option<&Path>, json_path: Option<&Path>) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bundle_requires_named_fields_and_accepts_python_numeric_forms() -> Result<()> {
+        let data = STANDARD.encode("[Device0]\n ID=0\n Left=1_000.5\n Top= -4\n");
+        let bundle = json!({"map":data,"config":"[Config]\n PingPeriod=1_5"});
+        let graph = convert(&bundle.to_string())?;
+        assert_eq!(graph.nodes[0].x, 1016.5);
+        assert_eq!(graph.settings.interval, 15.);
+        // Serde also accepts positional arrays for structs by default.
+        assert!(convert(&json!([data, ""]).to_string()).is_err());
+        Ok(())
+    }
 
     #[test]
     fn legacy_line_breaks_and_nested_labels_survive_import() -> Result<()> {

@@ -9,6 +9,14 @@ pub(super) trait Service {
 }
 
 impl Options {
+    pub(super) fn check_interrupted(&self) -> Result<()> {
+        ensure!(
+            !self.interrupted.load(Ordering::Acquire),
+            "Release interrupted"
+        );
+        Ok(())
+    }
+
     pub(super) fn guard(&self) -> PathBuf {
         let mut path = self.database.as_os_str().to_owned();
         path.push(".deploying");
@@ -64,7 +72,7 @@ impl Options {
         self.require_clear_guard()?;
         if previous == Some(release) {
             service.verify(release)?;
-            return self.backup.rotate();
+            return self.backup.rotate(|| self.check_interrupted());
         }
         let mut report = json!({"result":"preflight_failed"});
         let result = self.install(service, release, previous, &mut report);
@@ -79,7 +87,7 @@ impl Options {
             &mut report,
         )?;
         result?;
-        self.backup.rotate()?;
+        self.backup.rotate(|| self.check_interrupted())?;
         self.rotate_releases(release, previous)
     }
 
@@ -100,12 +108,14 @@ impl Options {
             report["result"] = json!("incompatible_without_guard");
             bail!("Candidate cannot block edits during verification");
         }
+        self.check_interrupted()?;
         let guard = self.guard();
         crate::store::private_file(&guard)?;
         let mut stage = "stop_current";
         let mut activated = None;
         let result = (|| -> Result<()> {
             service.units("stop")?;
+            self.check_interrupted()?;
             stage = "backup_database";
             backup::check_files(&self.database)?;
             let permissions = self.database.metadata()?;
@@ -115,13 +125,17 @@ impl Options {
                 backup::with_database(&copy, rehearse::schema)? == schema["before"],
                 "Database schema changed during release preparation"
             );
+            self.check_interrupted()?;
             stage = "activate_candidate";
             service.activate(Some(release))?;
             activated = Some((copy, permissions));
+            self.check_interrupted()?;
             stage = "start_candidate";
             service.units("start")?;
+            self.check_interrupted()?;
             stage = "verify_candidate";
             service.verify(release)?;
+            self.check_interrupted()?;
             report["result"] = json!("active");
             Ok(())
         })();
@@ -196,6 +210,7 @@ impl Options {
         }
         entries.sort_unstable_by(|a, b| b.cmp(a));
         for (_, path) in entries.into_iter().skip(self.keep_releases) {
+            self.check_interrupted()?;
             if path != release && Some(path.as_path()) != previous && path != active {
                 // Older Python releases or unrelated content must be left intact.
                 let bin = path.join("netmap-pinger");

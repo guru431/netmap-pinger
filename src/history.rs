@@ -82,9 +82,39 @@ fn paginate(items: &mut Vec<Value>, limit: usize) -> Value {
     json!(BASE64.encode(json!([last["started_at"], last["id"]]).to_string()))
 }
 
-struct Filters<'a> {
+pub(crate) struct Search {
+    text: String,
+    before: Option<f64>,
+    id: i64,
+}
+
+impl Search {
+    pub fn new(q: &Query) -> Result<Self> {
+        q.lengths(&[("cursor", 200)])?;
+        let text = q.get("q").unwrap_or("");
+        ensure!((2..=253).contains(&text.chars().count()), bad());
+        let trimmed = text.trim();
+        if trimmed.chars().count() < 2 {
+            return Ok(Self {
+                text: String::new(),
+                before: None,
+                id: 0,
+            });
+        }
+        let (before, id) = cursor(q.get("cursor"))?;
+        Ok(Self {
+            text: casefold(trimmed),
+            before,
+            id,
+        })
+    }
+}
+
+pub(crate) struct Filters<'a> {
     since: f64,
     until: f64,
+    open_end: bool,
+    sites: bool,
     download: bool,
     level: &'a str,
     node: Option<&'a str>,
@@ -98,13 +128,13 @@ struct Filters<'a> {
 }
 
 impl<'a> Filters<'a> {
-    fn new(q: &'a Query, now: f64, sites: bool) -> Result<Self> {
+    pub(crate) fn new(q: &'a Query, now: f64, sites: bool) -> Result<Self> {
         ensure!(
             !sites || (q.get("since").is_some() && q.get("until").is_some()),
             bad()
         );
-        let until = q.number("until", now)?;
-        let since = q.number("since", until - 86400.)?;
+        let until = q.timestamp("until", now)?;
+        let since = q.timestamp("since", until - 86400.)?;
         ensure!(
             until.is_finite() && since.is_finite() && since < until && (until - since).is_finite(),
             fail(400, "Начало периода должно быть раньше конца")
@@ -114,6 +144,8 @@ impl<'a> Filters<'a> {
             return Ok(Self {
                 since,
                 until,
+                open_end: false,
+                sites,
                 download: false,
                 level: "node",
                 node: None,
@@ -133,7 +165,7 @@ impl<'a> Filters<'a> {
         let target = q.get("target");
         let ids = q.all("node_ids");
         let status = q.get("status");
-        let page_size = q.number("limit", 200usize)?;
+        let page_size = q.count("limit", 200)?;
         ensure!((1..=500).contains(&page_size), bad());
         let limit = if download { MAX_ROWS } else { page_size };
         ensure!(
@@ -157,6 +189,8 @@ impl<'a> Filters<'a> {
         Ok(Self {
             since,
             until,
+            open_end: q.get("until").is_none(),
+            sites,
             download,
             level,
             node,
@@ -169,6 +203,23 @@ impl<'a> Filters<'a> {
             limit,
         })
     }
+
+    // Keep the requested start fixed when the pinned snapshot contains
+    // observations newer than the clock sampled during authorization.
+    fn at_snapshot(mut self, now: f64) -> Self {
+        if self.open_end {
+            self.until = now;
+        }
+        self
+    }
+
+    fn summary_node(&self) -> Option<&'a str> {
+        self.node.filter(|_| {
+            self.before.is_none()
+                && (self.level == "node" || self.target.is_some_and(|s| !s.is_empty()))
+        })
+    }
+
     fn query<T>(
         &self,
         map: Map,
@@ -308,16 +359,15 @@ impl Map<'_> {
         )?)
     }
 
-    pub fn search(self, q: &Query, now: f64) -> Result<Value> {
-        q.lengths(&[("cursor", 200)])?;
-        let s = q.get("q").unwrap_or("");
-        ensure!((2..=253).contains(&s.chars().count()), bad());
-        let s = s.trim();
-        if s.chars().count() < 2 {
+    pub fn search(self, search: Search, now: f64) -> Result<Value> {
+        let Search {
+            text: s,
+            before,
+            id,
+        } = search;
+        if s.is_empty() {
             return Ok(json!({"server_time":now,"items":[],"next_cursor":null}));
         }
-        let s = casefold(s);
-        let (before, id) = cursor(q.get("cursor"))?;
         let mut items = rows(self.db,"WITH matched AS (
             SELECT id, node_id, node_name, target, started_at, ended_at, last_at,
                    row_number() OVER (PARTITION BY node_id, target ORDER BY
@@ -387,22 +437,20 @@ impl Map<'_> {
         Ok(true)
     }
 
-    pub fn history(self, q: &Query, g: &Graph, now: f64, stale: f64, sites: bool) -> Result<Value> {
-        let filters = Filters::new(q, now, sites)?;
+    pub(crate) fn history(self, filters: Filters, now: f64, stale: f64) -> Result<Value> {
+        let filters = filters.at_snapshot(now);
         let Filters {
             since,
             until,
             limit,
-            node,
-            level,
-            target,
-            before,
+            sites,
             ..
         } = filters;
         ensure!(!filters.download, bad());
         if sites {
+            let graph = self.graph()?;
             return filters.query(self, now, stale, Report::Sites, |_, cursor| {
-                coincident(g, cursor)
+                coincident(&graph, cursor)
             });
         }
         let mut items = filters.query(self, now, stale, Report::Events, |names, mut cursor| {
@@ -416,11 +464,9 @@ impl Map<'_> {
         ensure!(self.details(&mut items, since, until, now)?, overflow());
         let mut out = json!({"since":since,"until":until,"server_time":now,
             "recorded_since":self.since()?,"next_cursor":next,"summary":null});
-        if let Some(n) = node.filter(|_| {
-            before.is_none() && (level == "node" || target.is_some_and(|s| !s.is_empty()))
-        }) {
+        if let Some(n) = filters.summary_node() {
             let end = until.min(now).max(since);
-            let (spans, legacy) = self.work_spans(n, g, since, end)?;
+            let (spans, legacy) = self.work_spans(n, since, end)?;
             let mut timeline = vec![];
             let mut durations = BTreeMap::<String, f64>::new();
             let mut during = BTreeMap::<String, f64>::new();
@@ -460,21 +506,10 @@ impl Map<'_> {
         Ok(out)
     }
 
-    fn work_spans(
-        self,
-        id: &str,
-        g: &Graph,
-        since: f64,
-        end: f64,
-    ) -> Result<(Vec<(f64, f64)>, bool)> {
+    fn work_spans(self, id: &str, since: f64, end: f64) -> Result<(Vec<(f64, f64)>, bool)> {
         if end <= since {
             return Ok((vec![], false));
         }
-        let current = g
-            .nodes
-            .iter()
-            .find(|node| node.id == id)
-            .map(|n| n.site.as_str());
         let mut contexts = self.db.prepare_cached(
             "SELECT changed_at,site,added FROM node_context WHERE map_id=? AND node_id=? ORDER BY changed_at,rowid LIMIT 10001",
         )?;
@@ -501,6 +536,20 @@ impl Map<'_> {
             }
         }
         let (first, migrated) = changes.first().map_or((end, true), |c| (c.0, !c.2));
+        // Only a legacy period before the first recorded site needs the
+        // current topology. Read that field from the same pinned snapshot.
+        let current: Option<String> = if migrated && since < first {
+            self.db
+                .query_row(
+                    "SELECT coalesce(json_extract(n.value,'$.site'),'') FROM topology t,
+                 json_each(t.body,'$.nodes') n WHERE t.id=? AND json_extract(n.value,'$.id')=?",
+                    (self.id, id),
+                    |r| r.get(0),
+                )
+                .optional()?
+        } else {
+            None
+        };
         let mut spans = vec![];
         let mut legacy = false;
         let mut windows = self.db.prepare_cached(
@@ -517,7 +566,7 @@ impl Map<'_> {
                 spans.push((left, right));
                 continue;
             };
-            if left < first && migrated && Some(site) == current {
+            if left < first && Some(site) == current.as_deref() {
                 legacy = true;
                 spans.push((left, right.min(first)));
             }

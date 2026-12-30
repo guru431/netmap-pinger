@@ -4,15 +4,18 @@ import json
 import os
 import sqlite3
 import subprocess
+from urllib.parse import urlencode
 
 import pytest
 
 from netmap import comments, enrich, inventory, labels, map_backup
 from netmap.accounts import Accounts
 from netmap.deploy import release
+from netmap.enrichment_files import read_mapping
+from netmap.history import History
 from netmap.model import Graph, Node, Settings
 from netmap.store import Store, writer_lock
-from test_rust_server import ENV, binary
+from test_rust_server import ENV, binary, serve
 
 pytestmark = pytest.mark.integration
 
@@ -29,6 +32,79 @@ def command(binary, tmp_path):
 
 def host(ident, *addresses, **fields):
     return Node(id=ident, name=ident, x=1, y=2, addresses=addresses, **fields)
+
+
+def test_python_measurements_and_native_reports_share_intervals_cursors_and_statistics(binary, tmp_path):
+    database = tmp_path / "measurements.sqlite"
+    # A synthetic future observation pins the logical clock even on a clock rollback.
+    start = 4_000_000_200
+    address, second = "uplink.example", "2001:db8::1"
+    a = host("a", address, second, site="HQ", address_channels={address: "wan"})
+    b = host("b", address, site="HQ")
+    a.name = "Старый узел"
+    with closing(Store(database, clock=lambda: start)) as store:
+        graph = store.save(Graph(nodes=[a, b]))
+        for offset, state, rtt, detail in [
+            (1, "up", 1.25, "first"), (10, "up", 2.5, "second"),
+            (30, "down", None, "timeout"), (80, "error", None, "DNS"),
+            (95, "up", 11.5, ""), (120, "up", 12.5, ""),
+        ]:
+            store.result(address, state, start + offset, rtt, detail)
+            store.node_results([a, b], {"a": state, "b": "down"}, start + offset, 45)
+        store.result(second, "up", start + 110, 0.0005)
+        graph.nodes[0].name = "Новый узел"
+        graph.nodes[0].site = "Branch"
+        graph.nodes[1].site = "Branch"
+        store.save(graph, observed_at=start + 130)
+        store.result(second, "up", start + 310, 2.75)
+        with store.conn:
+            store.conn.executemany("""INSERT INTO maintenance_windows
+                (map_id,node_id,site,since,until,reason,suppress_mail) VALUES (1,?,?,?,?,'test',0)""",
+                                   [(None, "HQ", start + 15, start + 160),
+                                    ("a", None, start + 115, start + 140)])
+
+    period = {"since": start + 3, "until": start + 200}
+    filters = {**period, "node_id": "a", "target": address, "limit": 2}
+    with serve(binary, database) as request:
+        # Feed each implementation's pagination token to the other, including
+        # a virtual gap with a negative identifier on the first page.
+        native_token = python_token = None
+        for page in range(5):
+            query = filters | ({"cursor": python_token} if python_token else {})
+            actual = request("api/history?" + urlencode(query))
+            expected = History.read_database(database, 1, **filters, now=actual["server_time"],
+                                             stale_after=45, cursor=native_token)
+            python_token = expected.pop("next_cursor")
+            native_token = actual.pop("next_cursor")
+            assert actual == expected
+            assert bool(native_token) == bool(python_token)
+            if not native_token:
+                break
+        assert page == 2 and native_token is None
+
+        exported = request("api/history?" + urlencode({**period, "download": True}))
+        expected = History.read_database(database, 1, **period, now=exported["server_time"], stale_after=45)
+        assert exported["items"] == expected["items"]
+        closed = {**period, "until": start + 110}
+        sites = request("api/history/sites?" + urlencode(closed))
+        assert sites["items"][0]["overlap_seconds"] == 50
+        assert sites == History.read_database(database, 1, "coincident", **closed, now=exported["server_time"],
+                                              stale_after=45, level="node", problems=True)
+        for name in ("СТАРЫЙ", "новый"):
+            result = request("api/history/objects?" + urlencode({"q": name}))
+            result.pop("server_time")
+            assert result == History.read_database(database, 1, "search", text=name)
+
+        for period_name in ("3h", "1d", "1w", "1m", "1y"):
+            report = request("api/statistics?" + urlencode({"period": period_name}))
+            expected = Store.read_map(database, 1, lambda view: view.statistics.query(
+                view.graph(), period=period_name, now=report["until"]))
+            assert report == expected
+        compared = request("api/statistics/compare?" + urlencode(
+            [("series", "a:" + second), ("series", "b:" + address)]))
+        page = Store.read_map(database, 1, lambda view: view.statistics.query(
+            view.graph(), period="3h", now=compared["until"]))
+        assert compared["items"] == page["items"][1:]
 
 
 @pytest.fixture
@@ -54,6 +130,71 @@ def databases(tmp_path):
         accounts.save_default_probe_policy({"username": "admin"}, ["192.0.2.0/24"])
         store.result(target, "down", 1200, None, nodes=[node])
     return source, dest, map_id
+
+
+@pytest.mark.parametrize("target", ["::ffff:192.0.2.1", "::ffff:c000:201"])
+def test_native_preserves_mapped_ipv4_measurement_keys(binary, command, tmp_path, target):
+    db = tmp_path / "mapped.sqlite"
+    archive = tmp_path / "one.sqlite"
+    now = 4_000_000_200
+    # Python versions use different string forms for the same IPv6 address.
+    # Write both formats regardless of which interpreter runs this test.
+    node = host("node")
+    node.addresses = [target]
+    node.address_channels = {target: "wan"}
+    node.address_comments = {target: "Uplink"}
+    with closing(Store(db, clock=lambda: now)) as store:
+        store.save(Graph(nodes=[node]))
+        store.result(target, "up", now + 30, 2.5, nodes=[node])
+    with serve(binary, db) as call:
+        state = call("api/state")
+        assert state["nodes"]["node"]["status"] == "up"
+        assert call("api/map/addresses", ["::ffff:192.0.2.1"])["rows"] == [{"target": target}]
+        graph = state["graph"]
+        graph["name"] = "Second"
+        saved = call("api/map", graph, "PUT")
+        assert saved["nodes"][0]["addresses"] == [target]
+        assert saved["nodes"][0]["address_comments"] == {target: "Uplink"}
+        assert saved["nodes"][0]["address_channels"] == {target: "wan"}
+        assert call("api/statistics")["items"][0]["summary"]["sent"] == 1
+    command("map-backup", "export", "--db", db, "--map-id", "1", "--output", archive)
+    command("map-backup", "verify", "--input", archive)
+    dest = tmp_path / "restored.sqlite"
+    with closing(Store(dest, clock=lambda: now)) as store:
+        Accounts(store.conn).create_user("operator", "fixture")
+    restored = int(command("map-backup", "restore", "--db", dest, "--input", archive,
+                           "--owner", "operator").split()[-1])
+    with closing(sqlite3.connect(dest)) as connection:
+        body = connection.execute("SELECT body FROM topology WHERE id=?", (restored,)).fetchone()[0]
+        assert json.loads(body)["nodes"][0]["addresses"] == [target]
+        for table in ("history", "probe_statistics"):
+            keys = connection.execute(f"SELECT DISTINCT target FROM {table} WHERE map_id=? AND target<>''",
+                                      (restored,)).fetchall()
+            assert keys == [(target,)]
+
+
+def test_native_readers_accept_utf8_json_bytes_from_sqlite(binary, command, tmp_path):
+    source, backup = tmp_path / "source.sqlite", tmp_path / "one.sqlite"
+    with closing(Store(source, clock=lambda: 1200)) as store:
+        old = store.save(Graph(name="Ранее", nodes=[host("a", "192.0.2.1")]))
+        graph = store.save(Graph(name="Сейчас", revision=old.revision), snapshot=True)
+        with store.conn:
+            store.conn.execute("UPDATE topology SET body=CAST(body AS BLOB)")
+            store.conn.execute("UPDATE topology_backups SET body=CAST(body AS BLOB)")
+        assert store.graph() == graph
+    rehearsal = json.loads(command("rehearse", "--db", source))
+    assert rehearsal["contents"]["differences"] == []
+    with serve(binary, source) as request:
+        assert request("api/export") == graph.model_dump()
+        version, = request("api/map/versions")["versions"]
+        assert version["name"] == old.name
+        assert request(f"api/map/versions/{version['id']}")["nodes"] == old.model_dump()["nodes"]
+    command("map-backup", "export", "--db", source, "--map-id", "1", "--output", backup)
+    with closing(sqlite3.connect(backup)) as archive, archive:
+        archive.execute("UPDATE map_data SET graph=CAST(graph AS BLOB)")
+    expected = map_backup.verify_backup(backup)
+    assert expected["name"] == graph.name
+    assert json.loads(command("map-backup", "verify", "--input", backup)) == expected
 
 
 def test_native_and_python_single_map_archives_round_trip(command, databases, tmp_path):
@@ -247,3 +388,33 @@ def test_yaml_and_selected_steps_keep_ambiguous_sites_for_review(command, tmp_pa
     assert len(result["reports"]["comments"]["site_conflicts"]) == 2
     network.write_text("sites: {a: {subnets: [10.0.0.1/24]}}", encoding="utf-8")
     assert "invalid CIDR" in command(*args, fail=True)
+
+
+def test_native_registry_merges_preserve_source_order_and_nested_evidence(command, tmp_path):
+    source, network, targets = [tmp_path / name for name in ("map.json", "network.yaml", "Targets")]
+    graph = Graph(nodes=[host("edge", "192.0.2.1", "wan.example", site="Zulu")])
+    source.write_text(graph.model_dump_json(), encoding="utf-8")
+    network.write_text("""default_sites: &sites
+  Zulu: {subnets: [192.0.2.0/24], wan_domain: [WAN.EXAMPLE., wan.example], wan_domain_stale: no}
+other_sites: &more
+  <<: *sites
+  Middle: {subnets: [192.0.2.0/24], wan_domain: wan.example, wan_domain_stale: "off"}
+sites:
+  <<: *more
+  Alpha: {subnets: [192.0.2.0/24]}
+routers:
+  edge:
+    ip: 192.0.2.1
+    interfaces:
+      zx: {ip: 192.0.2.2}
+      ax: {ip: 192.0.2.2}
+      old: {ip: 192.0.2.4, note: [removed]}
+""", encoding="utf-8")
+    config = "\u2028".join(["*** Targets ***", "probe=FPing", "+ LAN", "++ edge", "host=192.0.2.1"])
+    targets.write_text(config, encoding="utf-8")
+    expected, details = enrich.prepare(graph, read_mapping(network), ["inventory", "labels", "comments"], {},
+                                       labels.smokeping_targets(config))
+    assert expected.nodes[0].addresses == ["192.0.2.1", "wan.example", "192.0.2.2"]
+    assert details["reports"]["labels"]["site_conflicts"][0]["inferred"] == ["Zulu", "Middle", "Alpha"]
+    result = command("enrich", "--map", source, "--network", network, "--smokeping-targets", targets, "--dry-run")
+    assert json.loads(result) == details

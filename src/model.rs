@@ -1,10 +1,15 @@
 use anyhow::{Result, ensure};
+use ipnet::{IpNet, Ipv4Net};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
-    net::IpAddr,
+    net::{IpAddr, Ipv4Addr},
 };
+
+pub mod coerce;
+mod names;
+pub use names::display_name;
 
 // serde accepts positional arrays for structs, including [] for a struct with
 // defaults. A graph or settings object sent as [] must never clear saved data.
@@ -121,6 +126,31 @@ fn valid_label(label: &str, dns: bool) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == b'-' || (dns && c == b'_'))
 }
 
+/// Shared syntax of Python's ip_interface and ip_network. Inventories
+/// retain the host part. Probe policies separately require a network base.
+pub(crate) fn ip_interface(raw: &str) -> Result<IpNet> {
+    Ok(match raw.split_once('/') {
+        None => IpNet::from(raw.parse::<IpAddr>()?),
+        Some((addr, mask)) if mask.contains('.') => {
+            // Python accepts dotted IPv4 netmasks and inverse masks.
+            let addr = addr.parse::<Ipv4Addr>()?;
+            let mask = mask.parse::<Ipv4Addr>()?;
+            IpNet::V4(
+                Ipv4Net::with_netmask(addr, mask)
+                    .or_else(|_| Ipv4Net::with_netmask(addr, Ipv4Addr::from(!u32::from(mask))))?,
+            )
+        }
+        Some((addr, prefix)) => {
+            // Zero-padded decimal prefixes are valid, signed ones are not.
+            ensure!(
+                prefix.bytes().all(|b| b.is_ascii_digit()),
+                "Некорректная сеть"
+            );
+            IpNet::new(addr.parse()?, prefix.parse()?)?
+        }
+    })
+}
+
 pub fn address(raw: &str) -> Result<String> {
     let message = "Нужен IP-адрес или DNS-имя без порта, URL и пробелов";
     ensure!(
@@ -129,7 +159,8 @@ pub fn address(raw: &str) -> Result<String> {
     );
     let s = raw.trim();
     if let Ok(ip) = s.parse::<IpAddr>() {
-        // SQLite keys in existing maps use Python's compressed hex form even for mapped IPv4.
+        // Keep the original Netmap format for new keys. Existing databases
+        // may also have keys with a dotted IPv4 suffix from newer Python versions.
         if let IpAddr::V6(v6) = ip
             && v6.to_ipv4_mapped().is_some()
         {
@@ -142,15 +173,8 @@ pub fn address(raw: &str) -> Result<String> {
         !s.contains([':', '/', '\\', '@', '[', ']', '?', '#']),
         message
     );
-    // Keep Python's IDNA 2003 mappings for names already saved by the editor.
-    let normalized = s
-        .trim_end_matches('.')
-        .replace('ß', "ss")
-        .replace('ς', "σ")
-        .replace(['\u{200c}', '\u{200d}'], "");
-    let s = idna::domain_to_ascii(&normalized)
-        .map_err(|_| anyhow::anyhow!("Некорректное DNS-имя"))?
-        .to_ascii_lowercase();
+    let s = names::ascii(s.trim_end_matches('.'))
+        .ok_or_else(|| anyhow::anyhow!("Некорректное DNS-имя"))?;
     ensure!(
         s.len() <= 253 && s.split('.').all(|l| valid_label(l, true)),
         message
@@ -201,7 +225,9 @@ fn color() -> String {
 pub struct Node {
     pub id: String,
     pub name: String,
+    #[serde(deserialize_with = "coerce::float")]
     pub x: f64,
+    #[serde(deserialize_with = "coerce::float")]
     pub y: f64,
     #[serde(default)]
     pub addresses: Vec<String>,
@@ -219,11 +245,11 @@ pub struct Node {
     pub kind: String,
     #[serde(default)]
     pub notes: String,
-    #[serde(default = "yes")]
+    #[serde(default = "yes", deserialize_with = "coerce::boolean")]
     pub enabled: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "coerce::boolean")]
     pub allow_offline: bool,
-    #[serde(default = "yes")]
+    #[serde(default = "yes", deserialize_with = "coerce::boolean")]
     pub netwatch: bool,
 }
 
@@ -338,7 +364,7 @@ pub struct Edge {
     pub id: String,
     pub from_id: Option<String>,
     pub to_id: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "coerce::points")]
     pub points: Vec<[f64; 2]>,
     #[serde(default = "color")]
     pub color: String,
@@ -409,8 +435,11 @@ impl Iperf {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct Settings {
+    #[serde(deserialize_with = "coerce::float")]
     pub interval: f64,
+    #[serde(deserialize_with = "coerce::float")]
     pub timeout: f64,
+    #[serde(deserialize_with = "coerce::integer")]
     pub concurrency: usize,
     #[serde(skip_serializing_if = "Iperf::is_default", deserialize_with = "object")]
     pub iperf: Iperf,
@@ -471,6 +500,7 @@ impl Settings {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct Graph {
+    #[serde(deserialize_with = "coerce::integer")]
     pub revision: i64,
     pub name: String,
     #[serde(deserialize_with = "objects")]
@@ -500,10 +530,52 @@ impl Graph {
         Self::validate(decode_graph(body)?)
     }
 
+    pub fn mapped_keys(&self) -> HashMap<String, String> {
+        self.nodes
+            .iter()
+            .flat_map(|n| &n.addresses)
+            .filter(|s| s.starts_with("::ffff:") && s.contains('.'))
+            .filter_map(|s| {
+                let ip = s.parse::<std::net::Ipv6Addr>().ok()?;
+                let key = address(s).ok()?;
+                (ip.to_string() == *s).then(|| (key, s.clone()))
+            })
+            .collect()
+    }
+
+    pub fn retain_keys(&mut self, saved: &HashMap<String, String>) {
+        if saved.is_empty() {
+            return;
+        }
+        for node in &mut self.nodes {
+            for key in &mut node.addresses {
+                if let Some(target) = saved.get(key) {
+                    for metadata in [&mut node.address_channels, &mut node.address_comments] {
+                        if let Some(value) = metadata.remove(key.as_str()) {
+                            metadata.insert(target.clone(), value);
+                        }
+                    }
+                    key.clone_from(target);
+                }
+            }
+        }
+    }
+
+    fn validate_saved(graph: Self) -> Result<Self> {
+        let keys = graph.mapped_keys();
+        let mut graph = Self::validate(graph)?;
+        graph.retain_keys(&keys);
+        Ok(graph)
+    }
+
+    pub fn strict_saved(body: &[u8]) -> Result<Self> {
+        Self::validate_saved(decode_graph(body)?)
+    }
+
     /// Old SQLite rows can contain characters and scoped IPv6 addresses
     /// rejected by the editor today. Repair only those cases, then validate again.
     pub fn stored(body: &[u8]) -> Result<Self> {
-        let error = match Self::parse(body) {
+        let error = match Self::strict_saved(body) {
             Ok(graph) => return Ok(graph),
             Err(error) => error,
         };
@@ -562,7 +634,7 @@ impl Graph {
                 }
             }
         }
-        Self::validate(serde_json::from_value(data)?)
+        Self::validate_saved(serde_json::from_value(data)?)
     }
 
     fn validate(mut g: Self) -> Result<Self> {
@@ -735,6 +807,63 @@ pub fn preview(old: &Graph, new: &Graph, effects: Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn older_json_forms_normalize_only_on_non_strict_fields() -> Result<()> {
+        let graph = Graph::parse(
+            br#"{
+          "revision":"2.00",
+          "nodes":[{"id":"a","name":"A","x":"1_000.0","y":"-2e1",
+                    "enabled":0,"allow_offline":"Yes","netwatch":"OFF"}],
+          "edges":[{"id":"b","points":[["-1",2],["4","5"]]}],
+          "settings":{"interval":"300","timeout":"0.5","concurrency":4.0}
+        }"#,
+        )?;
+        assert_eq!(graph.revision, 2);
+        assert_eq!(graph.settings.concurrency, 4);
+        let node = &graph.nodes[0];
+        assert_eq!((node.x, node.y), (1000., -20.));
+        assert!(!node.enabled && node.allow_offline && !node.netwatch);
+        assert_eq!(graph.edges[0].points[1], [4., 5.]);
+        for data in [
+            json!({"revision":"0.1"}),
+            json!({"revision":9223372036854775808_u64}),
+            json!({"settings":{"netwatch_minutes":"1"}}),
+            json!({"settings":{"iperf":{"streams":"2"}}}),
+            json!({"settings":{"interval":"1__0"}}),
+            json!({"settings":{"interval":"1e999"}}),
+            json!({"settings":{"interval":"15\n"}}),
+            json!({"nodes":[{"id":"x","name":"X","x":0,"y":0,"tcp_ports":["80"]}]}),
+        ] {
+            assert!(Graph::parse(data.to_string().as_bytes()).is_err(), "{data}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_dns_keys_use_nameprep_per_label() -> Result<()> {
+        for (name, canonical) in [
+            ("Straße。example.", "strasse.example"),
+            ("\u{a7ce}.test", "xn--z78a.test"),
+            ("XN--A.EXAMPLE", "xn--a.example"),
+            ("✈\u{fe0f}.test", "xn--3bi.test"),
+            ("\u{03f2}.test", "xn--4xa.test"),
+            ("\u{0345}.test", "xn--uxa.test"),
+            ("\u{2121}.test", "tel.test"),
+        ] {
+            assert_eq!(address(name)?, canonical, "{name}");
+        }
+        for invalid in ["a..b", "xn--я.test", "abcא.test", "abc\u{e000}.example"] {
+            assert!(address(invalid).is_err(), "{invalid}");
+        }
+        assert_eq!(
+            display_name("xn--e1afmkfd.xn--p1ai").as_deref(),
+            Some("пример.рф")
+        );
+        assert_eq!(display_name("xn--a.example"), None);
+        assert_eq!(display_name("xn--strae-oqa.example"), None);
+        Ok(())
+    }
 
     #[test]
     fn stored_legacy_graph_repairs_unsafe_text_and_scoped_addresses_only() -> Result<()> {

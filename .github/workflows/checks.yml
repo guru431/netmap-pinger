@@ -39,3 +39,8 @@ jobs:
       - run: node node_modules/playwright/cli.js install --with-deps chromium firefox webkit
       - run: node tests/layout.browser.cjs
       - run: node tests/rust.browser.cjs
+      - name: Run the browser fixture without Python
+        run: |
+          cargo test --locked --features fixtures
+          cargo build --locked --features fixtures
+          node tests/live.browser.cjs

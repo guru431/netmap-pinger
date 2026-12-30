@@ -81,7 +81,9 @@ Click any image to open it at full size. The [gallery](docs/screenshots/README.m
 
 The [Rust server](docs/rust.ru.md) embeds the web UI and runs without Python. Build with `cargo build --release --locked` and start `target/release/netmap-pinger --port 55474`. It defaults to a separate local SQLite file. For multiple maps and sign-in, run `target/release/netmap-pinger --create-admin` before starting the server. To check a Python database without upgrading the original, run `target/release/netmap-pinger rehearse --db var/netmap.sqlite`.
 
-For Linux installations the native `release` command checks a pinned Git commit, stages the executable, verifies a SQLite backup and rolls back a failed upgrade. See the [Rust deployment guide](docs/rust.ru.md#обновление-службы-на-rust) and the [systemd drop-in](netmap/deploy/rust.conf). Check `NETMAP_DB` before running either server. Both now read this variable when you omit `--db`.
+For Linux installations the native `release` command checks a pinned Git commit, stages the executable, verifies a SQLite backup and rolls back a failed upgrade. See the [Rust deployment guide](docs/rust.ru.md#обновление-службы-на-rust) and the [systemd drop-in](netmap/deploy/rust.conf). Check `NETMAP_DB` before running either server. Both read this variable when you omit `--db`.
+
+To run the [live browser check](tests/live.browser.cjs) against Rust without Python, install Node.js Playwright and Chromium, then run `cargo build --locked --features fixtures` and `node tests/live.browser.cjs`. The test uses an in-memory map and a synthetic diagnostic reply. Use the default build for deployment.
 
 The following instructions cover the Python server and its separate release installer.
 

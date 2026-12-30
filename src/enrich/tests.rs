@@ -4,6 +4,113 @@ use clap::Parser;
 use std::fs;
 
 #[test]
+fn mapped_addresses_match_registry_and_smokeping_without_changing_their_saved_keys() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let file = |name| temp.path().join(name);
+    let source = file("map.json");
+    let network = file("network.json");
+    let targets = file("Targets");
+    let output = file("updated.json");
+    let report = file("report.json");
+    let target = "::ffff:192.0.2.1";
+    fs::write(
+        &source,
+        json!({"nodes":[{"id":"n","name":"n","x":0,"y":0,
+                                        "addresses":[target]}]})
+        .to_string(),
+    )?;
+    fs::write(
+        &network,
+        json!({
+            "routers":{"edge":{"ip":"::ffff:c000:201/0120",
+                "interfaces":{"wg0":{"ip":"::ffff:c000:201","type":"wireguard"}},
+                "alt_ip":"192.0.2.7/024"}},
+            "sites":{"HQ":{"wan_gateway":"::ffff:c000:201"}}
+        })
+        .to_string(),
+    )?;
+    fs::write(
+        &targets,
+        "probe=FPing6\n+ LAN\n++ mapped\nhost=::ffff:c000:201\n",
+    )?;
+    let args = crate::Args::try_parse_from([
+        "netmap-pinger",
+        "enrich",
+        "--map",
+        source.to_str().unwrap(),
+        "--network",
+        network.to_str().unwrap(),
+        "--smokeping-targets",
+        targets.to_str().unwrap(),
+        "--output",
+        output.to_str().unwrap(),
+        "--report",
+        report.to_str().unwrap(),
+    ])?;
+    let Some(crate::Command::Enrich(command)) = args.command else {
+        unreachable!()
+    };
+    command.run()?;
+    let graph: Value = serde_json::from_slice(&fs::read(output)?)?;
+    let report: Value = serde_json::from_slice(&fs::read(report)?)?;
+    let node = &graph["nodes"][0];
+    assert_eq!(node["addresses"], json!([target, "192.0.2.7"]));
+    assert_eq!(node["site"], "HQ");
+    assert_eq!(node["address_channels"][target], "lan");
+    assert_eq!(node["address_comments"][target], "WireGuard · wg0");
+    assert_eq!(report["addresses"][0]["address"], target);
+    assert_eq!(report["reports"]["labels"]["smokeping_missing"], json!({}));
+    assert_eq!(
+        report["reports"]["inventory"]["changed_nodes"][0]["added"],
+        json!(["192.0.2.7"])
+    );
+    Ok(())
+}
+
+#[test]
+fn yaml_registry_keeps_quoted_labels_and_resolves_nested_defaults() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let registry = temp.path().join("registry.yaml");
+    fs::write(
+        &registry,
+        r#"
+fallback: &fallback {wan_domain_stale: YES, name: "no", priority: 012}
+first: &first {<<: *fallback, wan_domain_stale: Off, site: East}
+sites:
+  east: {<<: [*first, *fallback], name: !!str yes}
+  west: {<<: *fallback, wan_domain_stale: 'no', site: n}
+"#,
+    )?;
+    let doc = files::mapping(&registry, false)?;
+    assert_eq!(
+        doc["fallback"],
+        json!({"wan_domain_stale":true,"name":"no","priority":10})
+    );
+    assert_eq!(
+        doc["sites"]["east"],
+        json!({"wan_domain_stale":false,"name":"yes","priority":10,"site":"East"})
+    );
+    assert_eq!(doc["sites"]["west"]["wan_domain_stale"], "no");
+    assert_eq!(doc["sites"]["west"]["site"], "n");
+    for bad in [
+        "sites: !include private.yaml",
+        "sites: {<<: [1]}",
+        "{}\n---\n{}",
+    ] {
+        fs::write(&registry, bad)?;
+        assert!(files::mapping(&registry, false).is_err());
+    }
+    fs::write(&registry, "off: wan\n")?;
+    assert!(files::groups(Some(&registry)).is_err());
+    fs::write(&registry, "'off': wan\n")?;
+    assert_eq!(
+        files::groups(Some(&registry))?,
+        [("off".to_owned(), "wan".to_owned())]
+    );
+    Ok(())
+}
+
+#[test]
 fn standalone_commands_keep_step_reports_and_require_their_inputs() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let file = |name| temp.path().join(name);

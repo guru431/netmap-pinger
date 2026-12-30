@@ -26,12 +26,13 @@ The PNGs show the Graphite dark theme in a desktop browser at **1440 × 1000** a
 
 ## Reproduce the screenshots · Как повторить съёмку
 
-From the repository root, activate your Python virtual environment and run the following commands. Python Playwright is only needed to capture the gallery.
+From the repository root, build the Rust fixture server and activate your Python virtual environment. Playwright for Python controls the browser.
 
-В корне репозитория активируйте виртуальное окружение Python и выполните команды ниже. Для съёмки используется Playwright для Python.
+В корне репозитория соберите сервер тестовых данных на Rust и активируйте виртуальное окружение Python. Браузером управляет Playwright для Python.
 
 ```sh
-python -m pip install -r requirements-dev.txt playwright
+cargo build --locked --features fixtures
+python -m pip install playwright
 python -m playwright install chromium
 python -m tools.capture_screenshots
 ```
@@ -40,6 +41,6 @@ With Edge or Chrome already installed, skip the Chromium download and add `--cha
 
 Если Edge или Chrome уже установлен, пропустите загрузку Chromium и добавьте к последней команде `--channel msedge` или `--channel chrome`. Для пробной съёмки в другую папку укажите `--output <каталог>`.
 
-The [capture script](../../tools/capture_screenshots.py) routes browser requests to the FastAPI test client. It uses a temporary SQLite database, disables polling and email, and blocks external requests. To refresh both languages, rerun it after changing the interface.
+The [capture script](../../tools/capture_screenshots.py) starts the [Rust fixture server](../../src/fixtures.rs) on loopback and blocks external requests. The server generates three hours of samples in memory with polling and mail disabled. Set `NETMAP_RUST_BIN` for a custom binary location. Rebuild the server after changing the interface.
 
-[Скрипт съёмки](../../tools/capture_screenshots.py) направляет запросы браузера в тестовый клиент FastAPI. Он использует временную базу SQLite, отключает опрос и почту, блокирует внешние запросы. После изменений интерфейса повторный запуск обновит снимки на обоих языках.
+[Скрипт съёмки](../../tools/capture_screenshots.py) запускает [сервер на Rust](../../src/fixtures.rs) на локальном порту и блокирует внешние запросы. Сервер создаёт три часа измерений в памяти. Опрос и отправка писем отключены. Для нестандартного пути к бинарнику задайте `NETMAP_RUST_BIN`. После изменений интерфейса пересоберите сервер.

@@ -8,7 +8,6 @@ use crate::{
 use anyhow::Result;
 use futures_util::{StreamExt, stream};
 use ipnet::IpNet;
-use rusqlite::{OptionalExtension, params};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
@@ -19,7 +18,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::{
-    sync::{Notify, Semaphore, watch},
+    sync::{Notify, OwnedSemaphorePermit, Semaphore, watch},
     task::JoinSet,
 };
 
@@ -30,19 +29,7 @@ impl Policy {
         if !has_table(map.db, "map_probe_policy")? {
             return Ok(Self::default());
         }
-        let row = map
-            .db
-            .query_row(
-                "SELECT networks FROM map_probe_policy WHERE map_id=?",
-                [map.id],
-                |r| r.get::<_, String>(0),
-            )
-            .optional()?;
-        if let Some(row) = row {
-            let networks = serde_json::from_str::<Vec<String>>(&row)?
-                .iter()
-                .map(|s| accounts::parse_network(s))
-                .collect::<Result<Vec<_>>>()?;
+        if let Some(networks) = accounts::probe_policy(map.db, Some(map.id))? {
             return Ok(Self(Some(networks), false));
         }
         let guard = map.id != 1
@@ -79,6 +66,7 @@ impl Policy {
 }
 
 mod dns;
+mod members;
 pub use dns::{DnsCache, resolve};
 
 #[derive(Clone, Serialize)]
@@ -116,15 +104,17 @@ struct Timing {
     probe: Option<f64>,
 }
 
+pub type ProbeSlots = (OwnedSemaphorePermit, Option<OwnedSemaphorePermit>);
+
 struct Pool {
-    probes: Semaphore,
+    probes: Arc<Semaphore>,
     dns: Semaphore,
     resolver: Arc<Semaphore>,
 }
 impl Pool {
     fn new(probes: usize, dns: usize) -> Self {
         Self {
-            probes: Semaphore::new(probes),
+            probes: Arc::new(Semaphore::new(probes)),
             dns: Semaphore::new(dns),
             resolver: Arc::new(Semaphore::new(dns)),
         }
@@ -172,17 +162,23 @@ impl Collector {
         }
     }
 
+    async fn reserve_probe(&self, app: &App) -> Arc<ProbeSlots> {
+        let owner = match &self.owner {
+            Some(limit) => Some(limit.probes.clone().acquire_owned().await.unwrap()),
+            None => None,
+        };
+        let slot = self.pool(app).probes.clone().acquire_owned().await.unwrap();
+        Arc::new((slot, owner))
+    }
+
     async fn local_ping(&self, app: &App, policy: &Policy, secs: f64) -> bool {
         let ip = std::net::Ipv4Addr::LOCALHOST.into();
         if !policy.permits(ip) {
             return false;
         }
-        let _owner = match &self.owner {
-            Some(limit) => Some(limit.probes.acquire().await.unwrap()),
-            None => None,
-        };
-        let _slot = self.pool(app).probes.acquire().await.unwrap();
-        matches!(self.lifetime.has_changed(), Ok(false)) && ping(ip, secs).await.status == "up"
+        let slots = self.reserve_probe(app).await;
+        matches!(self.lifetime.has_changed(), Ok(false))
+            && ping(ip, secs, slots).await.status == "up"
     }
 }
 
@@ -233,17 +229,13 @@ async fn probe(
         return Sample::error(DENIED);
     }
     let wait = Instant::now();
-    let _owner = match &collector.owner {
-        Some(limit) => Some(limit.probes.acquire().await.unwrap()),
-        None => None,
-    };
-    let _slot = pool.probes.acquire().await.unwrap();
+    let slots = collector.reserve_probe(app).await;
     timing.probe_wait = Some(wait.elapsed().as_secs_f64());
     if !matches!(collector.lifetime.has_changed(), Ok(false)) {
         return Sample::error(DENIED);
     }
     let start = Instant::now();
-    let mut result = ping(ip.to_canonical(), seconds).await;
+    let mut result = ping(ip.to_canonical(), seconds, slots).await;
     timing.probe = Some(start.elapsed().as_secs_f64());
     if timing.dns.is_some() {
         result.detail = if result.detail.is_empty() {
@@ -276,29 +268,6 @@ fn status(n: &Node, states: &[&str]) -> &'static str {
 }
 
 impl Map<'_> {
-    fn sample(self, target: &str, s: &Sample, nodes: &[&Node], gap: f64) -> Result<bool> {
-        let saved=self.db.prepare_cached("INSERT INTO probes SELECT ?1,?2,?3,?4,?5,?6
-            WHERE NOT EXISTS (SELECT 1 FROM probe_statistics WHERE map_id=?1 AND target=?2 AND resolution=86400 AND bucket>=?7 AND last_at>=?4)
-            ON CONFLICT(map_id,target) DO UPDATE SET status=excluded.status,checked_at=excluded.checked_at,
-            rtt_ms=excluded.rtt_ms,detail=excluded.detail WHERE excluded.checked_at>probes.checked_at")?
-            .execute(params![self.id,target,s.status,s.checked_at,s.rtt_ms,s.detail,s.checked_at as i64/86400*86400])?;
-        if saved == 0 {
-            return Ok(false);
-        }
-        self.aggregate(target, &s.status, s.checked_at, s.rtt_ms)?;
-        for n in nodes {
-            self.db.prepare_cached("UPDATE probe_memberships SET observed_at=? WHERE map_id=? AND node_id=? AND target=?")?.execute((s.checked_at,self.id,&n.id,target))?;
-            self.record(
-                (&n.id, &n.name, target),
-                &s.status,
-                s.checked_at,
-                gap,
-                &s.detail,
-            )?;
-        }
-        Ok(true)
-    }
-
     fn snapshot(
         self,
         g: &Graph,
@@ -426,33 +395,27 @@ pub struct Monitor {
     #[serde(skip)]
     down_ticks: HashMap<String, Instant>,
     #[serde(skip)]
-    indexed_revision: Option<i64>,
-    #[serde(skip)]
-    members: BTreeMap<String, Vec<usize>>,
+    members: Option<members::Members>,
     #[serde(skip)]
     snapshot: Cell<Option<Snapshot>>,
 }
 
 impl Monitor {
+    #[cfg(feature = "fixtures")]
+    pub fn demo_round(&mut self, now: f64, targets: usize) {
+        self.running = true;
+        self.last_completed = Some(now - 28.);
+        self.duration = 2.;
+        self.completed = targets;
+        self.targets = targets;
+    }
+
     fn summary(mut samples: Vec<f64>) -> Value {
         samples.sort_by(f64::total_cmp);
         let n = samples.len();
         let median = (samples[n / 2] + samples[(n - 1) / 2]) / 2.;
         let p95 = samples[(n * 95).div_ceil(100) - 1];
         json!({"count":n,"median":median,"p95":p95})
-    }
-    // Index only the active addresses. A shared IP has a single probe and multiple histories.
-    fn index(&mut self, graph: &Graph) {
-        if self.indexed_revision == Some(graph.revision) {
-            return;
-        }
-        self.members.clear();
-        for (i, n) in graph.nodes.iter().enumerate().filter(|(_, n)| n.enabled) {
-            for t in &n.addresses {
-                self.members.entry(t.clone()).or_default().push(i);
-            }
-        }
-        self.indexed_revision = Some(graph.revision);
     }
     fn age(t: Option<Instant>) -> Option<f64> {
         t.map(|v| v.elapsed().as_secs_f64())
@@ -470,9 +433,11 @@ impl Monitor {
         };
         (s.interval * 3.).max(d * 2. + s.timeout)
     }
-    pub fn health(&self, s: &Settings) -> Value {
-        let progress = Self::age(self.progress);
-        let age = Self::age(self.finished);
+    pub fn health(&self, s: &Settings, now: f64) -> Value {
+        let age =
+            |tick, wall: Option<f64>| Self::age(tick).or_else(|| wall.map(|t| (now - t).max(0.)));
+        let progress = age(self.progress, self.last_progress);
+        let age = age(self.finished, self.last_completed);
         let status = if !self.running {
             "stopped"
         } else if self.clock_error {
@@ -515,6 +480,7 @@ impl Core {
         now: f64,
         known: bool,
         version: Option<&str>,
+        selected: Option<&str>,
         access: (i64, i64),
     ) -> Result<Value> {
         let state = &self.maps[&id];
@@ -540,12 +506,29 @@ impl Core {
             getrandom::fill(&mut random).map_err(|e| anyhow::anyhow!("{e}"))?;
             u128::from_le_bytes(random)
         };
-        let token = format!("{nonce:032x}-{:x}-{:x}", access.0, access.1);
+        // Selection is per client. Keep other viewers' tokens valid when a card opens.
+        let selected = selected.and_then(|id| g.nodes.iter().position(|node| node.id == id));
+        let token = format!(
+            "{nonce:032x}-{:x}-{:x}-{:x}",
+            access.0,
+            access.1,
+            selected.map_or(0, |i| i + 1)
+        );
         let mail_enabled = id == 1 && self.mail.enabled;
         let ready = mail_enabled && !g.settings.netwatch_recipient.is_empty();
         let mut out = json!({"revision":g.revision,"monitor":m,"server_time":now,"stale_after":gap,"state_version":token,"password_change":false,"netwatch_ready":ready});
-        if cached.is_none() || !known || version != Some(&token) {
-            let (nodes, counts, freshness) = map.snapshot(g, now, gap, paused)?;
+        if cached.is_none()
+            || !known
+            || version != Some(&token)
+            || (selected.is_some() && mail_enabled)
+        {
+            let (mut nodes, counts, freshness) = map.snapshot(g, now, gap, paused)?;
+            if id == 1
+                && let Some(n) = selected.map(|i| &g.nodes[i]).filter(|n| n.watched())
+            {
+                nodes[&n.id]["netwatch"] =
+                    map.watch_state(n, now, gap, g.settings.netwatch_minutes, ready)?;
+            }
             m.snapshot.set(Some(Snapshot {
                 revision: g.revision,
                 changes: m.changes,
@@ -568,8 +551,7 @@ impl Core {
                 .flat_map(|n| &n.addresses)
                 .filter(|a| a.contains("xn--"))
             {
-                let (decoded, result) = idna::domain_to_unicode(name);
-                if result.is_ok() {
+                if let Some(decoded) = crate::model::display_name(name) {
                     display[name] = json!(decoded)
                 }
             }
@@ -586,7 +568,6 @@ impl Core {
     }
 }
 impl Runtime {
-    // Reject the entire in-flight batch after an edit, even if a target was removed and added back.
     pub fn flush(
         &mut self,
         map: Map,
@@ -594,11 +575,12 @@ impl Runtime {
         revision: i64,
         batch: &mut [(String, Sample)],
     ) -> Result<bool> {
-        if self.graph.revision != revision {
+        if !self.accepts(revision) {
             return Ok(false);
         }
-        self.monitor.index(&self.graph);
-        let gap = self.monitor.stale(&self.graph.settings);
+        if self.graph.revision == revision {
+            self.monitor.index(&self.graph);
+        }
         for (_, s) in batch.iter_mut() {
             let measured_at = if s.measured.is_some() {
                 s.checked_at
@@ -611,11 +593,12 @@ impl Runtime {
                 s.status = "error".into();
             }
         }
+        let members = self.monitor.members.as_ref().unwrap();
+        let gap = self.monitor.stale(&members.settings);
         let tx = map.db.unchecked_transaction()?;
         for (t, s) in batch.iter_mut() {
-            let nodes: Vec<_> = self
-                .monitor
-                .members
+            let nodes: Vec<_> = members
+                .targets
                 .get(t)
                 .into_iter()
                 .flatten()
@@ -646,10 +629,11 @@ impl Runtime {
         let started = Instant::now();
         let now = self.now(clock());
         let m = &mut self.monitor;
+        let members = m.members.as_ref().unwrap();
         let duration = Monitor::age(m.started).unwrap_or_default();
         let gap = m
-            .stale(&self.graph.settings)
-            .max(duration * 2. + self.graph.settings.timeout);
+            .stale(&members.settings)
+            .max(duration * 2. + members.settings.timeout);
         m.polling = false;
         m.changes += 1;
         let tx = map.db.unchecked_transaction()?;
@@ -662,7 +646,10 @@ impl Runtime {
                 .then_some(self.graph.settings.netwatch_minutes),
         };
         let mut down_ticks = HashMap::new();
-        for n in &self.graph.nodes {
+        for (index, n) in self.graph.nodes.iter().enumerate() {
+            if n.enabled && !n.addresses.is_empty() && !members.complete(index, n) {
+                continue;
+            }
             let observations: Vec<_> = n.addresses.iter().filter_map(|t| samples.get(t)).collect();
             if n.enabled && observations.len() != n.addresses.len() {
                 continue;
@@ -685,7 +672,7 @@ impl Runtime {
                 .collect();
             let status = status(n, &states);
             map.record((&n.id, &n.name, ""), status, ts, gap, "")?;
-            if map.id == 1 && n.watched() {
+            if map.id == 1 && members.watched(n) {
                 let elapsed = m
                     .down_ticks
                     .get(&n.id)
@@ -733,7 +720,7 @@ impl Runtime {
 
 async fn round(app: &App, collector: &Collector) -> Result<f64> {
     let (id, serial) = (collector.id, collector.serial);
-    let (revision, settings, targets, policy, check_ping, clock) = app
+    let (revision, settings, targets, withdrawn, policy, check_ping, clock) = app
         .work(move |c| {
             let clock = c.clock;
             let core = c.current(id, serial)?;
@@ -753,12 +740,15 @@ async fn round(app: &App, collector: &Collector) -> Result<f64> {
             m.ping_error = false;
             m.last_error.clear();
             m.completed = 0;
-            m.index(&core.graph);
-            m.targets = m.members.len();
+            let members = m.index(&core.graph);
+            let targets = members.targets.keys().cloned().collect::<Vec<_>>();
+            let withdrawn = members.withdrawn.subscribe();
+            m.targets = targets.len();
             Ok((
                 core.graph.revision,
                 core.graph.settings.clone(),
-                m.members.keys().cloned().collect::<Vec<_>>(),
+                targets,
+                withdrawn,
                 core.policy.clone(),
                 check_ping,
                 clock,
@@ -783,16 +773,22 @@ async fn round(app: &App, collector: &Collector) -> Result<f64> {
         .map(|t| {
             let policy = policy.clone();
             let app = app.clone();
+            let mut withdrawn = withdrawn.clone();
             async move {
                 let wait = started.elapsed().as_secs_f64();
                 let mut timing = Timing::default();
-                let mut result = probe(&t, secs, &policy, &app, collector, &mut timing).await;
+                let mut result = tokio::select! {
+                    biased;
+                    _ = withdrawn.wait_for(|removed| removed.contains(&t)) => return None,
+                    sample = probe(&t, secs, &policy, &app, collector, &mut timing) => sample,
+                };
                 result.checked_at = clock();
                 result.measured = Some(Instant::now());
-                (t, result, wait, timing)
+                Some((t, result, wait, timing))
             }
         })
         .buffer_unordered(settings.concurrency.min(if id == 1 { 48 } else { 4 }))
+        .filter_map(std::future::ready)
         .fuse();
     tokio::pin!(jobs);
     let mut samples = HashMap::new();
@@ -860,7 +856,7 @@ async fn round(app: &App, collector: &Collector) -> Result<f64> {
         .collect();
     app.work(move |c| {
         let state = c.current(id, serial)?;
-        if state.graph.revision != revision {
+        if !state.accepts(revision) {
             return Ok(());
         }
         state.monitor.ping_error = ping_error;

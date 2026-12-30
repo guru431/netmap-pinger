@@ -1,10 +1,10 @@
 //! Map ownership, sharing, account administration and probe policy endpoints.
 use crate::{
     App,
-    accounts::{self, Audit, audit},
+    accounts::{self, Audit, audit, network_values, networks},
     api::{Query, bad, conflict, fail},
     auth::{self, User},
-    model::{self, Graph},
+    model::{self, Graph, coerce},
     store::{Map, rows},
 };
 use anyhow::{Result, ensure};
@@ -21,6 +21,8 @@ use std::{collections::BTreeMap, net::IpAddr};
 
 #[cfg(test)]
 mod tests;
+
+pub(crate) use crate::accounts::probe_policy as current;
 
 pub fn handles(method: &str, path: &str) -> bool {
     matches!(path, "/api/maps")
@@ -104,7 +106,9 @@ pub async fn route(
 }
 
 fn id(value: &str) -> Result<i64> {
-    value.parse().ok().filter(|v| *v > 0).ok_or_else(bad)
+    coerce::whole_number(value)
+        .filter(|v| *v > 0)
+        .ok_or_else(bad)
 }
 
 fn shared(db: &Connection, id: i64) -> Result<bool> {
@@ -149,7 +153,7 @@ fn read(db: &Connection, user: &User, path: &[&str], q: &Query, generation: &str
         ["admin", "personal-probe-policy"] => policy(db, None, generation)?,
         ["admin", "maps", map, "probe-policy"] => policy(db, Some(id(map)?), generation)?,
         ["admin", "probe-maps"] => {
-            let after: i64 = q.number("after", 0)?;
+            let after = coerce::whole_number(q.get("after").unwrap_or("0")).ok_or_else(bad)?;
             ensure!(after >= 0, bad());
             let maps=rows(db,"SELECT t.id, u.username AS owner,
                 CASE WHEN o.owner_id IS NULL THEN json_extract(t.body,'$.name') END AS name
@@ -217,7 +221,7 @@ fn write(
             #[serde(deny_unknown_fields)]
             struct NewMap {
                 name: String,
-                #[serde(default = "personal")]
+                #[serde(default = "personal", deserialize_with = "coerce::boolean")]
                 personal: bool,
             }
             fn personal() -> bool {
@@ -251,6 +255,7 @@ fn write(
         ("PUT", ["maps", map, "archive"]) => {
             #[derive(Deserialize)]
             struct Archive {
+                #[serde(deserialize_with = "coerce::boolean")]
                 archived: bool,
             }
             let body: Archive = parse(data)?;
@@ -285,7 +290,9 @@ fn write(
         ("PUT", ["admin", "users", uid, "state"]) => {
             #[derive(Deserialize)]
             struct State {
+                #[serde(deserialize_with = "coerce::boolean")]
                 disabled: bool,
+                #[serde(default, deserialize_with = "coerce::optional_integer")]
                 transfer_to: Option<i64>,
             }
             let body: State = parse(data)?;
@@ -304,6 +311,7 @@ fn write(
         ("PUT", ["admin", "groups", group, "members", uid]) => {
             #[derive(Deserialize)]
             struct Membership {
+                #[serde(deserialize_with = "coerce::boolean")]
                 member: bool,
             }
             let body: Membership = parse(data)?;
@@ -351,6 +359,7 @@ fn write(
 #[derive(Deserialize)]
 struct Grant {
     kind: String,
+    #[serde(deserialize_with = "coerce::integer")]
     principal_id: i64,
     access: Value,
 }
@@ -442,55 +451,8 @@ fn grant(db: &Connection, actor: &str, mid: i64, body: Grant, now: f64) -> Resul
 #[derive(Deserialize)]
 struct ProbePolicy {
     networks: Value,
+    #[serde(deserialize_with = "coerce::integer")]
     revision: i64,
-}
-
-fn networks(raw: &Value) -> Result<Option<Vec<IpNet>>> {
-    if raw.is_null() {
-        return Ok(None);
-    }
-    let values = raw
-        .as_array()
-        .filter(|values| values.len() <= 100)
-        .ok_or_else(bad)?;
-    let mut result = Vec::new();
-    for value in values {
-        let s = value
-            .as_str()
-            .filter(|s| s.chars().count() <= 60)
-            .ok_or_else(bad)?;
-        let net = accounts::parse_network(s)
-            .map_err(|_| fail(422, "Укажите адреса или сети в формате CIDR"))?;
-        if !result.contains(&net) {
-            result.push(net)
-        }
-    }
-    Ok(Some(result))
-}
-
-fn network_values(nets: Option<Vec<IpNet>>) -> Value {
-    json!(nets.map(|v| v.iter().map(ToString::to_string).collect::<Vec<_>>()))
-}
-
-pub(crate) fn current(db: &Connection, id: Option<i64>) -> Result<Option<Vec<IpNet>>> {
-    let raw = if let Some(id) = id {
-        db.query_row("SELECT p.networks FROM topology t LEFT JOIN map_probe_policy p ON p.map_id=t.id WHERE t.id=?",
-            [id],|r|r.get::<_,Option<String>>(0)).optional()?.ok_or_else(||fail(404,"Карта не найдена"))?
-    } else {
-        Some(
-            db.query_row(
-                "SELECT networks FROM personal_probe_defaults WHERE id=1",
-                [],
-                |r| r.get(0),
-            )
-            .optional()?
-            .unwrap_or_else(|| "[]".into()),
-        )
-    };
-    match raw {
-        None => Ok(None),
-        Some(raw) => networks(&serde_json::from_str(&raw)?),
-    }
 }
 
 fn action(id: Option<i64>) -> &'static str {

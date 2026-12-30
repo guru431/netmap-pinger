@@ -1,11 +1,13 @@
 use super::inventory::{
-    Index, Matches, Record, Set, entries, interface, ip, names, owners, special, truthy, values,
+    Index, Matches, Record, entries, interface, ip, names, owners, special, target_key, text,
+    truthy, values,
 };
 use crate::{
     model::{Graph, Node, address},
     store::casefold,
 };
 use anyhow::{Context, Result};
+use indexmap::IndexMap;
 use ipnet::IpNet;
 use regex::Regex;
 use serde_json::{Value, json};
@@ -22,7 +24,10 @@ pub(super) fn smokeping_targets(
     let (mut defaults, mut group, mut current) = (0, 0, 0);
     let mut channel = None;
     let mut targets = vec![];
-    for raw in config.split(['\r', '\n']) {
+    for raw in config.split([
+        '\r', '\n', '\u{b}', '\u{c}', '\u{1c}', '\u{1d}', '\u{1e}', '\u{85}', '\u{2028}',
+        '\u{2029}',
+    ]) {
         let line = raw.split('#').next().unwrap().trim();
         if line.starts_with("***") && line.ends_with("***") {
             active = line
@@ -128,20 +133,18 @@ pub(super) struct Site<'a> {
     pub subnets: Vec<(&'a str, IpNet)>,
     pub gateway: Option<String>,
     pub wan: Option<String>,
-    pub domains: Set,
+    pub domains: Vec<String>,
 }
 
 impl Site<'_> {
     pub fn provider_address(&self, target: &str) -> bool {
         self.wan.as_deref() == Some(target)
             && (!target.parse().is_ok_and(global)
-                || self.fields["wan_ip_note"]
-                    .as_str()
-                    .is_some_and(|s| s.contains("CG-NAT")))
+                || text(&self.fields["wan_ip_note"]).contains("CG-NAT"))
     }
 }
 
-pub(super) type Sites<'a> = BTreeMap<&'a str, Site<'a>>;
+pub(super) type Sites<'a> = IndexMap<&'a str, Site<'a>>;
 
 pub(super) fn sites(network: &Value) -> Result<Sites<'_>> {
     let mut sites = Sites::new();
@@ -154,7 +157,7 @@ pub(super) fn sites(network: &Value) -> Result<Sites<'_>> {
             subnets.push((raw, net));
         }
         let domains = if truthy(&fields["wan_domain_stale"]) {
-            Set::new()
+            Vec::new()
         } else {
             names(&fields["wan_domain"]).collect()
         };
@@ -177,7 +180,7 @@ pub(super) fn target_sites<'a>(target: &str, sites: &Sites<'a>) -> Vec<&'a str> 
     let Ok(ip) = target.parse::<IpAddr>() else {
         return sites
             .values()
-            .filter(|s| s.domains.contains(target))
+            .filter(|s| s.domains.iter().any(|name| name == target))
             .map(|s| s.key)
             .collect();
     };
@@ -269,12 +272,14 @@ pub(super) fn annotate(
 ) -> Value {
     let mut missing = json!({});
     let mut ambiguous = json!({});
+    let saved = graph.mapped_keys();
     let present = graph
         .bindings(false)
         .into_iter()
         .map(|(_, a)| a)
         .collect::<std::collections::HashSet<_>>();
     for (target, channels) in targets {
+        let target = saved.get(target).unwrap_or(target);
         if !present.contains(target.as_str()) {
             missing[target] = json!(channels);
         }
@@ -289,7 +294,7 @@ pub(super) fn annotate(
     for (node, &record) in graph.nodes.iter_mut().zip(&matches.selected) {
         let primary = node.addresses.first();
         let declared = declared_site(node, record, &mut conflicts);
-        let inferred = primary.map_or_else(Vec::new, |a| target_sites(a, sites));
+        let inferred = primary.map_or_else(Vec::new, |a| target_sites(&target_key(a), sites));
         let vps = record.filter(|r| r.section == "vpn-servers");
         let selected = if !declared.is_empty() {
             explicit_site(&declared, sites)
@@ -320,7 +325,8 @@ pub(super) fn annotate(
         let site = selected.and_then(|key| sites.get(key));
         let wan = wan_addresses(site, vps);
         for target in &node.addresses {
-            let candidates = target_sites(target, sites);
+            let normalized = target_key(target);
+            let candidates = target_sites(&normalized, sites);
             if candidates.len() > 1
                 || (!label.is_empty()
                     && !candidates.is_empty()
@@ -331,7 +337,7 @@ pub(super) fn annotate(
                     "selected":label,"inferred":candidates,"review_required":true}),
                 );
             }
-            let configured = owners(targets, target);
+            let configured = owners(targets, &normalized);
             if node.address_channels.contains_key(target) || configured.len() > 1 {
                 continue;
             }
@@ -341,14 +347,14 @@ pub(super) fn annotate(
                     channel.as_str(),
                     json!({"source":"SmokePing","group":group}),
                 )
-            } else if let Some(paths) = wan.get(target) {
+            } else if let Some(paths) = wan.get(normalized.as_ref()) {
                 (
                     "wan",
                     json!({"source":"network","match":paths[0],"matches":paths}),
                 )
             } else if candidates
                 .iter()
-                .any(|key| sites[key].wan.as_ref() == Some(target))
+                .any(|key| sites[key].wan.as_deref() == Some(normalized.as_ref()))
             {
                 conflicts.push(json!({"node_id":node.id,"address":target,"declared":declared,
                     "selected":label,"inferred":candidates,"reason":"wan_ip","review_required":true}));

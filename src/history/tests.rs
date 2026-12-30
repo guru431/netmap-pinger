@@ -68,34 +68,25 @@ fn pages_search_unicode_and_removed_nodes_without_crossing_map_boundaries() -> R
         SELECT i,'Straße','','down',100,105,110 FROM n;
         INSERT INTO history(map_id,node_id,node_name,target,status,started_at,last_at,ended_at)
             VALUES (2,'private','Straße','','down',100,105,110);
-        INSERT INTO node_context VALUES(1,'51',108,'Final label','HQ',0);",
+         INSERT INTO node_context VALUES(1,'51',108,'Final label','HQ',0),
+             (1,'50',108,'ᲗᲑᲘᲚᲘᲡᲘ','HQ',0);",
     )?;
     let map = Map { db: &db, id: 1 };
-    let first = map.search(&Query::parse("q=STRASSE"), 130.)?;
+    let search = |raw: &str| map.search(Search::new(&Query::parse(raw))?, 130.);
+    let first = search("q=STRASSE")?;
     assert_eq!(first["items"].as_array().unwrap().len(), 50);
     assert_eq!(first["items"][0]["id"], 51);
-    let more = map.search(
-        &Query::parse(&format!(
-            "q=STRASSE&cursor={}",
-            first["next_cursor"].as_str().unwrap()
-        )),
-        130.,
-    )?;
+    let more = search(&format!(
+        "q=STRASSE&cursor={}",
+        first["next_cursor"].as_str().unwrap()
+    ))?;
     assert_eq!(more["items"].as_array().unwrap().len(), 1);
     assert_eq!(more["items"][0]["id"], 1);
-    assert_eq!(
-        map.search(&Query::parse("q=final"), 130.)?["items"][0]["node_name"],
-        "Straße"
-    );
-    assert_eq!(
-        map.search(&Query::parse("q=%20%20&cursor=x"), 130.)?["items"],
-        json!([])
-    );
+    assert_eq!(search("q=final")?["items"][0]["node_name"], "Straße");
+    assert_eq!(search("q=თბილისი")?["items"][0]["node_id"], "50");
+    assert_eq!(search("q=%20%20&cursor=x")?["items"], json!([]));
     let cursor = BASE64.encode("[true,4]");
-    assert!(
-        map.search(&Query::parse(&format!("q=final&cursor={cursor}")), 130.)
-            .is_err()
-    );
+    assert!(search(&format!("q=final&cursor={cursor}")).is_err());
     Ok(())
 }
 
@@ -104,9 +95,16 @@ async fn excessive_details_truncate_exports_at_batch_boundary_and_reject_pages()
     async fn export(store: &Store, text: &str) -> Result<Value> {
         let reader = store.report_reader(1, 0)?;
         let q = Query::parse(text);
-        let body =
-            stream(move |sink| (Map { db: &reader, id: 1 }).download(&q, 510., 45., "UTC", sink))
-                .await?;
+        let body = stream(move |sink| {
+            (Map { db: &reader, id: 1 }).download(
+                Filters::new(&q, 510., false)?,
+                510.,
+                45.,
+                "UTC",
+                sink,
+            )
+        })
+        .await?;
         let bytes = axum::body::to_bytes(body, crate::model::MAX_BODY).await?;
         Ok(serde_json::from_slice(&bytes)?)
     }
@@ -122,11 +120,9 @@ async fn excessive_details_truncate_exports_at_batch_boundary_and_reject_pages()
     let map = Map { db, id: 1 };
     assert!(
         map.history(
-            &Query::parse("node_id=1"),
-            &Graph::default(),
+            Filters::new(&Query::parse("node_id=1"), 510., false)?,
             510.,
-            45.,
-            false
+            45.
         )
         .is_err()
     );
@@ -164,17 +160,11 @@ fn detail_baselines_and_clipped_maintenance_are_independent_of_page_filters() ->
     db.execute_batch("INSERT INTO node_context VALUES (1,'node',100,'Name','Old',1),(1,'node',120,'Name','New',0);
          INSERT INTO maintenance_windows(map_id,node_id,site,since,until,reason,suppress_mail)
          VALUES (1,NULL,'Old',105,150,'work',0),(1,'node',NULL,118,125,'work',0);")?;
-    let graph = Graph::default();
     let query = |start, end| {
-        map.history(
-            &Query::parse(&format!(
-                "node_id=node&target=host.example&status=down&limit=1&since={start}&until={end}"
-            )),
-            &graph,
-            145.,
-            45.,
-            false,
-        )
+        let q = Query::parse(&format!(
+            "node_id=node&target=host.example&status=down&limit=1&since={start}&until={end}"
+        ));
+        map.history(Filters::new(&q, 145., false)?, 145., 45.)
     };
     let report = query(116, 140)?;
     assert_eq!(report["items"][0]["detail"], "second");
@@ -197,11 +187,12 @@ fn detail_baselines_and_clipped_maintenance_are_independent_of_page_filters() ->
 fn work_windows_follow_site_changes_deletions_and_legacy_membership() -> Result<()> {
     let db = fixture()?;
     let map = Map { db: &db, id: 1 };
-    let graph = Graph::parse(
-        br#"{"nodes":[
-        {"id":"old","name":"Existing","x":0,"y":0,"site":"A"},
+    db.execute(
+        "UPDATE topology SET body=? WHERE id=1",
+        [r#"{"nodes":[
+        {"id":"old","name":"Existing","x":0,"y":0,"site":"A","addresses":["fe80::a%eth0"]},
         {"id":"new","name":"Added","x":1,"y":0,"site":"A"}
-    ]}"#,
+    ]}"#],
     )?;
     db.execute_batch(
         "INSERT INTO topology SELECT 2,revision,body FROM topology WHERE id=1;
@@ -216,15 +207,15 @@ fn work_windows_follow_site_changes_deletions_and_legacy_membership() -> Result<
             (2,NULL,'A',150,200,'unrelated',0);"
     )?;
     assert_eq!(
-        map.work_spans("old", &graph, 75., 180.)?,
+        map.work_spans("old", 75., 180.)?,
         (vec![(75., 120.), (125., 140.), (160., 170.)], true)
     );
     assert_eq!(
-        map.work_spans("new", &graph, 75., 180.)?,
+        map.work_spans("new", 75., 180.)?,
         (vec![(100., 170.)], false)
     );
     assert_eq!(
-        map.work_spans("old", &graph, 125., 155.)?,
+        map.work_spans("old", 125., 155.)?,
         (vec![(125., 140.)], false)
     );
     Ok(())
@@ -245,7 +236,12 @@ fn site_overlap_counts_distinct_nodes_and_preserves_virtual_gaps() -> Result<()>
         map.record((node, node, ""), "down", start, 45., "")?;
         map.record((node, node, ""), "up", end, 45., "")?;
     }
-    let report = map.history(&Query::parse("since=0&until=110"), &graph, 110., 45., true)?;
+    db.execute(
+        "UPDATE topology SET body=? WHERE id=1",
+        [serde_json::to_string(&graph)?],
+    )?;
+    let query = Query::parse("since=0&until=110");
+    let report = map.history(Filters::new(&query, 110., true)?, 110., 45.)?;
     let items = report["items"].as_array().unwrap();
     assert_eq!(items.len(), 2);
     assert_eq!(items[0]["status"], "gap");

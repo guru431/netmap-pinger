@@ -1,15 +1,59 @@
 """Verify Rust-created credentials with the existing Python account store."""
 from contextlib import closing
 from http.cookies import SimpleCookie
+import os
 import subprocess
 
 import pytest
+from fastapi.testclient import TestClient
 
 from netmap.accounts import Accounts, HASH_ROUNDS, SESSION_AGE, token_digest, verify_password
+from netmap.app import create_app
 from netmap.store import Store
 from test_rust_server import ENV, binary, managed_database, serve
 
 pytestmark = pytest.mark.integration
+
+
+def test_native_private_validation_and_admin_forms_match_fastapi(binary, tmp_path, monkeypatch):
+    for key in list(os.environ):
+        if key.startswith("NETMAP_"):
+            monkeypatch.delenv(key)
+    reference, native = tmp_path / "python.sqlite", tmp_path / "rust.sqlite"
+    admins = [managed_database(path)[0] for path in (reference, native)]
+    credentials = {"username": "admin", "password": "fixture-only-secret"}
+    cases = [
+        ("POST", "login", credentials, "text/plain", 422),
+        ("POST", "account/password", {}, "application/json", 401),
+        ("POST", "account/password", {}, "application/json", 401),
+        ("POST", "maps", {"name": "Hidden"}, "text/plain", 422),
+        ("POST", "maps", {"name": "Shared", "personal": "OFF"}, "application/test+json", 201),
+        ("PUT", "admin/maps/2.0/access", {"kind": "user", "principal_id": "2", "access": "edit"},
+         "application/json", 200),
+        ("PUT", "admin/maps/2/probe-policy", {"revision": "0", "networks": ["192.0.2.0/024", "::ffff:192.0.2.0/120"]},
+         "application/json", 200),
+        ("GET", "admin/maps/2/probe-policy", None, "application/json", 200),
+        ("GET", "admin/maps/2.0_0/access", None, "application/json", 422),
+        ("GET", "admin/probe-maps?after=1.0", None, "application/json", 200),
+        ("GET", "admin/audit?before=1_000", None, "application/json", 200),
+    ]
+    app = create_app(reference, monitoring=False)
+    with TestClient(app, base_url="http://localhost", client=("127.0.0.1", 1)) as client, \
+            serve(binary, native) as call:
+        for method, path, body, mime, status in cases:
+            python, rust = ({}, {}) if path in {"login", "account/password"} else admins
+            result = client.request(method, "/api/" + path, json=body,
+                                    headers={"Content-Type": mime, "X-Netmap-Request": "1", **python})
+            assert result.status_code == status, (path, result.status_code)
+            expected = result.json()
+            actual = call("api/" + path, body, method, status, **{"Content-Type": mime, **rust})
+            for data in (expected, actual):
+                data.pop("generation", None)
+                for event in data.get("entries", []):
+                    event.pop("occurred_at")
+            assert actual == expected, path
+        denied = [event for event in actual["entries"] if event["outcome"] == "denied"]
+        assert [(event["action"], event["source"]) for event in denied] == [("password", "127.0.0.1")]
 
 
 def test_native_bootstrap_respects_configured_database_and_explicit_override(binary, tmp_path):

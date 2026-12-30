@@ -8,6 +8,8 @@ use std::{
 };
 use tempfile::TempDir;
 
+mod yaml;
+
 pub(super) fn text(path: &Path) -> Result<String> {
     let mut value = fs::read_to_string(path).with_context(|| path.display().to_string())?;
     if value.starts_with('\u{feff}') {
@@ -16,7 +18,7 @@ pub(super) fn text(path: &Path) -> Result<String> {
     Ok(value)
 }
 
-fn document(path: &Path, json_only: bool) -> Result<serde_yaml_ng::Value> {
+fn document(path: &Path, json_only: bool, groups: bool) -> Result<Value> {
     let input = text(path)?;
     let value = if json_only
         || path
@@ -25,17 +27,14 @@ fn document(path: &Path, json_only: bool) -> Result<serde_yaml_ng::Value> {
     {
         serde_json::from_str(&input).with_context(|| path.display().to_string())?
     } else {
-        let mut yaml: serde_yaml_ng::Value =
-            serde_yaml_ng::from_str(&input).with_context(|| path.display().to_string())?;
-        yaml.apply_merge()?;
-        yaml
+        yaml::parse(&input, groups).with_context(|| path.display().to_string())?
     };
-    ensure!(value.is_mapping(), "{}: expected an object", path.display());
+    ensure!(value.is_object(), "{}: expected an object", path.display());
     Ok(value)
 }
 
 pub(super) fn mapping(path: &Path, json_only: bool) -> Result<Value> {
-    Ok(serde_json::to_value(document(path, json_only)?)?)
+    document(path, json_only, false)
 }
 
 pub(super) fn groups(path: Option<&Path>) -> Result<Vec<(String, String)>> {
@@ -54,10 +53,10 @@ pub(super) fn groups(path: Option<&Path>) -> Result<Vec<(String, String)>> {
     };
     // Validate raw YAML keys before JSON can coerce them into strings. The first
     // group for a channel supplies its evidence in the report, so keep input order.
-    let doc = document(path, false)?;
+    let doc = document(path, false, true)?;
     let mut groups = vec![];
-    for (group, channel) in doc.as_mapping().unwrap() {
-        let Some((group, channel)) = group.as_str().zip(channel.as_str()) else {
+    for (group, channel) in doc.as_object().unwrap() {
+        let Some(channel) = channel.as_str() else {
             bail!("Invalid SmokePing group or channel");
         };
         ensure!(

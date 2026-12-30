@@ -1,6 +1,7 @@
 use crate::{
     api::conflict,
     model::{Graph, Node},
+    monitor::Sample,
 };
 use anyhow::{Context, Result, ensure};
 use rusqlite::{
@@ -28,7 +29,19 @@ pub struct Store {
 }
 
 pub fn casefold(s: &str) -> String {
-    s.case_fold().collect()
+    if s.is_ascii() {
+        return s.to_ascii_lowercase();
+    }
+    // The full folding tables predate Georgian Mtavruli and other newer
+    // uppercase letters. Apply Unicode 16 simple pairs before full expansions.
+    s.chars()
+        .map(|c| {
+            unicode_case_mapping::case_folded(c)
+                .and_then(|code| char::from_u32(code.get()))
+                .unwrap_or(c)
+        })
+        .case_fold()
+        .collect()
 }
 
 pub fn private_file(path: &Path) -> Result<File> {
@@ -285,8 +298,10 @@ pub(crate) fn topology_status(
 
 impl Map<'_> {
     pub fn graph(self) -> Result<Graph> {
+        // Python accepts UTF-8 bytes as well as strings. Treat a JSON BLOB
+        // as text on read without rewriting the saved document or revision.
         let (revision, body): (i64, String) = self.db.query_row(
-            "SELECT revision,body FROM topology WHERE id=?",
+            "SELECT revision,CAST(body AS TEXT) FROM topology WHERE id=?",
             [self.id],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
@@ -301,6 +316,54 @@ impl Map<'_> {
             UNION ALL SELECT MAX(last_at) FROM history WHERE map_id=?1 AND ended_at IS NULL
             UNION ALL SELECT MAX(last_at) FROM probe_statistics WHERE map_id=?1 AND resolution=86400)",[self.id],|r|r.get(0))?)
     }
+
+    /// Record one address once, with its history for every eligible owner.
+    /// Collector batches and offline imports may already own the transaction.
+    pub(crate) fn sample(
+        self,
+        target: &str,
+        s: &Sample,
+        nodes: &[&Node],
+        gap: f64,
+    ) -> Result<bool> {
+        let db = self.db;
+        let owned = db
+            .is_autocommit()
+            .then(|| db.unchecked_transaction())
+            .transpose()?;
+        // A map edit or pause clears live probes. Daily buckets still carry
+        // the high-water mark, including for times before the Unix epoch.
+        let day = crate::statistics::bucket(s.checked_at, 86400)?;
+        let saved = db.prepare_cached(
+            "INSERT INTO probes SELECT ?1,?2,?3,?4,?5,?6
+             WHERE NOT EXISTS (SELECT 1 FROM probe_statistics
+               WHERE map_id=?1 AND target=?2 AND resolution=86400 AND bucket>=?7 AND last_at>=?4)
+             ON CONFLICT(map_id,target) DO UPDATE SET status=excluded.status,checked_at=excluded.checked_at,
+               rtt_ms=excluded.rtt_ms,detail=excluded.detail WHERE excluded.checked_at>probes.checked_at",
+        )?.execute(params![self.id, target, s.status, s.checked_at, s.rtt_ms, s.detail, day])?;
+        if saved == 0 {
+            return Ok(false);
+        }
+        self.aggregate(target, &s.status, s.checked_at, s.rtt_ms)?;
+        let mut membership = db.prepare_cached(
+            "UPDATE probe_memberships SET observed_at=? WHERE map_id=? AND node_id=? AND target=?",
+        )?;
+        for n in nodes {
+            membership.execute((s.checked_at, self.id, &n.id, target))?;
+            self.record(
+                (&n.id, &n.name, target),
+                &s.status,
+                s.checked_at,
+                gap,
+                &s.detail,
+            )?;
+        }
+        if let Some(tx) = owned {
+            tx.commit()?;
+        }
+        Ok(true)
+    }
+
     fn has_stats(self, target: &str) -> Result<bool> {
         Ok(self
             .db
@@ -490,7 +553,8 @@ impl Map<'_> {
                 rusqlite::Transaction::new_unchecked(db, rusqlite::TransactionBehavior::Immediate)
             })
             .transpose()?;
-        if old.revision.checked_add(1) != Some(new.revision)
+        if !(0..i64::MAX).contains(&new.revision)
+            || old.revision.checked_add(1) != Some(new.revision)
             || db.execute(
                 "UPDATE topology SET revision=?,body=? WHERE id=? AND revision=?",
                 (new.revision, serde_json::to_string(new)?, id, old.revision),

@@ -1,5 +1,5 @@
 //! Stream complete JSON records from a pinned, read-only snapshot.
-use super::{BATCH, Filters, MAX_ROWS, Map, Query, Report, bad, row_json};
+use super::{BATCH, Filters, MAX_ROWS, Map, Report, bad, row_json};
 use anyhow::{Result, ensure};
 use axum::body::{Body, Bytes};
 use futures_util::{
@@ -87,13 +87,13 @@ pub async fn stream(
 impl Map<'_> {
     pub fn download(
         self,
-        q: &Query,
+        filters: Filters,
         now: f64,
         stale: f64,
         zone: &str,
         sink: &mut Download,
     ) -> Result<Vec<u8>> {
-        let filters = Filters::new(q, now, false)?;
+        let filters = filters.at_snapshot(now);
         ensure!(filters.download, bad());
         // Never install this handle on the shared writer connection.
         let _ = sink.interrupt.set(self.db.get_interrupt_handle());
@@ -158,7 +158,7 @@ impl Map<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{history::tests::fixture, model::Graph};
+    use crate::{api::Query, history::tests::fixture};
     use serde_json::Value;
 
     fn samples() -> Result<rusqlite::Connection> {
@@ -177,10 +177,17 @@ mod tests {
         let query = Query::parse("since=15&until=25&download=true");
         let map = Map { db: &db, id: 1 };
         let page = Query::parse("since=15&until=25&limit=500");
-        let expected = map.history(&page, &Graph::default(), 40., 45., false)?;
-        let body =
-            stream(move |sink| (Map { db: &db, id: 1 }).download(&query, 40., 45., "UTC", sink))
-                .await?;
+        let expected = map.history(Filters::new(&page, 40., false)?, 40., 45.)?;
+        let body = stream(move |sink| {
+            (Map { db: &db, id: 1 }).download(
+                Filters::new(&query, 40., false)?,
+                40.,
+                45.,
+                "UTC",
+                sink,
+            )
+        })
+        .await?;
         let bytes = axum::body::to_bytes(body, crate::model::MAX_BODY).await?;
         assert!(bytes.len() > 2 * CHUNK);
         let result = serde_json::from_slice::<Value>(&bytes)?;
@@ -205,7 +212,13 @@ mod tests {
             interrupt: Arc::default(),
         };
         let query = Query::parse("since=15&until=25&download=true");
-        let tail = (Map { db: &db, id: 1 }).download(&query, 40., 45., "UTC", &mut sink)?;
+        let tail = (Map { db: &db, id: 1 }).download(
+            Filters::new(&query, 40., false)?,
+            40.,
+            45.,
+            "UTC",
+            &mut sink,
+        )?;
         drop(db);
         let mut received = receiver.try_recv()?.to_vec();
         received.extend(tail);

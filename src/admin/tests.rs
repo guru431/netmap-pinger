@@ -282,3 +282,121 @@ fn copied_policy_is_canonical_and_revision_survives_audit_pruning() -> Result<()
     assert_eq!(rows(&db, "SELECT id FROM admin_audit", [])?.len(), 2);
     Ok(())
 }
+
+#[test]
+fn legacy_probe_defaults_are_decoded_before_copying_a_policy() -> Result<()> {
+    let (db, _, owner) = fixture()?;
+    let graph = Graph::default();
+    db.execute(
+        "INSERT INTO personal_probe_defaults VALUES(1,?)",
+        [" null\n"],
+    )?;
+    let private = insert_map(&db, &graph, Some(owner.id))?;
+    let policy = crate::monitor::Policy::load(Map {
+        db: &db,
+        id: private,
+    })?;
+    assert!(policy.unrestricted());
+    assert!(!policy.permits("::ffff:127.0.0.1".parse()?));
+    db.execute(
+        "UPDATE personal_probe_defaults SET networks=?",
+        [r#"["192.0.2.0/024","::ffff:192.0.2.0/120","2001:db8::/00064"]"#],
+    )?;
+    let private = insert_map(&db, &graph, Some(owner.id))?;
+    let policy = crate::monitor::Policy::load(Map {
+        db: &db,
+        id: private,
+    })?;
+    assert!(policy.permits("2001:db8::33".parse()?));
+    assert!(!policy.permits("192.0.3.1".parse()?));
+    assert_eq!(
+        network_values(current(&db, Some(private))?),
+        json!(["192.0.2.0/24", "2001:db8::/64"]),
+    );
+    db.execute(
+        "UPDATE personal_probe_defaults SET networks=?",
+        [r#"["192.0.2.7/24"]"#],
+    )?;
+    assert!(insert_map(&db, &graph, Some(owner.id)).is_err());
+    assert_eq!(list_maps(&db, &owner)?.len(), 2);
+    // An explicit null is legal in the defaults only. A map with a present
+    // but broken policy row must never silently become unrestricted.
+    db.execute(
+        "UPDATE map_probe_policy SET networks='null' WHERE map_id=?",
+        [private],
+    )?;
+    assert!(current(&db, Some(private)).is_err());
+    assert!(
+        crate::monitor::Policy::load(Map {
+            db: &db,
+            id: private
+        })
+        .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn account_forms_support_the_same_non_strict_fields_as_fastapi() -> Result<()> {
+    let (db, admin, owner) = fixture()?;
+    let request = |user, method, path: &[&str], data: Value| {
+        write(
+            &db,
+            user,
+            (method, path),
+            data.to_string().as_bytes(),
+            "a",
+            NOW,
+            |_| None,
+        )
+    };
+    request(
+        &admin,
+        "POST",
+        &["maps"],
+        json!({"name":"Shared","personal":"OFF"}),
+    )?;
+    assert!(shared(&db, 2)?);
+    let grant = ["admin", "maps", "2", "access"];
+    request(
+        &admin,
+        "PUT",
+        &grant,
+        json!({"kind":"user","principal_id":"2","access":"edit"}),
+    )?;
+    assert_eq!(map_access(&db, &owner, Some(2))?.unwrap()["access"], 2);
+    let policy = ["admin", "maps", "2", "probe-policy"];
+    request(
+        &admin,
+        "PUT",
+        &policy,
+        json!({"networks":[],"revision":"0"}),
+    )?;
+    assert!(
+        request(
+            &admin,
+            "PUT",
+            &policy,
+            json!({"networks":null,"revision":"0.1"})
+        )
+        .is_err()
+    );
+    request(
+        &owner,
+        "POST",
+        &["maps"],
+        json!({"name":"Private","personal":1}),
+    )?;
+    let archive = ["maps", "3", "archive"];
+    assert!(request(&owner, "PUT", &archive, json!({"archived":2})).is_err());
+    request(&owner, "PUT", &archive, json!({"archived":"yes"}))?;
+    assert_eq!(paused_maps(&db)?[&3], "archived");
+    request(
+        &admin,
+        "PUT",
+        &["admin", "users", "2", "state"],
+        json!({"disabled":"true","transfer_to":"3"}),
+    )?;
+    assert!(map_access(&db, &owner, Some(3))?.is_none());
+    Ok(())
+}

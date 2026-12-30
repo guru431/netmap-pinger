@@ -5,8 +5,8 @@ use regex::Regex;
 use serde_json::{Value, json};
 use std::{
     borrow::Cow,
-    collections::{BTreeMap, BTreeSet},
-    net::{IpAddr, Ipv4Addr},
+    collections::{BTreeMap, BTreeSet, HashSet},
+    net::IpAddr,
     sync::LazyLock,
 };
 
@@ -90,26 +90,19 @@ pub(super) fn owners<'a>(index: &'a Index, key: &str) -> &'a Set {
 }
 
 pub(super) fn interface(raw: &str) -> Option<IpNet> {
-    if let Ok(ip) = raw.parse::<IpAddr>() {
-        return Some(ip.into());
+    crate::model::ip_interface(raw).ok()
+}
+
+// Registry and SmokePing indexes use a single spelling for mapped IPs.
+// The imported address and its metadata still use the original SQLite key.
+pub(super) fn target_key(target: &str) -> Cow<'_, str> {
+    if target.starts_with("::ffff:")
+        && target.contains('.')
+        && let Ok(key) = address(target)
+    {
+        return Cow::Owned(key);
     }
-    if let Ok(net) = raw.parse::<IpNet>() {
-        return Some(net);
-    }
-    // ip_interface also accepts dotted IPv4 netmasks and host masks.
-    let (ip, mask) = raw.split_once('/')?;
-    let ip = ip.parse::<Ipv4Addr>().ok()?;
-    let mask = u32::from(mask.parse::<Ipv4Addr>().ok()?);
-    let mask = if mask != 0 && mask.leading_zeros() > 0 {
-        !mask
-    } else {
-        mask
-    };
-    let prefix = mask.leading_ones();
-    if prefix + mask.trailing_zeros() != 32 {
-        return None;
-    }
-    IpNet::new(ip.into(), prefix as u8).ok()
+    Cow::Borrowed(target)
 }
 
 pub(super) fn special(ip: IpAddr) -> bool {
@@ -164,9 +157,7 @@ fn retired(entry: &Value) -> bool {
         return status == "decommission"
             || RETIRED.find(&status).is_some_and(|m| m.as_str() == status);
     }
-    let note = entry["note"]
-        .as_str()
-        .unwrap_or("")
+    let note = text(&entry["note"])
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
@@ -481,31 +472,38 @@ impl<'a> Registry<'a> {
                     );
                 }
             }
-            for addr in node.addresses.iter().filter_map(|a| ip_value(a)) {
+            let existing: HashSet<_> = node.addresses.iter().map(|s| target_key(s)).collect();
+            for target in &node.addresses {
+                let Some(addr) = ip_value(target) else {
+                    continue;
+                };
                 map_owners
                     .entry(addr.clone())
                     .or_default()
                     .insert(node.id.clone());
                 let users = owners(&self.ip_owners, &addr);
                 if record.is_none() && users.len() > 1 {
-                    conflicts.push(json!({"node":node.id,"address":addr,"inventory_owners":users,"review_required":true}));
+                    conflicts.push(json!({"node":node.id,"address":target,"inventory_owners":users,"review_required":true}));
                 }
             }
             let mut owned = Set::new();
             if let Some(r) = record {
                 for addr in &r.ips {
                     let users = &self.ip_owners[addr];
-                    if users.len() > 1 && !node.addresses.contains(addr) {
+                    if users.len() > 1 && !existing.contains(addr.as_str()) {
                         skipped.push(json!({"node":node.id,"address":addr,"owners":users}));
                     } else {
                         owned.insert(addr.clone());
                     }
                 }
-                for addr in node.addresses.iter().filter_map(|a| ip_value(a)) {
+                for target in &node.addresses {
+                    let Some(addr) = ip_value(target) else {
+                        continue;
+                    };
                     let mut other = owners(&self.ip_owners, &addr).clone();
                     other.remove(&r.identity);
                     if !owned.contains(&addr) && !other.is_empty() {
-                        conflicts.push(json!({"node":node.id,"name":node.name,"address":addr,"inventory_owners":other}));
+                        conflicts.push(json!({"node":node.id,"name":node.name,"address":target,"inventory_owners":other}));
                     }
                 }
             } else if dns_nodes.contains(&node.id) {
@@ -514,7 +512,13 @@ impl<'a> Registry<'a> {
                     owned.extend(owners(&normalized, alias).iter().cloned());
                 }
             }
-            proposals.push(owned.iter().cloned().collect::<Vec<_>>());
+            proposals.push(
+                owned
+                    .iter()
+                    .filter(|addr| !existing.contains(addr.as_str()))
+                    .cloned()
+                    .collect::<Vec<_>>(),
+            );
             if record.is_none() {
                 owned.extend(node.addresses.iter().filter_map(|a| ip_value(a)));
             }
@@ -583,8 +587,12 @@ impl<'a> Registry<'a> {
         let count = |graph: &Graph| graph.nodes.iter().map(|n| n.addresses.len()).sum::<usize>();
         let before = count(graph);
         for ((node, record), mut proposed) in graph.nodes.iter_mut().zip(selected).zip(proposals) {
-            proposed.extend(owners(&additions, &node.id).iter().cloned());
-            proposed.retain(|a| !node.addresses.contains(a));
+            proposed.extend(
+                owners(&additions, &node.id)
+                    .iter()
+                    .filter(|a| !node.addresses.contains(a))
+                    .cloned(),
+            );
             if record.is_none() {
                 unmatched.push(json!({"id":node.id,"name":node.name,"addresses":node.addresses}));
             }

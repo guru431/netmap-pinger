@@ -4,8 +4,9 @@ mod password;
 
 use crate::{
     App,
+    access::Access,
     accounts::{self, Audit, audit},
-    api::{bad, fail, status},
+    api::{bad, fail, json_body, status},
     store::{self, Store},
 };
 use anyhow::{Result, ensure};
@@ -20,7 +21,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::Deserialize;
 use serde_json::json;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     net::IpAddr,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
@@ -116,16 +117,23 @@ fn secure(headers: &HeaderMap) -> bool {
 }
 
 fn transport(headers: &HeaderMap) -> Result<()> {
+    let local = headers.get("x-forwarded-for").is_none_or(|v| {
+        v.to_str()
+            .ok()
+            .and_then(|s| s.parse::<IpAddr>().ok())
+            .is_some_and(|ip| ip.to_canonical().is_loopback())
+    });
     let host = headers
         .get(header::HOST)
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.parse::<axum::http::uri::Authority>().ok());
     ensure!(
         secure(headers)
-            || host.is_some_and(|h| {
-                h.host().eq_ignore_ascii_case("localhost")
-                    || matches!(h.host(), "127.0.0.1" | "[::1]")
-            }),
+            || local
+                && host.is_some_and(|h| {
+                    h.host().eq_ignore_ascii_case("localhost")
+                        || matches!(h.host(), "127.0.0.1" | "[::1]")
+                }),
         fail(403, "Вход доступен по HTTPS или с локального компьютера")
     );
     Ok(())
@@ -255,6 +263,7 @@ type Key = (String, String);
 struct Attempts {
     until: u64,
     failures: HashMap<Key, usize>,
+    order: VecDeque<Key>,
     pending: HashMap<Key, usize>,
     successes: HashMap<String, usize>,
     reported: HashSet<(String, &'static str, String)>,
@@ -269,6 +278,7 @@ impl Attempts {
         if now >= self.until {
             self.until = now + 60;
             self.failures.clear();
+            self.order.clear();
             self.successes.clear();
             self.reported.clear();
         }
@@ -317,11 +327,12 @@ impl Attempts {
                 self.pending.remove(&key);
             }
             if !success {
-                if self.failures.len() >= 4096
-                    && !self.failures.contains_key(&key)
-                    && let Some(drop) = self.failures.keys().next().cloned()
-                {
-                    self.failures.remove(&drop);
+                // Counter in the Python server evicts the oldest distinct key.
+                if !self.failures.contains_key(&key) {
+                    if self.order.len() == 4096 {
+                        self.failures.remove(&self.order.pop_front().unwrap());
+                    }
+                    self.order.push_back(key.clone());
                 }
                 *self.failures.entry(key).or_default() += 1;
             }
@@ -562,7 +573,7 @@ async fn change_password(
             let hash = db.query_row(
                 "SELECT password_hash FROM users WHERE id=?",
                 [account.id],
-                |r| r.get::<_, String>(0),
+                |r| Ok(r.get_ref(0)?.as_str().unwrap_or_default().to_owned()),
             )?;
             Ok((account, hash))
         })
@@ -650,7 +661,9 @@ async fn revoke(app: &App, headers: &HeaderMap, target: Option<&str>) -> Result<
         let tx = c.store.db.transaction()?;
         let (actor, id, keep) = if let Some(id) = target {
             let actor = admin(&tx, &h, now)?;
-            let id = id.parse::<i64>().ok().filter(|v| *v > 0).ok_or_else(bad)?;
+            let id = crate::model::coerce::whole_number(&id)
+                .filter(|v| *v > 0)
+                .ok_or_else(bad)?;
             (actor, id, String::new())
         } else {
             let actor = user(&tx, &h, now)?;
@@ -677,9 +690,8 @@ async fn revoke(app: &App, headers: &HeaderMap, target: Option<&str>) -> Result<
     .await
 }
 
-async fn legacy_password(app: &App, headers: &HeaderMap, data: &[u8]) -> Result<Response> {
-    let legacy = app
-        .auth
+fn legacy_form<'a>(auth: &'a Auth, headers: &HeaderMap) -> Result<&'a password::Legacy> {
+    let legacy = auth
         .legacy
         .as_ref()
         .ok_or_else(|| fail(404, "Смена пароля недоступна"))?;
@@ -705,6 +717,11 @@ async fn legacy_password(app: &App, headers: &HeaderMap, data: &[u8]) -> Result<
             .is_some_and(|v| v.trim().eq_ignore_ascii_case("application/json")),
         fail(415, "Откройте форму смены пароля в настройках Netmap")
     );
+    Ok(legacy)
+}
+
+async fn legacy_password(app: &App, headers: &HeaderMap, data: &[u8]) -> Result<Response> {
+    let legacy = legacy_form(&app.auth, headers)?;
     let body: Change =
         crate::model::parse_object(data).map_err(|_| fail(400, password::INVALID))?;
     password::check(&body.current, false)?;
@@ -746,6 +763,37 @@ pub fn handles(method: &str, path: &str) -> bool {
         ) || revoke_target(path).is_some())
 }
 
+/// Match PrivateValidationRoute before reading a password or acquiring a worker.
+/// A session or an attempt budget can change during upload, so the handler checks again.
+pub async fn preflight(app: &App, path: &str, access: &Access) -> Result<()> {
+    let check = access.clone();
+    let target = path.to_owned();
+    let auth = app.auth.clone();
+    let result = app
+        .work(move |c| {
+            check.resolve(c, "POST", &target)?;
+            let headers = &check.headers;
+            if target == "/api/password" {
+                legacy_form(&auth, headers)?;
+                return Ok(());
+            }
+            ensure!(auth.enabled, fail(404, "Учётные записи не включены"));
+            transport(headers)?;
+            if target == "/api/login" {
+                check_source(&auth.login, &source(headers))?;
+            }
+            if matches!(
+                target.as_str(),
+                "/api/login" | "/api/account/password" | "/api/admin/users"
+            ) {
+                ensure!(json_body(headers), bad());
+            }
+            Ok(())
+        })
+        .await;
+    audited(app, path, &access.headers, "-", result).await
+}
+
 pub async fn route(
     app: &App,
     method: &str,
@@ -767,7 +815,18 @@ pub async fn route(
         "/api/admin/users" => return create_user(app, headers, data).await,
         _ => return revoke(app, headers, revoke_target(path)).await,
     };
-    if let Err(e) = &result
+    audited(app, path, headers, &actor, result).await
+}
+
+async fn audited<T>(
+    app: &App,
+    path: &str,
+    headers: &HeaderMap,
+    actor: &str,
+    result: Result<T>,
+) -> Result<T> {
+    if matches!(path, "/api/login" | "/api/account/password")
+        && let Err(e) = &result
         && let Some(code @ (400 | 401 | 429)) = status(e)
     {
         let action = if code == 429 {
@@ -778,7 +837,8 @@ pub async fn route(
             "password"
         };
         let client = source(headers);
-        if app.auth.first_denial(&client, action, &actor) {
+        if app.auth.first_denial(&client, action, actor) {
+            let actor = actor.to_owned();
             app.work(move |c| {
                 audit(
                     &c.store.db,
@@ -839,6 +899,81 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn private_routes_audit_and_reject_before_reading_credentials() -> Result<()> {
+        use axum::{body::Body, extract::ConnectInfo, http::Request};
+        use tower::ServiceExt;
+        let app = application()?;
+        let client = "127.0.0.1";
+        {
+            let mut attempts = app.auth.login.attempts.lock().unwrap();
+            attempts.until = u64::MAX;
+            attempts.pending.insert((client.into(), String::new()), 60);
+        }
+        let router = crate::api::router(app.clone());
+        for (endpoint, expected) in [
+            ("login", 429),
+            ("account/password", 401),
+            ("admin/users", 401),
+            ("password", 404),
+        ] {
+            for _ in 0..2 {
+                let request = Request::post(format!("/api/{endpoint}"))
+                    .extension(ConnectInfo(
+                        "127.0.0.1:8080".parse::<std::net::SocketAddr>()?,
+                    ))
+                    .header(header::HOST, "localhost")
+                    .header("x-netmap-request", "1")
+                    .header("x-forwarded-for", "192.0.2.1")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from_stream(futures_util::stream::poll_fn::<
+                        std::io::Result<String>,
+                        _,
+                    >(|_| {
+                        panic!("credential body should not be read")
+                    })))?;
+                let response = router.clone().oneshot(request).await?;
+                assert_eq!(response.status().as_u16(), expected);
+            }
+        }
+        let c = app.core.lock().unwrap();
+        let entries = store::rows(
+            &c.store.db,
+            "SELECT actor,action,source FROM admin_audit WHERE outcome='denied' ORDER BY id",
+            [],
+        )?;
+        assert_eq!(
+            entries,
+            [
+                json!({"actor":"-", "action":"rate_limit", "source":client}),
+                json!({"actor":"-", "action":"password", "source":client}),
+            ]
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn malformed_password_record_does_not_break_active_session() -> Result<()> {
+        let app = application()?;
+        let guest = signed_in(&app, "guest").await?;
+        app.core
+            .lock()
+            .unwrap()
+            .store
+            .db
+            .execute("UPDATE users SET password_hash=x'ff' WHERE id=2", [])?;
+        let body = br#"{"current":"synthetic-user","replacement":"new-synthetic-user"}"#;
+        let err = route(&app, "POST", "/api/account/password", &guest, body)
+            .await
+            .unwrap_err();
+        assert_eq!(status(&err), Some(400));
+        assert_eq!(
+            user(&app.core.lock().unwrap().store.db, &guest, 1200.)?.id,
+            2
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn revoked_grant_during_upload_cannot_redirect_an_edit_to_a_different_map() -> Result<()>
     {
         use axum::{body::Body, http::Request};
@@ -849,6 +984,7 @@ mod tests {
         let mut headers = signed_in(&app, "guest").await?;
         headers.insert("origin", "https://example.invalid".parse()?);
         headers.insert("x-netmap-request", "1".parse()?);
+        headers.insert(header::CONTENT_TYPE, "application/json".parse()?);
         {
             let mut c = app.core.lock().unwrap();
             let db = &c.store.db;
@@ -1002,6 +1138,58 @@ mod tests {
         }
         assert!(attempts.reserve(121, "a", "user", limits).is_err());
         assert!(attempts.reserve(121, "a", "another", limits).is_ok());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn disconnect_keeps_password_slot_and_pending_attempt_until_worker_finishes() -> Result<()>
+    {
+        use tokio::sync::oneshot;
+
+        let workers = Workers::new(1, 1, [30, 5, 1]);
+        let attempt = Some(("192.0.2.1", "admin"));
+        let (entered, started) = oneshot::channel();
+        let (release, blocker) = oneshot::channel();
+        let background = workers.clone();
+        let pending = tokio::spawn(async move {
+            background
+                .run(attempt, move || {
+                    entered.send(()).unwrap();
+                    blocker.blocking_recv()?;
+                    Ok(None::<()>)
+                })
+                .await
+        });
+        started.await?;
+        pending.abort();
+        assert!(pending.await.unwrap_err().is_cancelled());
+        assert_eq!(workers.capacity.available_permits(), 1);
+        assert_eq!(workers.slots.available_permits(), 0);
+        let denied = workers.run(attempt, || Ok(Some(()))).await.unwrap_err();
+        assert_eq!(status(&denied), Some(429));
+        release.send(()).unwrap();
+        let _all = workers.capacity.acquire_many(2).await?;
+        let attempts = workers.attempts.lock().unwrap();
+        assert!(attempts.pending.is_empty());
+        assert_eq!(attempts.failures[&("192.0.2.1".into(), "admin".into())], 1);
+        Ok(())
+    }
+
+    #[test]
+    fn bounded_attempt_window_retires_oldest_failures_in_order() -> Result<()> {
+        let mut attempts = Attempts::default();
+        let limits = [60, 50, 5];
+        for i in 0..=1365 {
+            let key = i.to_string();
+            let keys = attempts.reserve(1, &key, &key, limits)?;
+            attempts.finish(1, keys, false);
+        }
+        assert_eq!(attempts.failures.len(), 4096);
+        assert_eq!(attempts.count(&("0".into(), "".into())), 0);
+        assert_eq!(attempts.count(&("".into(), "0".into())), 0);
+        assert_eq!(attempts.count(&("0".into(), "0".into())), 1);
+        attempts.refresh(61);
+        assert!(attempts.failures.is_empty());
         Ok(())
     }
 

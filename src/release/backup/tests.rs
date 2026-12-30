@@ -143,10 +143,19 @@ fn retention_verifies_survivors_and_ignores_unrelated_files() -> Result<()> {
     fs::write(sidecar, b"")?;
     let bad = dir.join("netmap-before-12.sqlite");
     fs::write(&bad, b"")?;
-    assert!(options.rotate().is_err());
+    assert!(options.rotate(|| Ok(())).is_err());
     assert!(old.exists() && sidecar.exists());
     fs::remove_file(bad)?;
-    options.rotate()?;
+    let started = std::cell::Cell::new(false);
+    let cancelled = options.rotate(|| {
+        ensure!(
+            !started.replace(true),
+            "Interrupted after verifying retained backups"
+        );
+        Ok(())
+    });
+    assert!(cancelled.is_err() && old.exists() && sidecar.exists());
+    options.rotate(|| Ok(()))?;
     assert!(!old.exists() && !sidecar.exists());
     let retained = snapshots(dir, ".sqlite")?;
     assert_eq!(retained.len(), 2);

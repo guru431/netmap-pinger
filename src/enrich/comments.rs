@@ -1,5 +1,5 @@
 use super::{
-    inventory::{Matches, ip, ip_fields, names, owners, special, text, truthy, values},
+    inventory::{Matches, ip, ip_fields, names, owners, special, target_key, text, truthy, values},
     labels::{Site, Sites, declared_site, explicit_site, global, target_sites},
 };
 use crate::model::Graph;
@@ -42,7 +42,7 @@ fn describe(
             return ("Публичное DNS-имя (WAN)".into(), "wan_domain".into());
         }
         if let Some(s) = site
-            && s.domains.contains(target)
+            && s.domains.iter().any(|name| name == target)
         {
             return (
                 "Публичное DNS-имя (WAN)".into(),
@@ -154,7 +154,8 @@ pub(super) fn annotate(graph: &mut Graph, matches: &Matches, sites: &Sites) -> V
         let declared = declared_site(node, record, &mut conflicts);
         let site = explicit_site(&declared, sites);
         for target in &node.addresses {
-            let inferred = target_sites(target, sites);
+            let normalized = target_key(target);
+            let inferred = target_sites(&normalized, sites);
             if inferred.len() > 1
                 || (!declared.is_empty()
                     && !inferred.is_empty()
@@ -178,18 +179,18 @@ pub(super) fn annotate(graph: &mut Graph, matches: &Matches, sites: &Sites) -> V
             };
             let selected = key.and_then(|key| sites.get(key));
             if !node.address_channels.contains_key(target)
-                && selected.is_some_and(|s| s.provider_address(target))
+                && selected.is_some_and(|s| s.provider_address(&normalized))
             {
                 conflicts.push(json!({"node_id":node.id,"address":target,"declared":declared,"inferred":inferred,
                     "reason":"wan_ip","review_required":true}));
             }
-            let interfaces = record.map(|r| owners(&r.active, target));
+            let interfaces = record.map(|r| owners(&r.active, &normalized));
             if let Some(names) = interfaces.filter(|set| set.len() > 1) {
                 ambiguous.push(json!({"node_id":node.id,"address":target,"review_required":true,"interfaces":names}));
                 continue;
             }
             let (comment, evidence) = describe(
-                target,
+                &normalized,
                 entry,
                 interfaces.and_then(|set| set.first()),
                 selected,

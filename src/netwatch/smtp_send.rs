@@ -4,6 +4,7 @@ use anyhow::{Result, ensure};
 use serde::Deserialize;
 use serde_json::json;
 use std::io::{self, Write};
+use tokio::time::{Instant, timeout_at};
 
 #[derive(Deserialize)]
 struct Batch {
@@ -28,8 +29,9 @@ fn deliver() -> Result<Delivery> {
         .build()?;
     let result = runtime.block_on(async {
         let mailer = Mailer::new(settings)?;
+        let deadline = Instant::now() + SMTP_DEADLINE;
+        let mut session = None;
         let send = async {
-            let mut session = None;
             for (id, subject, body) in messages {
                 let message = Outgoing {
                     id,
@@ -47,14 +49,16 @@ fn deliver() -> Result<Delivery> {
                 out.write_all(b"{\"sent\":true}\n")?;
                 out.flush()?;
             }
-            if let Some(mut conn) = session {
-                let _ = conn.quit().await;
-            }
             Ok(Delivery::Accepted)
         };
-        tokio::time::timeout(SMTP_DEADLINE, send)
+        let result = timeout_at(deadline, send)
             .await
-            .unwrap_or(Ok(Delivery::TimedOut))
+            .unwrap_or(Ok(Delivery::TimedOut));
+        // A slow QUIT cannot turn a fully acknowledged batch into a failed send.
+        if let Some(mut conn) = session {
+            let _ = timeout_at(deadline, conn.quit()).await;
+        }
+        result
     });
     runtime.shutdown_background();
     result

@@ -33,7 +33,7 @@ pub(super) struct Options {
     pub(super) keep_backups: usize,
 }
 
-fn files(database: &Path) -> [PathBuf; 4] {
+pub(super) fn files(database: &Path) -> [PathBuf; 4] {
     ["", "-wal", "-shm", "-journal"].map(|suffix| {
         let mut path = database.as_os_str().to_owned();
         path.push(suffix);
@@ -410,9 +410,10 @@ impl Options {
         test(&restored)
     }
 
-    pub(super) fn rotate(&self) -> Result<()> {
+    pub(super) fn rotate(&self, running: impl Fn() -> Result<()>) -> Result<()> {
+        running()?;
         if let Some(archive) = &self.backup_archive {
-            return self.archive(archive);
+            return self.archive(archive, running);
         }
         if self.keep_backups != 0 {
             let backups = snapshots(&self.backup_dir, ".sqlite")?;
@@ -422,6 +423,7 @@ impl Options {
                     verify_snapshot(file)?;
                 }
                 for file in expired {
+                    running()?;
                     remove_snapshot(file)?;
                 }
             }

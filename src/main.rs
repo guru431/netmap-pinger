@@ -5,6 +5,8 @@ mod api;
 mod auth;
 mod diagnostics;
 mod enrich;
+#[cfg(feature = "fixtures")]
+mod fixtures;
 mod friendly;
 mod history;
 mod icmp;
@@ -42,6 +44,12 @@ use tokio::sync::{Notify, Semaphore};
 
 #[derive(clap::Subcommand)]
 enum Command {
+    /// Serve synthetic browser data on an ephemeral loopback port until stdin closes.
+    #[cfg(feature = "fixtures")]
+    Fixture {
+        #[arg(value_enum)]
+        scene: fixtures::Scene,
+    },
     /// Transfer one map, including its history and probe statistics.
     MapBackup(map_backup::Command),
     /// Enrich a map from local inventory, labels and comments.
@@ -107,6 +115,8 @@ fn wall() -> f64 {
 
 #[derive(Clone)]
 struct App {
+    #[cfg(feature = "fixtures")]
+    fixture: bool,
     auth: Arc<auth::Auth>,
     proxy: bool,
     root_path: Arc<str>,
@@ -156,6 +166,8 @@ impl App {
             netwatch::MailState::new(mailer.is_some(), zone),
         )?;
         Ok(Self {
+            #[cfg(feature = "fixtures")]
+            fixture: false,
             auth: Arc::new(auth::Auth::new(core.accounts)),
             proxy: false,
             root_path: "".into(),
@@ -176,19 +188,21 @@ impl App {
             history: Arc::new(Semaphore::new(3)),
         })
     }
+    fn with_core<T>(&self, f: impl FnOnce(&mut Core) -> Result<T>) -> Result<T> {
+        let mut state = self
+            .core
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Database unavailable"))?;
+        state.check_writer()?;
+        f(&mut state)
+    }
+
     async fn work<T: Send + 'static>(
         &self,
         f: impl FnOnce(&mut Core) -> Result<T> + Send + 'static,
     ) -> Result<T> {
-        let core = self.core.clone();
-        tokio::task::spawn_blocking(move || {
-            let mut state = core
-                .lock()
-                .map_err(|_| anyhow::anyhow!("Database unavailable"))?;
-            state.check_writer()?;
-            f(&mut state)
-        })
-        .await?
+        let app = self.clone();
+        tokio::task::spawn_blocking(move || app.with_core(f)).await?
     }
 }
 
@@ -196,6 +210,8 @@ fn main() -> Result<()> {
     let args = Args::parse();
     if let Some(command) = args.command {
         return match command {
+            #[cfg(feature = "fixtures")]
+            Command::Fixture { scene } => fixtures::serve(scene),
             Command::MapBackup(cmd) => cmd.run(),
             Command::Enrich(cmd) => cmd.run(),
             Command::Inventory(cmd) => cmd.run(),
@@ -232,6 +248,24 @@ fn main() -> Result<()> {
     result
 }
 
+fn valid_root_path(path: &str) -> bool {
+    path.is_empty()
+        || (path.starts_with('/')
+            && path
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"/_-.".contains(&c))
+            && !path.split('/').any(|p| p == ".." || p == "."))
+}
+
+fn valid_hosts(names: &[String]) -> bool {
+    !names.is_empty()
+        && names.iter().all(|s| {
+            !s.contains(['*', '@'])
+                && s.parse::<axum::http::uri::Authority>()
+                    .is_ok_and(|a| a.host() == s)
+        })
+}
+
 async fn serve(args: Args, db: PathBuf) -> Result<()> {
     let host: IpAddr = if args.host == "localhost" {
         "127.0.0.1"
@@ -247,16 +281,7 @@ async fn serve(args: Args, db: PathBuf) -> Result<()> {
         "Разрешены только 127.0.0.1 и ::1"
     );
     let socket = listener(args.fd, host, args.port).await?;
-    ensure!(
-        args.root_path.is_empty()
-            || (args.root_path.starts_with('/')
-                && args
-                    .root_path
-                    .bytes()
-                    .all(|c| c.is_ascii_alphanumeric() || b"/_-.".contains(&c))
-                && !args.root_path.split('/').any(|p| p == ".." || p == ".")),
-        "Некорректный --root-path"
-    );
+    ensure!(valid_root_path(&args.root_path), "Некорректный --root-path");
     let zone = env::var("NETMAP_TIMEZONE")
         .unwrap_or_else(|_| "Europe/Moscow".into())
         .parse()
@@ -297,13 +322,7 @@ async fn serve(args: Args, db: PathBuf) -> Result<()> {
             .filter(|s| !s.is_empty())
             .map(str::to_owned)
             .collect::<Vec<_>>();
-        ensure!(
-            !names.is_empty()
-                && names.iter().all(|s| !s.contains('*')
-                    && !s.contains('@')
-                    && s.parse::<axum::http::uri::Authority>().is_ok()),
-            "Укажите допустимые имена NETMAP_HOSTS"
-        );
+        ensure!(valid_hosts(&names), "Укажите допустимые имена NETMAP_HOSTS");
         app.hosts = Arc::new(names);
         ensure!(
             app.core.lock().unwrap().accounts || app.auth.password_change(),

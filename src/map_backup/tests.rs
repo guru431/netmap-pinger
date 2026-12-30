@@ -2,6 +2,25 @@ use super::*;
 use std::fs;
 
 #[test]
+fn export_never_silently_repairs_the_source_graph() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let source = temp.path().join("legacy.sqlite");
+    let output = temp.path().join("archive.sqlite");
+    let store = Store::open(&source)?;
+    let db = &store.db;
+    db.execute(
+        "UPDATE topology SET body=? WHERE id=1",
+        [r#"{"nodes":[{"id":"a","name":"A","x":1,"y":1,"addresses":["fe80::a%eth0"]}]}"#],
+    )?;
+    // The server can display this legacy map safely, but exporting the
+    // repaired in-memory version would lose an address without warning.
+    assert!((Map { db, id: 1 }).graph()?.nodes[0].addresses.is_empty());
+    assert!(export(&source, 1, &output, || 110.).is_err());
+    assert!(!output.exists());
+    Ok(())
+}
+
+#[test]
 fn snapshot_uses_latest_measurement_and_keeps_existing_pauses() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let source = temp.path().join("source.sqlite");

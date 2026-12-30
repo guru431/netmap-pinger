@@ -149,7 +149,7 @@ impl Files {
             .into_iter()
             .flatten(),
         )?;
-        let mut graph = Graph::parse(files::text(&self.map)?.as_bytes())?;
+        let mut graph = Graph::strict_saved(files::text(&self.map)?.as_bytes())?;
         let network = files::mapping(&self.network, false)?;
         let registry = inventory::Registry::read(&network)?;
         let dns = match dns {
@@ -193,7 +193,7 @@ impl Files {
         }
         // Check the completed graph with exactly the same rules as the save API.
         let compact = serde_json::to_vec(&graph)?;
-        let graph = Graph::parse(&compact)?;
+        let graph = Graph::strict_saved(&compact)?;
         let formatted = serde_json::to_string_pretty(&graph)? + "\n";
         for (mode, size) in [("formatted", formatted.len()), ("compact", compact.len())] {
             if size > MAX_BODY {

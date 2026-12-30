@@ -1,96 +1,60 @@
 """Capture the README gallery from the real web app with synthetic ICMP samples."""
 
 import argparse
+from contextlib import contextmanager
+import json
 import os
-from contextlib import closing
-from datetime import datetime
-from math import sin
 from pathlib import Path
-from tempfile import TemporaryDirectory
+import subprocess
 
-from fastapi.testclient import TestClient
 from playwright.sync_api import sync_playwright
 
-from netmap.app import create_app
-from netmap.model import Edge, Graph, Node, Settings
-from netmap.store import Store
-
-OUTPUT = Path(__file__).resolve().parents[1] / "docs" / "screenshots"
-ORIGIN = "https://netmap.test"
-NOW = int(datetime.fromisoformat("2026-03-18T14:30:00+03:00").timestamp())
-START = NOW - 3 * 3600
+ROOT = Path(__file__).resolve().parents[1]
+OUTPUT = ROOT / "docs" / "screenshots"
 WAN = "203.0.113.14"
 
 
-def demo_map(ru):
-    office = "Офис" if ru else "Office"
-    dc = "Дата-центр" if ru else "Harbour DC"
-    graph = Graph(name="Атлас" if ru else "Atlas", settings=Settings(interval=30))
-
-    def add(site, key, name, kind, x, y, parent, targets):
-        graph.nodes.append(Node(id=key, name=name, kind=kind, x=x, y=y, site=site,
-                                addresses=list(targets), address_channels=targets))
-        if parent:
-            graph.edges.append(Edge(id=key, from_id=parent, to_id=key))
-
-    add(office, "north", "North Gate", "Router", 230, 55, None,
-        {WAN: "wan", "192.0.2.1": "lan", "vpn.example": "sites-vpn"})
-    graph.nodes[0].address_comments = {
-        WAN: "Основной канал" if ru else "Primary uplink",
-        "192.0.2.1": "Шлюз офиса" if ru else "Office gateway",
-        "vpn.example": "Связь с ЦОД" if ru else "Tunnel to Harbour DC",
-    }
-    add(office, "sw1", "Office SW", "Switch", 120, 225, "north", {"192.0.2.2": "lan"})
-    add(office, "ap", "Wi-Fi", "Access point", 65, 400, "sw1", {"192.0.2.103": "lan"})
-    add(office, "printer", "Print Room", "Printer", 175, 400, "sw1", {"192.0.2.105": "lan"})
-    add(office, "fw", "Office FW", "Firewall", 340, 225, "north", {"192.0.2.10": "lan"})
-    add(office, "files", "Files", "Server", 285, 400, "fw", {"192.0.2.111": "lan"})
-    add(office, "backup", "Backup", "NAS", 395, 400, "fw", {"192.0.2.112": "lan"})
-    add(dc, "harbour", "Harbour Gate", "Router", 710, 55, None,
-        {"203.0.113.18": "wan", "198.51.100.1": "lan", "dc.example": "sites-vpn"})
-    add(dc, "sw2", "Core SW", "Switch", 600, 225, "harbour", {"198.51.100.2": "lan"})
-    add(dc, "db", "Database", "Server", 545, 400, "sw2", {"198.51.100.5": "lan"})
-    add(dc, "nas", "Storage", "NAS", 655, 400, "sw2", {"198.51.100.6": "lan"})
-    add(dc, "edge", "Edge FW", "Firewall", 820, 225, "harbour", {"198.51.100.8": "lan"})
-    add(dc, "app", "Web", "Server", 765, 400, "edge", {"web.example": "lan"})
-    add(dc, "api", "API", "Server", 875, 400, "edge", {"api.example": "lan"})
-    graph.edges.append(Edge(id="tunnel", from_id="north", to_id="harbour", label="VPN", color="#569ad4"))
-    return graph
+@contextmanager
+def server(language):
+    name = "netmap-pinger.exe" if os.name == "nt" else "netmap-pinger"
+    binary = os.environ.get("NETMAP_RUST_BIN") or ROOT / "target" / "debug" / name
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith("NETMAP_")}
+    with subprocess.Popen([binary, "fixture", language], env=env, stdin=subprocess.PIPE,
+                          stdout=subprocess.PIPE, text=True, encoding="utf-8") as child:
+        try:
+            line = child.stdout.readline()
+            if not line:
+                raise RuntimeError("Build the gallery server with cargo build --locked --features fixtures")
+            yield f"http://127.0.0.1:{int(json.loads(line)['port'])}/"
+        finally:
+            child.stdin.close()
+            try:
+                child.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                child.wait()
+                raise
+        if child.returncode:
+            raise RuntimeError(f"Gallery server exited with status {child.returncode}")
 
 
-def seed(path, graph):
-    with closing(Store(path, clock=lambda: START)) as store:
-        store.save(graph)
-        for node in graph.nodes:
-            for index, target in enumerate(node.addresses):
-                # The gateway has three hours of measurements. Other nodes need one round.
-                for t in range(START if node.id == "north" else NOW - 30, NOW, 30):
-                    minute = (t - START) / 60
-                    down = node.id == "printer" or target == WAN and (
-                        48 <= minute < 51 or 125 <= minute < 128 or 149 <= minute < 154 or minute >= 174)
-                    rtt = (17, 3, 26)[index] + 1.5 * sin(minute / 7) + sin(minute * 4)
-                    if target == WAN:
-                        rtt += (16 + 7 * sin(minute / 11)) * sin(minute / 13) ** 8 + 4 * sin(minute * 2)
-                    store.result(target, "down" if down else "up", t, None if down else round(rtt, 2),
-                                 nodes=[node], gap_after=90)
-
-
-def capture(browser, client, output, language, mobile):
+def capture(browser, origin, output, language, mobile):
     viewport = {"width": 390, "height": 844} if mobile else {"width": 1440, "height": 1000}
-    page = browser.new_page(viewport=viewport, has_touch=mobile, locale="ru-RU" if language == "ru" else "en-GB")
+    page = browser.new_page(viewport=viewport, has_touch=mobile, service_workers="block",
+                            locale="ru-RU" if language == "ru" else "en-GB")
     page.set_default_timeout(5000)
     errors = []
     page.on("pageerror", lambda error: errors.append(str(error)))
 
     def serve(route):
         request = route.request
-        if request.method != "GET" or not request.url.startswith(ORIGIN + "/"):
+        if request.method != "GET" or not request.url.startswith(origin):
             errors.append(request.url)
             return route.abort()
-        response = client.get(request.url)
-        if response.status_code != 200 and request.url != ORIGIN + "/watch/navigation.json":
-            errors.append(f"{response.status_code} {request.url}")
-        route.fulfill(status=response.status_code, body=response.content, content_type=response.headers["content-type"])
+        response = route.fetch(max_redirects=0)
+        if response.status != 200 and request.url != origin + "watch/navigation.json":
+            errors.append(f"{response.status} {request.url}")
+        route.fulfill(response=response)
 
     def shot(name):
         page.mouse.move(0, 0)
@@ -108,7 +72,7 @@ def capture(browser, client, output, language, mobile):
         localStorage.setItem('netmap-theme', 'dark');
         localStorage.setItem('netmap-map-view', 'diagram');
     """)
-    page.goto(ORIGIN)
+    page.goto(origin)
     page.locator('#node-layer [data-id="north"]').wait_for()
     if mobile:
         page.locator("#diagram-site").select_option(label="Дата-центр" if language == "ru" else "Harbour DC")
@@ -155,24 +119,12 @@ def main():
     parser.add_argument("--output", type=Path, default=OUTPUT)
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=True)
-    for key in list(os.environ):
-        if key.startswith("NETMAP_"):
-            del os.environ[key]
-    os.environ["NETMAP_HOSTS"] = "netmap.test"
-    with TemporaryDirectory() as temp, sync_playwright() as playwright:
+    with sync_playwright() as playwright:
         browser = playwright.chromium.launch(channel=args.channel)
         for language in ("en", "ru"):
-            path = Path(temp) / f"{language}.sqlite"
-            graph = demo_map(language == "ru")
-            seed(path, graph)
-            app = create_app(path, monitoring=False)
-            with TestClient(app, base_url=ORIGIN) as client:
-                monitor = app.state.monitor
-                monitor.clock = lambda: NOW
-                count = sum(len(node.addresses) for node in graph.nodes)
-                monitor.info.update(running=True, last_completed=NOW - 28, duration=2, completed=count, targets=count)
+            with server(language) as origin:
                 for mobile in (False, True):
-                    capture(browser, client, args.output, language, mobile)
+                    capture(browser, origin, args.output, language, mobile)
         browser.close()
 
 

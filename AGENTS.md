@@ -17,6 +17,7 @@ Rebuild the Rust binary after changing [embedded assets](netmap/static/).
 | Fast suite | `python -m pytest -q --durations=5` (60 s budget, [pytest.ini](pytest.ini)) |
 | Full Python suite including integration | `python -m pytest -q -m "not manual" --timeout=300` |
 | Browser suite | `node tests/layout.browser.cjs` (Node.js Playwright with Firefox, Chromium and WebKit) |
+| Rust browser fixtures | `cargo test --locked --features fixtures`, `cargo build --locked --features fixtures`, `node tests/live.browser.cjs` |
 | Rust build and fast checks | `cargo build --locked`, `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings`, `cargo test --locked` |
 | Rust integration | `cargo test --locked -- --include-ignored`, `python -m pytest -q -m integration --timeout=300 tests/test_rust_server.py tests/test_rust_auth.py tests/test_rust_transfer.py`, `node tests/rust.browser.cjs` |
 

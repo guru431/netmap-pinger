@@ -53,12 +53,26 @@ fn command(program: &str) -> Command {
         .env("LC_ALL", "C");
     cmd
 }
+#[cfg(windows)]
+fn oem_text(bytes: &[u8], code_page: u32) -> Option<String> {
+    use windows_sys::Win32::Globalization::MultiByteToWideChar;
+    let len = i32::try_from(bytes.len()).ok()?;
+    let mut wide = vec![0_u16; bytes.len()];
+    // SAFETY: both slices have exactly len elements and do not overlap.
+    // A positive return value counts UTF-16 units written to wide.
+    let count =
+        unsafe { MultiByteToWideChar(code_page, 0, bytes.as_ptr(), len, wide.as_mut_ptr(), len) };
+    (count > 0).then(|| String::from_utf16_lossy(&wide[..count as usize]))
+}
+
 fn decode(bytes: &[u8]) -> String {
-    if cfg!(windows) && std::str::from_utf8(bytes).is_err() {
-        encoding_rs::IBM866.decode(bytes).0.into_owned()
-    } else {
-        String::from_utf8_lossy(bytes).into_owned()
+    #[cfg(windows)]
+    if !bytes.is_ascii()
+        && let Some(s) = oem_text(bytes, windows_sys::Win32::Globalization::CP_OEMCP)
+    {
+        return s;
     }
+    String::from_utf8_lossy(bytes).into_owned()
 }
 
 fn ping_command(ip: IpAddr, count: &str, secs: f64) -> Command {
@@ -151,6 +165,8 @@ fn iperf_settings(options: serde_json::Map<String, Value>) -> Result<Iperf> {
     Ok(settings)
 }
 enum Job {
+    #[cfg(feature = "fixtures")]
+    Synthetic,
     Tcp(Vec<u16>),
     Process(Command),
 }
@@ -183,6 +199,11 @@ async fn output(mut reader: impl tokio::io::AsyncBufRead + Unpin, tx: &Sender) -
 }
 async fn execute(job: Job, tx: &Sender, ip: IpAddr, running: &mut Option<Child>) -> io::Result<()> {
     match job {
+        #[cfg(feature = "fixtures")]
+        Job::Synthetic => {
+            send(tx, json!({"type":"line","text":"synthetic reply"})).await?;
+            send(tx, json!({"type":"done","returncode":0})).await
+        }
         Job::Tcp(ports) => {
             let mut opened = 0;
             for &port in &ports {
@@ -308,6 +329,13 @@ fn parse_request(body: &[u8]) -> Result<Request> {
 
 pub async fn diagnostic(app: App, access: Access, body: &[u8]) -> Result<Response> {
     let req = parse_request(body)?;
+    #[cfg(feature = "fixtures")]
+    if app.fixture {
+        ensure!(
+            req.command == "ping" && req.target == "192.0.2.1",
+            fail(403, DENIED)
+        );
+    }
     let target = req.target.clone();
     let node = req.node_id.clone();
     let check = access.clone();
@@ -350,6 +378,8 @@ pub async fn diagnostic(app: App, access: Access, body: &[u8]) -> Result<Respons
     let mut start = json!({"type":"start","command":req.command,"target":ip});
     let mut deadline = 45;
     let job = match req.command.as_str() {
+        #[cfg(feature = "fixtures")]
+        "ping" if app.fixture => Job::Synthetic,
         "ping" => Job::Process(ping_command(ip, "10", 1.)),
         "trace" => {
             let mut cmd = if cfg!(windows) {
@@ -451,7 +481,9 @@ pub async fn diagnostic(app: App, access: Access, body: &[u8]) -> Result<Respons
             let _ = child.kill().await;
         }
         if let Some(err) = err {
-            let _ = send(&tx, json!({"type":"error","text":err})).await;
+            // A stalled reader may have filled the entire queue. Never let the
+            // final error keep a reaped process's reservation indefinitely.
+            let _ = tx.try_send(format!("{}\n", json!({"type":"error","text":err})));
         }
     });
     let events = stream::unfold(rx, |mut rx| async move {
@@ -470,6 +502,17 @@ pub async fn diagnostic(app: App, access: Access, body: &[u8]) -> Result<Respons
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_diagnostics_follow_the_oem_code_page() {
+        assert_eq!(
+            oem_text(b"\x8e\xe2\xa2\xa5\xe2", 866).as_deref(),
+            Some("Ответ")
+        );
+        assert_eq!(oem_text(b"R\x82ponse", 850).as_deref(), Some("Réponse"));
+        assert_eq!(oem_text("時間".as_bytes(), 65001).as_deref(), Some("時間"));
+    }
 
     #[test]
     fn command_fields_and_saved_protocol_are_validated_before_launch() -> Result<()> {
