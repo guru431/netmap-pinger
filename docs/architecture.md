@@ -6,6 +6,8 @@ For the running services and their connections, see the [deployment diagram](../
 
 ## Following a map request
 
+The [Rust single-map server](rust.ru.md) in [src](../src/main.rs) uses the same browser assets, HTTP paths and core SQLite schema. Python remains the reference for multi-user access and deployment. The [interoperability tests](../tests/test_rust_server.py) open synthetic databases in both implementations.
+
 1. The browser's [API helper](../netmap/static/app.js) calls `mapEndpoint()` in [access.js](../netmap/static/access.js).
    Add new map routes to `mapAPIs` so requests carry the selected `map_id`. Without it the server can select the user's first accessible map.
 2. [app.py](../netmap/app.py) checks mutations in `browser_boundary` (`X-Netmap-Request: 1`, `Origin` and `Sec-Fetch-Site`).
