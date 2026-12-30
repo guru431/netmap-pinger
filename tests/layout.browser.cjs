@@ -29,7 +29,8 @@ const fixture = () => ({revision:1,name:'Layout test',source:'',import_notes:[],
 async function check(browserType, mobile=false) {
   const label=`${browserType.name()} ${mobile?'touch':'desktop'}`;
   console.log(`Checking ${label}...`);
-  const started=Date.now();
+  const started=performance.now();
+  const elapsed=since=>Math.round(performance.now()-since);
   // Individual actions and measured layouts keep their own tighter deadlines.
   const deadline=setTimeout(()=>{
     console.error(`Browser layout checks exceeded 120 seconds for ${label}`);
@@ -38,6 +39,7 @@ async function check(browserType, mobile=false) {
   let browser,passed=false;
   try {
     browser=await browserType.launch({headless:true});
+    console.log(`  ${label} ${browser.version()} launched in ${elapsed(started)} ms`);
     const context = await browser.newContext({viewport:mobile?{width:390,height:844}:{width:1366,height:900},hasTouch:mobile,
       timezoneId:'Asia/Tokyo'});
     const page = await context.newPage();
@@ -302,11 +304,20 @@ async function check(browserType, mobile=false) {
       assert.equal(writes,count);
     };
     async function downloadPicture(view,format){
-      const downloading=page.waitForEvent('download');
-      await page.locator('#export-picture [data-format="'+format+'"]').click();
-      const file=await downloading;
-      assert.equal(file.suggestedFilename(),'netmap-'+view+'.'+format);
-      return fs.readFile(await file.path());
+      const start=performance.now();
+      let ready;
+      try{
+        // The download event also waits for SVG decoding and canvas encoding.
+        const [file]=await Promise.all([
+          page.waitForEvent('download',{timeout:15000}),
+          page.locator('#export-picture [data-format="'+format+'"]').click()
+        ]);
+        ready=elapsed(start);
+        assert.equal(file.suggestedFilename(),'netmap-'+view+'.'+format);
+        return await fs.readFile(await file.path());
+      }finally{
+        console.log(`  ${view}.${format} export: ${ready===undefined?'no download':ready+' ms to download'}, ${elapsed(start)} ms total`);
+      }
     }
     await page.goto('https://netmap.test/');
     await page.locator('.map-node').first().waitFor();
@@ -1432,20 +1443,27 @@ async function check(browserType, mobile=false) {
     }
     assert.deepEqual(errors,[]);
     console.log(`${browserType.name()} ${mobile?'390px touch':'1366px'}: layout, appearance, settings and current map access OK`);
+    const closingContext=performance.now();
     await context.close();
     passed=true;
-    console.log(`  ${label} scenario: ${Date.now()-started} ms`);
+    console.log(`  ${label} scenario: ${elapsed(started)} ms including ${elapsed(closingContext)} ms to close context`);
   } catch(error) {
     console.error(label, error);
     throw error;
   } finally {
     clearTimeout(deadline);
     // Playwright's process-exit handler cleans up if its browser stops answering during close.
+    const closingBrowser=performance.now();
     const closing=setTimeout(()=>{
-      console.warn(`Browser close timed out for ${label}; cleaning up the test process`);
+      console.warn(`Browser close timed out for ${label} after ${elapsed(closingBrowser)} ms`);
       process.exit(passed?0:1);
     },10000);
-    try{await browser?.close();}finally{clearTimeout(closing);}
+    try{
+      if(browser){
+        await browser.close();
+        console.log(`  ${label} browser closed in ${elapsed(closingBrowser)} ms`);
+      }
+    }finally{clearTimeout(closing);}
   }
 }
 (async()=>{

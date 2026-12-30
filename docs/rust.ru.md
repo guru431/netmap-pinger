@@ -164,6 +164,27 @@ sudo ./netmap-pinger release --archive-only --backup-dir /var/backups/netmap-pin
 
 ## Проверки
 
+Для Windows с MinGW откройте новый сеанс PowerShell и выберите комплект инструментов.
+При смене компилятора задайте отдельный `CARGO_TARGET_DIR` перед [настройкой сеанса](../tools/windows-checks.ps1),
+чтобы Cargo заново собрал зависимости с кодом C.
+
+- Для Rust с `host: x86_64-pc-windows-gnu` используйте MinGW-w64 с GCC и его компоновщиком.
+  Проверьте `rustc -vV`, `gcc --version` и `where.exe ld`. В LLVM-MinGW команда `gcc` может запускать Clang.
+  Выполните `.\tools\windows-checks.ps1`, затем `cargo test --locked`.
+- Для LLVM-MinGW добавьте его каталог `bin` в `PATH` и выполните команды ниже.
+  Скрипт выбирает через rustup комплект `gnullvm` и для приложения, и для программ сборки Cargo.
+  Проверьте, что `rustc -vV` выводит `host: x86_64-pc-windows-gnullvm`. Уберите из сеанса
+  настройки `RUSTFLAGS` и `LIBRARY_PATH`, оставшиеся от GNU. Для первой установки
+  на диске проекта задайте `$env:RUSTUP_HOME = "$PWD\.tmp\rustup"` в начале сеанса.
+
+```powershell
+.\tools\windows-checks.ps1 -LlvmMinGW
+rustup toolchain install stable-x86_64-pc-windows-gnullvm --profile minimal --component rustfmt,clippy --no-update --no-self-update
+rustc -vV
+cargo test --locked
+cargo build --locked
+```
+
 Команды сборки и проверок перечислены в [AGENTS.md](../AGENTS.md). Сначала соберите отладочный бинарник. При нестандартном пути укажите его в `NETMAP_RUST_BIN` для pytest и Playwright. Тесты используют синтетические данные, локальные сокеты и SMTP-приёмник в памяти. См. также [путеводитель по коду](architecture.md).
 
 Для браузерного сценария с синтетическим ответом диагностики и для [съёмки галереи](screenshots/README.md) нужна отдельная сборка.

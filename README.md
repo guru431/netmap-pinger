@@ -126,6 +126,8 @@ New personal maps start with all probes blocked unless the administrator sets a 
 
 ### Development
 
+On Windows, run `.\tools\windows-checks.ps1` in a fresh PowerShell session before installing dependencies. This keeps temporary files, browsers and package caches in the checkout's ignored `.tmp` directory. Use [the LLVM-MinGW option](docs/rust.ru.md#проверки) for that toolchain.
+
 With the virtual environment active, install the development dependencies and run the fast tests.
 
 ```sh

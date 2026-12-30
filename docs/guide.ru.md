@@ -757,7 +757,21 @@ sudo python3 netmap/deploy/release.py --archive-only \
 
 ## Проверки
 
+В Windows выберите для проекта диск с запасом места. Выполните [скрипт](../tools/windows-checks.ps1)
+из корня проекта в начале каждого сеанса PowerShell. Он задаёт пути для временных файлов Python,
+SQLite и Node.js, браузеров Playwright, pip, npm и Cargo в `.tmp` только для этого сеанса.
+Для [LLVM-MinGW](rust.ru.md#проверки) добавьте ключ `-LlvmMinGW`. При первой установке браузеров
+используйте версию Playwright из [CI](../.github/workflows/checks.yml).
+
+```powershell
+.\tools\windows-checks.ps1
+npm.cmd install --prefix . --no-save --no-package-lock playwright@1.65.2
+node .\node_modules\playwright\cli.js install chromium firefox webkit
+```
+
 Установите зависимости и запустите тесты по [инструкции для разработчиков](../README.ru.md#разработка).
+Для воспроизводимых замеров завершите сборку перед запуском pytest и Playwright. При замедлении
+повторите `python -m pytest -q tests/test_netmap_access.py --durations=5` отдельно.
 По умолчанию [pytest.ini](../pytest.ini) исключает `integration` и `manual` и ограничивает каждый тест 30 секундами.
 [Фикстура в conftest.py](../tests/conftest.py) подставляет `NETMAP_HOSTS` с адресом `testserver` для тестового клиента.
 Полный набор включает интеграционные проверки распаковки локального Git-репозитория и запуска
@@ -779,6 +793,9 @@ python -m netmap.import_friendly --help
 После пути к скрипту можно передать имя модуля `playwright` или абсолютный путь к нему,
 затем список браузеров через запятую. Для одного браузера можно также указать `desktop` или `touch`.
 Например, `node tests/layout.browser.cjs playwright chromium desktop` проверяет только настольный Chromium.
+Для мобильной схемы выполните `node tests/layout.browser.cjs playwright chromium touch`.
+Журнал показывает версию браузера, время до события загрузки и до чтения файла для каждого
+формата, длительность сценария и время закрытия контекста и браузера.
 Тесты охватывают редактирование, импорт JSON, статистику и сенсорные жесты. Скриншоты сохраняются
 только при заданной `NETMAP_BROWSER_OUTPUT_DIR`. Для [галереи README](screenshots/README.md) сервер Rust
 создаёт измерения в памяти, а отдельный скрипт на Python управляет браузером.

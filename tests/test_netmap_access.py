@@ -1,6 +1,7 @@
 """Authentication, authorization and persistence across Netmap maps."""
 import asyncio
 from contextlib import closing
+import shutil
 import threading
 import sqlite3
 from types import SimpleNamespace
@@ -23,22 +24,30 @@ from netmap.store import Store
 
 NOW = 100_000
 PASSWORD = "synthetic-start-password"
+TEST_HASH_ROUNDS = 1000
 REQUEST = {"X-Netmap-Request": "1", "Origin": "https://testserver"}
 TARGET = "192.0.2.7"
 
 
-@pytest.fixture
-def managed_db(tmp_path, monkeypatch):
-    monkeypatch.setattr(accounts, "HASH_ROUNDS", 1000)
-    monkeypatch.setattr(access, "time", SimpleNamespace(time=lambda: NOW, monotonic=lambda: NOW))
-    path = tmp_path / "netmap.sqlite"
+@pytest.fixture(scope="module")
+def managed_template(tmp_path_factory):
+    path = tmp_path_factory.mktemp("managed") / "netmap.sqlite"
     with closing(Store(path, clock=lambda: NOW)) as store:
         directory = accounts.Accounts(store.conn)
-        assert directory.create_initial_admin("admin", accounts.hash_password(PASSWORD.encode()))
-        assert not directory.create_initial_admin("other-admin", accounts.hash_password(PASSWORD.encode()))
+        password = PASSWORD.encode()
+        assert directory.create_initial_admin("admin", accounts.hash_password(password, rounds=TEST_HASH_ROUNDS))
+        assert not directory.create_initial_admin("other-admin", accounts.hash_password(password, rounds=TEST_HASH_ROUNDS))
         store.save(Graph(name="Original map", nodes=[Node(id="same-id", name="Original node", x=0, y=0,
                                                            addresses=[TARGET])]))
     return path
+
+
+@pytest.fixture
+def managed_db(managed_template, tmp_path, monkeypatch):
+    monkeypatch.setattr(accounts, "HASH_ROUNDS", TEST_HASH_ROUNDS)
+    monkeypatch.setattr(access, "time", SimpleNamespace(time=lambda: NOW, monotonic=lambda: NOW))
+    # Copy only after the template's last connection has closed and checkpointed the WAL.
+    return shutil.copyfile(managed_template, tmp_path / "netmap.sqlite")
 
 
 def sign_in(client, username, password=PASSWORD):
