@@ -1,4 +1,4 @@
-# Use a fresh PowerShell session for local builds and tests.
+﻿# Use a fresh PowerShell session for local builds and tests.
 param([switch]$LlvmMinGW)
 
 $root = Split-Path -Parent $PSScriptRoot
@@ -7,7 +7,6 @@ $scratch = [System.IO.Directory]::CreateDirectory((Join-Path $cache 'temp')).Ful
 $env:TEMP = $scratch
 $env:TMP = $scratch
 $env:TMPDIR = $scratch
-$env:PIP_CACHE_DIR = Join-Path $cache 'pip-cache'
 $env:npm_config_cache = Join-Path $cache 'npm-cache'
 $env:PLAYWRIGHT_BROWSERS_PATH = Join-Path $cache 'browser-cache'
 $env:CARGO_HOME = Join-Path $cache 'cargo'

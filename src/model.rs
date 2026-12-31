@@ -844,6 +844,9 @@ mod tests {
     fn legacy_dns_keys_use_nameprep_per_label() -> Result<()> {
         for (name, canonical) in [
             ("Straße。example.", "strasse.example"),
+            ("STRAẞE.example", "strasse.example"),
+            ("Ꭰ.test", "xn--kz9a.test"),
+            ("Ⴀ.test", "xn--rkj.test"),
             ("\u{a7ce}.test", "xn--z78a.test"),
             ("XN--A.EXAMPLE", "xn--a.example"),
             ("✈\u{fe0f}.test", "xn--3bi.test"),
@@ -862,6 +865,12 @@ mod tests {
         );
         assert_eq!(display_name("xn--a.example"), None);
         assert_eq!(display_name("xn--strae-oqa.example"), None);
+        // Historical A-labels remain valid measurement keys even when the modern
+        // Unicode mapping would generate another one from the displayed spelling.
+        for key in ["xn--strae-301b.example", "xn--58d.test", "xn--7md.test"] {
+            assert_eq!(address(key)?, key);
+            assert_eq!(display_name(key), None);
+        }
         Ok(())
     }
 

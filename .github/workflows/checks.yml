@@ -14,15 +14,11 @@ jobs:
         with:
           fetch-depth: 2
           persist-credentials: false
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
       - uses: actions/setup-node@v4
         with:
           node-version: "24"
       - name: Check whitespace
         run: git diff-tree --root --check HEAD
-      - run: python -m pip install -r requirements-dev.txt
       - name: Check and build the Rust server
         run: |
           cargo fmt --check
@@ -30,11 +26,7 @@ jobs:
           cargo test --locked
           cargo test --locked release:: -- --ignored
           cargo build --locked
-      - run: python -m pytest -q --durations=5
-      - name: Test Rust interoperability with legacy SQLite data
-        env:
-          NETMAP_RUST_BIN: target/debug/netmap-pinger
-        run: python -m pytest -q -m integration --timeout=300
+      - run: node --test tests/systemd-socket.cjs tests/smtp.cjs
       - run: npm install --no-save --no-package-lock playwright@1.65.2
       - run: node node_modules/playwright/cli.js install --with-deps chromium firefox webkit
       - run: node tests/rust.browser.cjs

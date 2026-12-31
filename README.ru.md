@@ -113,14 +113,7 @@ cargo build --release --locked
 
 В Windows перед установкой зависимостей запустите `.\tools\windows-checks.ps1` в новом сеансе PowerShell. Временные файлы, браузеры и кэши пакетов попадут в каталог проекта `.tmp`, исключённый из Git. См. [установку Playwright](docs/guide.ru.md#проверки) и [настройку LLVM-MinGW](docs/rust.ru.md#проверки).
 
-Сервер проверяется командой `cargo test --locked`. Python используется для проверки совместимости со старыми данными и для съёмки скриншотов. Зависимости тестов совместимости устанавливаются в виртуальное окружение.
-
-```sh
-python -m pip install -r requirements-dev.txt
-python -m pytest -q --durations=5
-```
-
-Команда `python -m pytest -q -m "not manual" --timeout=300` включает интеграционные проверки. Для `node tests/layout.browser.cjs` соберите `cargo build --locked --features fixtures` и установите Playwright для Node.js, Chromium, Firefox и WebKit.
+Сервер проверяется командой `cargo test --locked`. [Команды тестов](AGENTS.md#run-and-verify) охватывают выкладку в Linux, миграцию старой базы SQLite, сокет systemd и локальный тестовый SMTP. Для `node tests/layout.browser.cjs` соберите `cargo build --locked --features fixtures` и установите Playwright для Node.js, Chromium, Firefox и WebKit.
 
 ## Архитектура
 

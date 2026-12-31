@@ -678,8 +678,8 @@ setgid, чтобы Apache мог читать файл после замены. 
 ## Проверки
 
 В Windows выберите для проекта диск с запасом места. Выполните [скрипт](../tools/windows-checks.ps1)
-из корня проекта в начале каждого сеанса PowerShell. Он задаёт пути для временных файлов Python,
-SQLite и Node.js, браузеров Playwright, pip, npm и Cargo в `.tmp` только для этого сеанса.
+из корня проекта в начале каждого сеанса PowerShell. Он задаёт пути для временных файлов,
+браузеров Playwright и кэшей npm и Cargo в `.tmp` только для этого сеанса.
 Для [LLVM-MinGW](rust.ru.md#проверки) добавьте ключ `-LlvmMinGW`. При первой установке браузеров
 используйте версию Playwright из [CI](../.github/workflows/checks.yml).
 
@@ -689,13 +689,9 @@ npm.cmd install --prefix . --no-save --no-package-lock playwright@1.65.2
 node .\node_modules\playwright\cli.js install chromium firefox webkit
 ```
 
-Установите зависимости и запустите тесты по [инструкции для разработчиков](../README.ru.md#разработка).
-Для воспроизводимых замеров завершите сборку перед запуском pytest и Playwright. При замедлении
-повторите `python -m pytest -q tests/test_netmap_access.py --durations=5` отдельно.
-По умолчанию [pytest.ini](../pytest.ini) исключает `integration` и `manual` и ограничивает каждый тест 30 секундами.
-[Фикстура в conftest.py](../tests/conftest.py) подставляет `NETMAP_HOSTS` с адресом `testserver` для тестового клиента.
-Полный набор включает интеграционные проверки распаковки локального Git-репозитория и запуска
-предварительной проверки в отдельном процессе. В Linux CI проверяются также права файлов и ссылки.
+Запустите [проверки Rust и Node.js](../AGENTS.md#run-and-verify). Полный набор включает миграции SQLite,
+подготовку релиза из локального Git-репозитория и проверки реального процесса через сокет systemd.
+Тест SMTP поднимает локальный приёмник и проверяет подтверждение сообщений при частичном отказе.
 Проверьте справку команды `netmap-pinger --help` и репетицию на копии базы.
 [Браузерные проверки](../tests/layout.browser.cjs) используют Playwright для Node.js.
 Перед запуском соберите `cargo build --locked --features fixtures`. Chromium проверяет вход,
@@ -711,7 +707,7 @@ node .\node_modules\playwright\cli.js install chromium firefox webkit
 формата, длительность сценария и время закрытия контекста и браузера.
 Тесты охватывают редактирование, импорт JSON, статистику и сенсорные жесты. Скриншоты сохраняются
 только при заданной `NETMAP_BROWSER_OUTPUT_DIR`. Для [галереи README](screenshots/README.md) сервер Rust
-создаёт измерения в памяти, а отдельный скрипт на Python управляет браузером.
+создаёт измерения в памяти, а скрипт Node.js управляет браузером.
 
 [Проверки геометрии](../tests/diagram-quality.cjs) входят в браузерный набор.
 Для проверки порогов производительности задайте `NETMAP_CHECK_PERF=1`.

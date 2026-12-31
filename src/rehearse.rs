@@ -1,4 +1,4 @@
-//! Rehearse the SQLite part of release.py preflight. Never start the service or open the input for writes.
+//! Rehearse a SQLite migration without starting the service or opening the input for writes.
 use crate::{
     accounts, admin, migrations,
     model::Graph,

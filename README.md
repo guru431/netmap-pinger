@@ -113,14 +113,7 @@ New personal maps start with all probes blocked unless the administrator sets a 
 
 On Windows, run `.\tools\windows-checks.ps1` in a fresh PowerShell session before installing dependencies. This keeps temporary files, browsers and package caches in the checkout's ignored `.tmp` directory. Use [the LLVM-MinGW option](docs/rust.ru.md#проверки) for that toolchain.
 
-Run `cargo test --locked` for the server. Python is used by the legacy compatibility tests and screenshot tools. To run the compatibility suite, install its dependencies in a virtual environment.
-
-```sh
-python -m pip install -r requirements-dev.txt
-python -m pytest -q --durations=5
-```
-
-Run `python -m pytest -q -m "not manual" --timeout=300` to include integration tests. Build with `cargo build --locked --features fixtures` before running `node tests/layout.browser.cjs` with Playwright for Node.js, Chromium, Firefox and WebKit.
+Run `cargo test --locked` for the server. The [test commands](AGENTS.md#run-and-verify) cover Linux release installation, legacy SQLite migration, the systemd socket and a local SMTP fixture. Build with `cargo build --locked --features fixtures` before running `node tests/layout.browser.cjs` with Playwright for Node.js, Chromium, Firefox and WebKit.
 
 ## Architecture
 

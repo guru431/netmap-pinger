@@ -26,21 +26,21 @@ The PNGs show the Graphite dark theme in a desktop browser at **1440 × 1000** a
 
 ## Reproduce the screenshots · Как повторить съёмку
 
-From the repository root, build the Rust fixture server and activate your Python virtual environment. Playwright for Python controls the browser.
+From the repository root, build the Rust fixture server and install Playwright for Node.js.
 
-В корне репозитория соберите сервер тестовых данных на Rust и активируйте виртуальное окружение Python. Браузером управляет Playwright для Python.
+В корне репозитория соберите сервер тестовых данных на Rust и установите Playwright для Node.js.
 
 ```sh
 cargo build --locked --features fixtures
-python -m pip install playwright
-python -m playwright install chromium
-python -m tools.capture_screenshots
+npm install --no-save --no-package-lock playwright@1.65.2
+node node_modules/playwright/cli.js install chromium
+node tools/capture-screenshots.cjs
 ```
 
 With Edge or Chrome already installed, skip the Chromium download and add `--channel msedge` or `--channel chrome` to the last command. Use `--output <directory>` to preview the images outside this folder.
 
 Если Edge или Chrome уже установлен, пропустите загрузку Chromium и добавьте к последней команде `--channel msedge` или `--channel chrome`. Для пробной съёмки в другую папку укажите `--output <каталог>`.
 
-The [capture script](../../tools/capture_screenshots.py) starts the [Rust fixture server](../../src/fixtures.rs) on loopback and blocks external requests. The server generates three hours of samples in memory with polling and mail disabled. Set `NETMAP_RUST_BIN` for a custom binary location. Rebuild the server after changing the interface.
+The [capture script](../../tools/capture-screenshots.cjs) starts the [Rust fixture server](../../src/fixtures.rs) on loopback and blocks external requests. The server generates three hours of samples in memory with polling and mail disabled. Set `NETMAP_RUST_BIN` for a custom binary location. Rebuild the server after changing the interface.
 
-[Скрипт съёмки](../../tools/capture_screenshots.py) запускает [сервер на Rust](../../src/fixtures.rs) на локальном порту и блокирует внешние запросы. Сервер создаёт три часа измерений в памяти. Опрос и отправка писем отключены. Для нестандартного пути к бинарнику задайте `NETMAP_RUST_BIN`. После изменений интерфейса пересоберите сервер.
+[Скрипт съёмки](../../tools/capture-screenshots.cjs) запускает [сервер на Rust](../../src/fixtures.rs) на локальном порту и блокирует внешние запросы. Сервер создаёт три часа измерений в памяти. Опрос и отправка писем отключены. Для нестандартного пути к бинарнику задайте `NETMAP_RUST_BIN`. После изменений интерфейса пересоберите сервер.

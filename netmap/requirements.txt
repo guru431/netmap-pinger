@@ -1,8 +1,0 @@
-fastapi==0.136.1
-uvicorn==0.40.0
-starlette==1.10.0
-anyio==4.16.0
-pydantic==2.14.4
-pydantic-core==2.50.5
-tzdata==2026.6
-bcrypt==5.0.0

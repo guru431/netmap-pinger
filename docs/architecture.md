@@ -6,7 +6,7 @@ For the running services and their connections, see the [deployment diagram](../
 
 ## Following a map request
 
-The [Rust server](rust.ru.md) is in [src](../src/main.rs). The former FastAPI implementation provides fixtures for [HTTP](../tests/test_rust_server.py), [account](../tests/test_rust_auth.py) and [transfer](../tests/test_rust_transfer.py) compatibility checks against existing SQLite data.
+The [Rust server](rust.ru.md) is in [src](../src/main.rs). The [migration tests](../src/migrations/tests.rs) create synthetic databases with earlier SQLite schemas. The [systemd socket test](../tests/systemd-socket.cjs) exercises authorization and the deployment guard against a real server process.
 
 In Rust, [api.rs](../src/api.rs) checks the request origin, host and generation. [auth.rs](../src/auth.rs) verifies credentials outside the SQLite writer lock. [access.rs](../src/access.rs) selects an authorized map before reading a write body and checks it again under the lock. A default map selected for an upload stays fixed for that request. [admin.rs](../src/admin.rs) and [accounts.rs](../src/accounts.rs) implement account administration, grants, audit, quotas and probe policies.
 
@@ -36,4 +36,4 @@ An empty allowlist blocks targets before DNS lookup. It is the default for new p
 Use the [current view descriptions](guide.ru.md#виды-карты) for layout changes. Consult the superseded [design](superpowers/specs/2026-11-26-network-diagram-design.md) and [plan](superpowers/plans/2026-11-26-network-diagram.md) only for historical context.
 
 [i18n.js](../netmap/static/i18n.js) uses Russian source strings as keys in [en.js](../netmap/static/en.js). Keep numbered placeholders intact and translate only interface text.
-For gallery updates, [regenerate both languages](screenshots/README.md) with [the capture script](../tools/capture_screenshots.py) and Python Playwright. The [fixture server](../src/fixtures.rs) generates the topology and ICMP samples through the Rust SQLite store. It is included only with `--features fixtures`. [The live browser check](../tests/live.browser.cjs) uses Node.js Playwright to run the same login, export and diagnostic flow against the Rust fixture.
+For gallery updates, [regenerate both languages](screenshots/README.md) with [the capture script](../tools/capture-screenshots.cjs) and Playwright for Node.js. The [fixture server](../src/fixtures.rs) generates the topology and ICMP samples through the Rust SQLite store. It is included only with `--features fixtures`. [The live browser check](../tests/live.browser.cjs) runs login, export and diagnostics against the Rust fixture.
