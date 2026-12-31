@@ -8,6 +8,7 @@
 *.sqlite*
 /var/
 /.tmp/
+/.toolchains/
 /target/
 .venv/
 __pycache__/
