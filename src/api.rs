@@ -175,14 +175,14 @@ async fn handle(State(app): State<App>, req: Request) -> Response {
         ("referrer-policy", "same-origin"),
         (
             "content-security-policy",
-            "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
+            "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
         ),
     ] {
         res.headers_mut().insert(key, value.parse().unwrap());
     }
     res
 }
-fn boundary(headers: &mut HeaderMap, write: bool, app: &App, path: &str) -> Result<()> {
+pub(crate) fn boundary(headers: &mut HeaderMap, write: bool, app: &App, path: &str) -> Result<()> {
     let hosts = &app.hosts;
     let forwarded = headers.remove("x-forwarded-for");
     headers.remove("x-forwarded-prefix");

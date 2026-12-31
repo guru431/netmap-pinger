@@ -21,12 +21,14 @@ jobs:
         run: git diff-tree --root --check HEAD
       - name: Check and build the Rust server
         run: |
+          rustup target add wasm32-unknown-unknown
           cargo fmt --check
           cargo clippy --locked --all-targets -- -D warnings
+          cargo clippy --locked -p netmap-core --target wasm32-unknown-unknown -- -D warnings
           cargo test --locked
-          cargo test --locked release:: -- --ignored
+          cargo test --locked --bin netmap-pinger -- --ignored release:: manual_tcp external_writer
+          cargo test --locked --test server_process -- --ignored
           cargo build --locked
-      - run: node --test tests/systemd-socket.cjs tests/smtp.cjs
       - run: npm install --no-save --no-package-lock playwright@1.65.2
       - run: node node_modules/playwright/cli.js install --with-deps chromium firefox webkit
       - run: node tests/rust.browser.cjs

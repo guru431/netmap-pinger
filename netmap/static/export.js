@@ -24,56 +24,22 @@ function downloadExport(blob,filename){
 }
 
 function friendlyDiagramLayout(){
-  const pixel=({x,y})=>[Math.round(x),Math.round(y)];
-  const positions=Object.fromEntries([...diagramLayout].map(([id,node])=>[id,pixel(node)]));
-  const captions=Object.fromEntries(diagramSites.map(site=>[site.name,pixel(site.caption)]));
-  const bends=Object.create(null);
-  for(const [id,points] of diagramRoutes){
-    if(points.length<=2)continue;
-    // A tree wire runs from parent to child, which can reverse the stored link.
-    const from=diagramLayout.get(edgeElements.get(id).from.id);
-    const distance=([x,y])=>Math.hypot(x-from.x,y-from.y);
-    const corners=points.slice(1,-1).map(([x,y])=>[Math.round(x),Math.round(y)]);
-    bends[id]=distance(points[0])<distance(points.at(-1))?corners:corners.reverse();
-  }
-  return {revision:graph.revision,positions,bends,captions};
+  return webCore('friendly',{
+    revision:graph.revision,
+    positions:[...diagramLayout].map(([id,{x,y}])=>[id,[x,y]]),
+    captions:diagramSites.map(({name,caption})=>[name,[caption.x,caption.y]]),
+    routes:[...diagramRoutes].map(([id,points])=>[id,edgeElements.get(id).from.id,points])
+  });
 }
 
-// One A4 page. Embed the browser's JPEG unchanged so labels need no installed PDF fonts.
 function picturePDF(jpeg,width,height){
-  const [pageWidth,pageHeight]=width>height?[842,595]:[595,842];
-  const scale=Math.min((pageWidth-36)/width,(pageHeight-36)/height);
-  const w=width*scale,h=height*scale;
-  const matrix=[w,0,0,h,(pageWidth-w)/2,(pageHeight-h)/2].map(n=>n.toFixed(3)).join(' ');
-  const draw='q\n'+matrix+' cm\n/Map Do\nQ\n';
-  // Only ASCII syntax and raw image bytes. The cross-reference table needs byte offsets.
-  const parts=['%PDF-1.4\n'],offsets=[];
-  let length=parts[0].length;
-  function object(...body){
-    offsets.push(length);
-    const part=new Blob([offsets.length+' 0 obj\n',...body,'\nendobj\n']);
-    parts.push(part);length+=part.size;
-  }
-  object('<< /Type /Catalog /Pages 2 0 R >>');
-  object('<< /Type /Pages /Count 1 /Kids [3 0 R] >>');
-  object('<< /Type /Page /Parent 2 0 R /MediaBox [0 0 '+pageWidth+' '+pageHeight+'] '+
-    '/Resources << /XObject << /Map 4 0 R >> >> /Contents 5 0 R >>');
-  object('<< /Type /XObject /Subtype /Image /Width '+width+' /Height '+height+
-    ' /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length '+jpeg.size+' >>\nstream\n',
-    jpeg,'\nendstream');
-  object('<< /Length '+draw.length+' >>\nstream\n'+draw+'endstream');
-  const size=offsets.length+1;
-  parts.push('xref\n0 '+size+'\n0000000000 65535 f \n');
-  for(const offset of offsets)parts.push(String(offset).padStart(10,'0')+' 00000 n \n');
-  parts.push('trailer\n<< /Size '+size+' /Root 1 0 R >>\nstartxref\n'+length+'\n%%EOF\n');
-  return new Blob(parts,{type:'application/pdf'});
+  const [before,after]=webCore('picture-pdf',[width,height,jpeg.size]);
+  return new Blob([before,jpeg,after],{type:'application/pdf'});
 }
 
 async function mapPicture(bounds,format){
   const {w,h}=bounds;
-  // Bound both the decoded SVG and the canvas, including on mobile WebKit.
-  const scale=Math.min(3,8192/Math.max(w,h),Math.sqrt(16000000/(w*h)));
-  const width=Math.max(1,Math.floor(w*scale)),height=Math.max(1,Math.floor(h*scale));
+  const [width,height]=webCore('picture-size',[w,h]);
   const xml=format==='svg'?exportDiagram(svg,bounds):exportDiagram(svg,bounds,width,height);
   const source=new Blob([xml],{type:'image/svg+xml;charset=utf-8'});
   if(format==='svg')return source;

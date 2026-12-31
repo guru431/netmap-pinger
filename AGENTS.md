@@ -5,18 +5,18 @@ Read the [quick start](README.md#getting-started) for OS prerequisites and the [
 
 ## Run and verify
 
-Work from the repository root and use Cargo with the lockfile. Rebuild the binary after changing [embedded assets](netmap/static/).
+Work from the repository root and use Cargo with the lockfile. Install the browser target once per toolchain with `rustup target add wasm32-unknown-unknown`. Rebuild the binary after changing [embedded assets](netmap/static/) or [the shared Rust core](src/web/).
 
 | Task | Command |
 | --- | --- |
 | Start on loopback | `cargo run --locked -- --port 55474` (use `--port 0` if busy) |
 | Test one module | `cargo test --locked migrations::` (substitute the relevant module or test name) |
 | Fast suite | `cargo test --locked` |
-| Rust integration | `cargo test --locked -- --include-ignored`, then `cargo build --locked` and `node --test tests/systemd-socket.cjs tests/smtp.cjs` |
+| Rust integration | `cargo test --locked -- --include-ignored` (includes real loopback SMTP and, on Linux, systemd socket activation) |
 | Browser checks of the standard build | `cargo build --locked`, then `node tests/rust.browser.cjs` |
 | Browser suite | `cargo build --locked --features fixtures`, `node tests/layout.browser.cjs` (Node.js Playwright with Firefox, Chromium and WebKit) |
 | Rust browser fixtures | `cargo test --locked --features fixtures`, `cargo build --locked --features fixtures`, `node tests/live.browser.cjs` |
-| Formatting and linting | `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings` |
+| Formatting and linting | `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings`, `cargo clippy --locked -p netmap-core --target wasm32-unknown-unknown -- -D warnings` |
 
 Use synthetic maps and addresses for tests and [screenshots](docs/screenshots/README.md).
 The fast suite and `git diff --check` should pass before handoff. Report failures and skipped checks.

@@ -2,8 +2,9 @@
 use crate::{App, Map, Store, accounts, api, model::Graph, monitor::Sample};
 use anyhow::{Result, ensure};
 use axum::{
+    Json, Router,
     extract::Request,
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
 };
@@ -11,6 +12,9 @@ use serde_json::json;
 use std::{env, io::Write, path::Path};
 use tokio::{io::AsyncReadExt, net::TcpListener};
 
+mod diagrams;
+
+const DIAGRAMS: &str = "/fixtures/diagrams.json";
 const NOW: i64 = 1_773_833_400; // 2026-03-18 14:30 in Moscow
 const START: i64 = NOW - 3 * 3600;
 const WAN: &str = "203.0.113.14";
@@ -170,6 +174,23 @@ async fn restrict(req: Request, next: Next) -> Response {
     }
 }
 
+fn router(scene: Scene) -> Result<Router> {
+    let app = application(scene)?;
+    let mut router = api::router(app.clone());
+    if scene == Scene::Login {
+        // Generate independent inputs for Playwright without reading saved maps.
+        router = router.route(
+            DIAGRAMS,
+            axum::routing::get(move |mut headers: HeaderMap| async move {
+                api::boundary(&mut headers, false, &app, DIAGRAMS)
+                    .map_err(|_| StatusCode::BAD_REQUEST)?;
+                Ok::<_, StatusCode>(Json(diagrams::cases()))
+            }),
+        );
+    }
+    Ok(router.layer(middleware::from_fn(restrict)))
+}
+
 #[tokio::main(flavor = "current_thread")]
 pub async fn serve(scene: Scene) -> Result<()> {
     ensure!(
@@ -179,8 +200,7 @@ pub async fn serve(scene: Scene) -> Result<()> {
             .starts_with("NETMAP_")),
         "Start browser fixtures without NETMAP_* settings"
     );
-    let app = application(scene)?;
-    let router = api::router(app).layer(middleware::from_fn(restrict));
+    let router = router(scene)?;
     let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
     println!("{}", json!({"port":listener.local_addr()?.port()}));
     std::io::stdout().flush()?;
@@ -198,6 +218,40 @@ pub async fn serve(scene: Scene) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::body::Body;
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn diagram_cases_require_login_scene_and_loopback_host() -> Result<()> {
+        let request = |host: &str| {
+            Request::builder()
+                .uri(DIAGRAMS)
+                .header("host", host)
+                .body(Body::empty())
+                .unwrap()
+        };
+        let login = router(Scene::Login)?;
+        assert_eq!(
+            login
+                .clone()
+                .oneshot(request("other.example"))
+                .await?
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            login.oneshot(request("127.0.0.1:8080")).await?.status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            router(Scene::En)?
+                .oneshot(request("127.0.0.1"))
+                .await?
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+        Ok(())
+    }
 
     #[test]
     fn gallery_uses_real_history_and_address_memberships() -> Result<()> {

@@ -1,8 +1,12 @@
 'use strict';
 
 // Both forms use the same translated labels, units and input constraints.
-const defaultIperfPort=5201;
-const defaultIperf={protocol:'tcp',streams:1,duration:10,bandwidth_mbps:10,block_size:null};
+let defaultIperfPort,defaultIperf,diagnosticLimits;
+function initDiagnosticLimits(){
+  diagnosticLimits=webCore('diagnostic-defaults');
+  defaultIperfPort=diagnosticLimits.port;
+  defaultIperf=diagnosticLimits.iperf;
+}
 const iperfFields=[...$('settings-iperf').querySelectorAll('[name]')];
 const iperfLabels=Object.fromEntries(iperfFields.map(field=>
   [field.name,field.closest('label').querySelector('span').textContent]));
@@ -13,9 +17,8 @@ for(const group of ['settings-iperf','run-iperf']){
 }
 
 function syncIperfSize(group){
-  const udp=$(group+'-protocol').value==='udp',size=$(group+'-block_size');
-  size.min=udp?'16':'1';
-  size.max=udp?'65507':'1048576';
+  const size=$(group+'-block_size');
+  [size.min,size.max]=diagnosticLimits[$(group+'-protocol').value];
 }
 function iperfFieldValues(group,settings=defaultIperf){
   return Object.fromEntries(iperfFields.map(({name})=>[group+'-'+name,String(settings[name]??'')]));
@@ -35,14 +38,13 @@ function fillTCPPorts(input,ports){
 function readTCPPorts(input){
   const text=input.value.trim();
   if(!text&&!input.required)return [];
-  const parts=text.split(/[\s,;]+/).filter(Boolean);
-  const valid=parts.every(part=>/^\d+$/.test(part)&&Number(part)>=1&&Number(part)<=65535);
-  if(!valid||!parts.length||parts.length>16){
+  const ports=webCore('tcp-ports',text);
+  if(!ports){
     input.setCustomValidity(tr("Укажите до 16 TCP-портов от 1 до 65535 через запятую."));
     input.reportValidity();
     return null;
   }
-  return [...new Set(parts.map(Number))];
+  return ports;
 }
 for(const field of [$('node-tcp-ports'),$('run-tcp-ports')])
   field.addEventListener('input',()=>field.setCustomValidity(''));

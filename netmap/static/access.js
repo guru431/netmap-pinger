@@ -24,9 +24,9 @@ function mapLink(map){
   };
   return button;
 }
-function quotaText(q){
+function quotaText(q,free=webCore('quota',q)){
   return tr("Личные карты — {0} из {1}, свободно {2}. Цели — {3} из {4}, свободно {5}.",
-    q.maps,q.map_limit,Math.max(0,q.map_limit-q.maps),q.targets,q.target_limit,Math.max(0,q.target_limit-q.targets));
+    q.maps,q.map_limit,free.maps,q.targets,q.target_limit,free.targets);
 }
 
 function openMap(id,replace=false){
@@ -40,6 +40,7 @@ function applyAccountState(data){
   document.querySelector(".brand").href=data.map_id?`?map=${data.map_id}`:"./";
   const account=data.account;
   if(!account)return;
+  if(data.map_id!==activeMapId||(!data.watch_navigation&&!$('watch-section').hidden))resetWatchNavigation();
   if(state?.account&&!data.graph)clearDrafts(account.username);
   activeMapId=data.map_id;
   $('maps-button').hidden=false;
@@ -92,6 +93,7 @@ $('choose-map').onclick=async event=>{
 function handleSessionError(error){
   if(error.status===404&&error.code==='map-unavailable'&&activeMapId){
     if($('unavailable-map').open)return true;
+    resetWatchNavigation();
     cancelMapGesture();
     state=graph=null;online=false;
     for(const dialog of document.querySelectorAll('dialog[open]'))dialog.close();
@@ -99,6 +101,7 @@ function handleSessionError(error){
   }
   if(error.status!==401)return false;
   if($('login-dialog').open)return true;
+  resetWatchNavigation();
   storeDrafts();cancelMapGesture();
   state=graph=null;
   online=false;
@@ -152,7 +155,8 @@ async function loadMaps(focusMap=null){
   const data=await api('api/maps',{signal}).catch(error=>{if(isCurrent())throw error;});
   if(!isCurrent())return;
   const {maps,quota}=data;
-  $('quota-usage').textContent=quota?quotaText(quota):'';
+  const free=quota&&webCore('quota',quota);
+  $('quota-usage').textContent=quota?quotaText(quota,free):'';
   $('available-maps').replaceChildren(...maps.map(map=>{
     const row=html('div','access-row');
     const status=map.archived?tr('В архиве'):map.personal?tr('Личная карта'):accessLabel(map.access);
@@ -179,7 +183,7 @@ async function loadMaps(focusMap=null){
       archive.dataset.mapArchive=map.id;
       if(map.archived&&quota){
         const add=quota.archived_targets[map.id];
-        const exceeded=quota.maps>=quota.map_limit||quota.targets+add>quota.target_limit;
+        const exceeded=free.blocked[map.id];
         row.append(html('p','muted',tr("При возврате — ещё одна карта и {0} целей",add)+
           (exceeded?' · '+tr("Превышена квота опроса"):'')));
         archive.disabled=exceeded;
@@ -665,16 +669,16 @@ async function loadGrants(mapId){
   ]).catch(error=>{if(isCurrent())throw error;});
   if(!isCurrent())return;
   const [{grants},directory]=data;
+  const previews=webCore('grants',{grants,members:directory.members,groups:directory.groups,
+    users:directory.users.map(({id,disabled})=>({id,disabled:!!disabled}))});
   const preview=()=>{
     const [kind,ident]=$('grant-principal').value.split(':'),id=Number(ident);
     if(kind!=='user'){notice('grant-preview');return;}
-    const direct=grants.find(g=>g.kind==='user'&&g.principal_id===id);
-    const groups=grants.filter(g=>g.kind==='group'&&directory.members.some(m=>m.group_id===g.principal_id&&m.user_id===id));
-    const inherited=groups.map(g=>directory.groups.find(row=>row.id===g.principal_id)?.name+' · '+accessLabel(g.access));
-    const effective=groups.some(g=>g.access==='edit')?'edit':$('grant-level').value;
-    const disabled=directory.users.find(user=>user.id===id)?.disabled;
+    const {direct,inherited,edit,disabled}=previews[id];
+    const groups=inherited.map(([name,access])=>name+' · '+accessLabel(access));
+    const effective=edit?'edit':$('grant-level').value;
     notice('grant-preview',tr("Прямое право — {0}. Через группы — {1}. После сохранения — {2}.",
-      direct?accessLabel(direct.access):tr("нет"),inherited.join(', ')||tr("нет"),disabled?tr("нет"):accessLabel(effective)));
+      direct?accessLabel(direct):tr("нет"),groups.join(', ')||tr("нет"),disabled?tr("нет"):accessLabel(effective)));
   };
   $('grant-principal').onchange=$('grant-level').onchange=preview;
   if(loadPrincipals){

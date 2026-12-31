@@ -182,11 +182,18 @@ pub fn quota(db: &Connection, owner: i64, graph: Option<&Graph>, id: Option<i64>
     } else {
         before - previous + planned
     };
-    Ok(
-        json!({"maps":count,"map_limit":PERSONAL_MAPS,"targets":before,"target_limit":PERSONAL_TARGETS,
-        "after":after,"archived":archived,"map_targets":planned,
-        "blocked":!archived && after>PERSONAL_TARGETS && (id.is_none() || after>before)}),
-    )
+    let usage = netmap_core::Quota {
+        maps: count,
+        map_limit: PERSONAL_MAPS,
+        targets: before,
+        target_limit: PERSONAL_TARGETS,
+    };
+    let mut result = json!(usage);
+    result["after"] = json!(after);
+    result["archived"] = json!(archived);
+    result["map_targets"] = json!(planned);
+    result["blocked"] = json!(!archived && usage.blocks_targets(after, id.is_some()));
+    Ok(result)
 }
 
 pub fn check_quota(

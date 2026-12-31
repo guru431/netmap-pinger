@@ -1,6 +1,7 @@
-//! One echo per approved address. Manual diagnostics continue to stream the OS utilities.
+//! A single echo to an approved address, shared by collectors and manual diagnostics.
 use crate::monitor::{ProbeSlots, Sample};
 use std::{net::IpAddr, sync::Arc, time::Duration};
+use tokio::process::Child;
 
 fn down() -> Sample {
     Sample::new("down", None, "Нет ответа ICMP")
@@ -8,11 +9,11 @@ fn down() -> Sample {
 
 #[cfg(any(windows, all(test, target_os = "linux")))]
 async fn blocking<T: Send + 'static>(
-    slots: &Arc<ProbeSlots>,
+    slots: &Arc<impl Send + Sync + 'static>,
     operation: impl FnOnce() -> T + Send + 'static,
 ) -> Option<T> {
-    // Skip queued work if its binding was removed. Once IP Helper starts it
-    // owns the buffers and both concurrency slots until the OS call returns.
+    // Skip cancelled work in the queue. Once IP Helper starts, hold the
+    // collector's permits or the diagnostic reservation until it returns.
     let slots = Arc::downgrade(slots);
     tokio::task::spawn_blocking(move || {
         let _slots = slots.upgrade()?;
@@ -24,7 +25,11 @@ async fn blocking<T: Send + 'static>(
 }
 
 #[cfg(windows)]
-async fn native(ip: IpAddr, deadline: Duration, slots: &Arc<ProbeSlots>) -> Option<Sample> {
+async fn native(
+    ip: IpAddr,
+    deadline: Duration,
+    slots: &Arc<impl Send + Sync + 'static>,
+) -> Option<Sample> {
     use ping_rs::{IpStatus, PingError};
     let result = blocking(slots, move || {
         ping_rs::send_ping(&ip, deadline, &[0; 32], None)
@@ -61,7 +66,11 @@ async fn native(ip: IpAddr, deadline: Duration, slots: &Arc<ProbeSlots>) -> Opti
 }
 
 #[cfg(target_os = "linux")]
-async fn native(ip: IpAddr, deadline: Duration, _slots: &Arc<ProbeSlots>) -> Option<Sample> {
+async fn native(
+    ip: IpAddr,
+    deadline: Duration,
+    _slots: &Arc<impl Send + Sync + 'static>,
+) -> Option<Sample> {
     use socket2::{Domain, Protocol, Socket, Type};
     use tokio::{
         net::UdpSocket,
@@ -105,11 +114,20 @@ async fn native(ip: IpAddr, deadline: Duration, _slots: &Arc<ProbeSlots>) -> Opt
 }
 
 pub async fn ping(ip: IpAddr, seconds: f64, slots: Arc<ProbeSlots>) -> Sample {
+    echo(ip, seconds, &slots, &mut None).await
+}
+
+pub(super) async fn echo(
+    ip: IpAddr,
+    seconds: f64,
+    slots: &Arc<impl Send + Sync + 'static>,
+    running: &mut Option<Child>,
+) -> Sample {
     #[cfg(any(windows, target_os = "linux"))]
-    if let Some(sample) = native(ip, Duration::from_secs_f64(seconds), &slots).await {
+    if let Some(sample) = native(ip, Duration::from_secs_f64(seconds), slots).await {
         return sample;
     }
-    crate::diagnostics::ping(ip, seconds).await
+    crate::diagnostics::ping(ip, seconds, running).await
 }
 
 #[cfg(all(test, any(windows, target_os = "linux")))]
@@ -147,7 +165,7 @@ mod tests {
     #[ignore = "requires local ICMP for IPv4 and IPv6"]
     async fn native_loopback() {
         for ip in ["127.0.0.1", "::1"] {
-            let slots = Arc::new((
+            let slots: Arc<ProbeSlots> = Arc::new((
                 Arc::new(Semaphore::new(1)).acquire_owned().await.unwrap(),
                 None,
             ));

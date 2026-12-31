@@ -2,89 +2,7 @@
 
 // Runs inside the page: lays out synthetic maps of very different shapes and reports every broken rule.
 // The rules hold for any map, so the layout is checked on combinations rather than on one network.
-function checkDiagramQuality(runDensePerformance=false) {
-  const random = seed => () => {
-    seed = seed + 0x6D2B79F5 | 0;
-    let t = Math.imul(seed ^ seed >>> 15, 1 | seed);
-    t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
-    return ((t ^ t >>> 14) >>> 0) / 4294967296;
-  };
-  const kinds = ['Router','Switch','Server','WorkStation','Firewall','NAS','Access point','Cloud','Network printer','Camera','Phone','Device'];
-  function map(name, seed, build) {
-    const next = random(seed), nodes = [], edges = [];
-    const node = (site, kind, addresses = 1 + Math.floor(next()*3), label = '') => {
-      const id = `${name}-${nodes.length}`;
-      nodes.push({id, name: label || `${site || 'node'} ${kind} ${nodes.length}`, kind, site, x: Math.floor(next()*900), y: Math.floor(next()*700),
-        addresses: Array.from({length: addresses}, (_, k) => k % 4 === 3 ? `if${k}.${id}.example` : `192.0.2.${(nodes.length*7+k)%250+1}`),
-        address_channels: {}, address_comments: {}, enabled: true, allow_offline: false, notes: ''});
-      return id;
-    };
-    const link = (from, to, label = '') => { if (from !== to) edges.push({id: `${name}-e${edges.length}`, from_id: from, to_id: to, points: [], label, color: '#7894a5'}); };
-    const pick = list => list[Math.floor(next()*list.length)];
-    const lan = (site, count) => {
-      const router = node(site, 'Router', 2), ids = [router];
-      for (let i = 1; i < count; i++) {
-        const id = node(site, i < 3 ? 'Switch' : pick(kinds.slice(2)));
-        link(i < 3 ? router : pick(ids.slice(0, Math.min(ids.length, 3))), id);
-        ids.push(id);
-      }
-      return ids;
-    };
-    build({node, link, pick, lan, next});
-    return {name, nodes, edges};
-  }
-  const families = [
-    map('no-sites', 1, ({node, link, pick, next}) => {
-      const ids = [node('', 'Router')];
-      for (let i = 0; i < 40; i++) { const id = node('', pick(kinds)); link(pick(ids), id); ids.push(id); }
-      for (let i = 0; i < 10; i++) link(pick(ids), pick(ids));
-    }),
-    map('one-big-site', 2, ({lan}) => { lan('Campus', 150); }),
-    map('long-chain', 11, ({node, link}) => {
-      let previous=node('Campus','Router',2);
-      for(let i=0;i<50;i++){
-        const current=node('Campus','Switch',2);
-        link(previous,current);previous=current;
-      }
-    }),
-    map('detached-gateway', 12, ({node, link, lan}) => {
-      lan('Campus',22);
-      link(node('Campus','Switch',2),node('Satellite','Router',2),'WAN');
-    }),
-    map('many-singles', 3, ({node, link, pick, lan}) => {
-      const hub = lan('Core', 10), singles = [];
-      for (let i = 0; i < 30; i++) {
-        const id = node(`VPS${i}`, 'Internet server', 4); singles.push(id);
-        link(id, hub[0], 'OVPN'); link(id, pick(hub), 'WG');
-      }
-      for (let i = 0; i < 30; i++) link(singles[i], singles[(i + 7) % 30], 'mesh');
-    }),
-    map('operator', 4, ({node, link, pick, lan}) => {
-      const sites = [['MSK', 70], ['HNM', 12], ['SK', 10], ['OFFICE', 7], ['SI', 4], ['REMOTE', 2]].map(([site, count]) => lan(site, count));
-      const internet = lan('', 6);
-      for (const ids of sites) link(ids[0], internet[0], 'WAN');
-      link(sites[0][0], sites[1][0], 'WG'); link(sites[0][1], sites[2][0], 'WG');
-      for (let i = 0; i < 14; i++) {
-        const id = node(`VPS${i}`, 'Internet server', 3 + i % 4);
-        for (let k = 0; k < 3; k++) link(id, pick(pick(sites).slice(0, 3)), 'OVPN');
-      }
-    }),
-    map('full-mesh', 5, ({link, lan}) => {
-      const sites = Array.from({length: 8}, (_, i) => lan(`Site ${i}`, 6));
-      for (const ids of sites) { link(ids[3], ids[4]); link(ids[4], ids[5]); link(ids[5], ids[3]); }
-      for (let a = 0; a < 8; a++) for (let b = a + 1; b < 8; b++) link(sites[a][0], sites[b][0], 'VPN');
-    }),
-    map('no-links', 6, ({node, pick}) => {
-      for (let i = 0; i < 60; i++) node(`Site ${i % 5}`, pick(kinds));
-    }),
-    map('long-labels', 7, ({node, link, next}) => {
-      const ids = [];
-      for (let i = 0; i < 24; i++) ids.push(node(`Branch ${i % 3}`, kinds[i % kinds.length], Math.floor(next()*26),
-        `a-device-with-a-really-long-name-${i}.branch.example.org`));
-      for (let i = 1; i < 24; i++) link(ids[i - (i % 3 ? 1 : 3) < 0 ? 0 : i - (i % 3 ? 1 : 3)], ids[i]);
-    }),
-  ];
-
+function checkDiagramQuality({families,mesh,runDensePerformance=false}) {
   window.diagramQualityMaps = families;
   const separate = (a, b) => a[2] <= b[0] || b[2] <= a[0] || a[3] <= b[1] || b[3] <= a[1];
   const crosses = ([x1, y1], [x2, y2], [l, t, r, b]) => {
@@ -94,20 +12,9 @@ function checkDiagramQuality(runDensePerformance=false) {
   };
   const segments = points => points.slice(1).map((point, i) => [points[i], point]);
   const report = [];
-  const fallbackFrom={column:1,row:2},fallbackTo={column:5,row:6};
-  const throughCorridor=[[10,20],[50,20],[50,60]];
-  const shared=routeBetweenSites((from,to,strict)=>strict?null:throughCorridor,fallbackFrom,fallbackTo,10);
-  const direct=routeBetweenSites(()=>null,fallbackFrom,fallbackTo,10);
-  const fallbackProblems=[];
-  if(shared.routing!=='shared'||JSON.stringify(shared.points)!==JSON.stringify(throughCorridor))fallbackProblems.push('shared corridor fallback is incorrect');
-  if(direct.routing!=='direct'||JSON.stringify(direct.points)!=='[[10,20],[50,60]]')fallbackProblems.push('direct fallback is incorrect');
-  report.push({name:'route-fallbacks',problems:fallbackProblems,time:0,used:0});
+  // The shared-corridor and direct fallback paths are exercised in diagram/routing/grid.rs.
   if(runDensePerformance){
-    const denseNodes=Array.from({length:16},(_,i)=>({id:'m'+i,name:'Mesh '+i,kind:'Router',site:'S'+i,
-      x:0,y:0,addresses:['192.0.2.1'],address_channels:{}}));
-    const denseEdges=denseNodes.flatMap((from,i)=>denseNodes.slice(i+1).map(to=>({
-      id:from.id+'-'+to.id,from_id:from.id,to_id:to.id,points:[]
-    })));
+    const {nodes:denseNodes,edges:denseEdges}=mesh;
     layoutDiagram(denseNodes,denseEdges,svg);
     const denseSamples=Array.from({length:3},()=>{const start=performance.now();layoutDiagram(denseNodes,denseEdges,svg);return performance.now()-start;});
     const densityTime=Math.round(denseSamples.sort((a,b)=>a-b)[1]);

@@ -7,7 +7,7 @@ const {readFile}=require('node:fs/promises');
 const path=require('node:path');
 const assert=require('node:assert/strict');
 
-async function liveCheck(chromium){
+async function withFixture(check){
   const root=path.dirname(__dirname);
   const rust=process.env.NETMAP_RUST_BIN||path.join(root,'target','debug',
     process.platform==='win32'?'netmap-pinger.exe':'netmap-pinger');
@@ -17,21 +17,35 @@ async function liveCheck(chromium){
   const exit=once(child,'exit');
   const lines=createInterface({input:child.stdout});
   const label='Rust';
-  const started=performance.now();
   // Use the layout suite's overall budget, keeping the per-action limit below.
   const deadline=setTimeout(()=>{
     console.error(label+' loopback scenario exceeded 120 seconds');
     child.kill();
   },120000);
-  let browser,stopped;
+  let result,stopped;
   try{
     const [line]=await Promise.race([once(lines,'line'),exit.then(()=>{throw Error('Loopback server stopped early');})]);
-    browser=await chromium.launch();
+    result=await check('http://127.0.0.1:'+JSON.parse(line).port+'/');
+  }finally{
+    lines.close();
+    if(child.exitCode===null&&!child.killed)child.stdin.end('\n');
+    try{stopped=await exit;}finally{clearTimeout(deadline);}
+  }
+  // A killed process has a null exit code. Do not mask an earlier Playwright error.
+  assert.equal(stopped[0],0,label+' loopback server stopped with '+(stopped[1]||stopped[0]));
+  return result;
+}
+
+async function checkPage(chromium,url){
+  const browser=await chromium.launch();
+  try{
     const page=await browser.newPage();
     page.setDefaultTimeout(10000);
     const errors=[];
     page.on('pageerror',error=>errors.push(error.message));
-    await page.goto('http://127.0.0.1:'+JSON.parse(line).port+'/');
+    const requests=[];
+    page.on('request',req=>requests.push(new URL(req.url()).pathname));
+    await page.goto(url);
     await page.locator('#login-username').fill('fixture');
     await page.locator('#login-password').fill('synthetic-browser-only');
     await page.locator('#login-form button[type=submit]').click();
@@ -85,23 +99,22 @@ async function liveCheck(chromium){
       await page.waitForFunction(()=>document.querySelector('.editor-address-state').classList.contains('paused'));
       assert.equal(await address.inputValue(),value);
     }
+    assert.ok(requests.includes('/static/netmap.wasm'));
+    assert.ok(!requests.includes('/api/map/addresses'));
     assert.deepEqual(errors,[]);
   }finally{
-    try{
-      await browser?.close();
-    }finally{
-      lines.close();
-      if(child.exitCode===null&&!child.killed)child.stdin.end('\n');
-      try{stopped=await exit;}finally{clearTimeout(deadline);}
-    }
+    await browser.close();
   }
-  // A killed process has a null exit code. Do not mask an earlier Playwright error.
-  assert.equal(stopped[0],0,label+' loopback server stopped with '+(stopped[1]||stopped[0]));
-  console.log('Loopback '+label+' login, Friendly Pinger download, conditional state, NDJSON and address normalization OK ('+
+}
+
+async function liveCheck(chromium){
+  const started=performance.now();
+  await withFixture(url=>checkPage(chromium,url));
+  console.log('Loopback Rust login, Friendly Pinger download, conditional state, NDJSON and address normalization OK ('+
     Math.round(performance.now()-started)+' ms)');
 }
 
-module.exports={liveCheck};
+module.exports={liveCheck,withFixture};
 
 if(require.main===module){
   liveCheck(require(process.argv[2]||'playwright').chromium)

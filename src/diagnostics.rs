@@ -75,16 +75,12 @@ fn decode(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
-fn ping_command(ip: IpAddr, count: &str, secs: f64) -> Command {
+fn ping_command(ip: IpAddr, secs: f64) -> Command {
     let mut cmd = command(if cfg!(windows) { "ping.exe" } else { "ping" });
     if cfg!(windows) {
-        cmd.args(["-n", count, "-w", &(secs * 1000.).ceil().to_string()]);
+        cmd.args(["-n", "1", "-w", &(secs * 1000.).ceil().to_string()]);
     } else {
-        cmd.args(["-n", "-c", count]);
-        if count != "1" {
-            cmd.args(["-i", "1"]);
-        }
-        cmd.args(["-W", &secs.ceil().to_string(), "--"]);
+        cmd.args(["-n", "-c", "1", "-W", &secs.ceil().to_string(), "--"]);
     }
     cmd.arg(ip.to_string());
     cmd
@@ -110,21 +106,37 @@ fn parse_ping(code: Option<i32>, text: &str, secs: f64) -> Sample {
         Sample::new("local_error", None, "Ошибка ping")
     }
 }
-pub async fn ping(ip: IpAddr, secs: f64) -> Sample {
-    match timeout(
-        Duration::from_secs_f64(secs + 1.),
-        ping_command(ip, "1", secs).output(),
-    )
-    .await
+async fn reap(running: &mut Option<Child>) {
+    if let Some(child) = running
+        && child.id().is_some()
     {
-        Ok(Ok(out)) => {
-            let mut text = decode(&out.stdout);
-            if !out.stderr.is_empty() {
-                text.push('\n');
-                text.push_str(&decode(&out.stderr));
-            }
-            parse_ping(out.status.code(), &text, secs)
+        let _ = child.kill().await;
+    }
+}
+
+pub(super) async fn ping(ip: IpAddr, secs: f64, running: &mut Option<Child>) -> Sample {
+    // Keep the child reachable by the caller if a manual check is cancelled.
+    let result = timeout(Duration::from_secs_f64(secs + 1.), async {
+        let child = running.insert(ping_command(ip, secs).spawn()?);
+        let mut stdout = child.stdout.take().unwrap();
+        let mut stderr = child.stderr.take().unwrap();
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let (status, _, _) = tokio::try_join!(
+            child.wait(),
+            stdout.read_to_end(&mut out),
+            stderr.read_to_end(&mut err)
+        )?;
+        let mut text = decode(&out);
+        if !err.is_empty() {
+            text.push('\n');
+            text.push_str(&decode(&err));
         }
+        Ok::<_, io::Error>(parse_ping(status.code(), &text, secs))
+    })
+    .await;
+    reap(running).await;
+    match result {
+        Ok(Ok(sample)) => sample,
         Ok(Err(_)) => Sample::new("local_error", None, "Не удалось запустить ping на сервере"),
         Err(_) => Sample::error("Превышено время проверки ICMP/DNS"),
     }
@@ -167,6 +179,7 @@ fn iperf_settings(options: serde_json::Map<String, Value>) -> Result<Iperf> {
 enum Job {
     #[cfg(feature = "fixtures")]
     Synthetic,
+    Ping(Arc<Reservation>),
     Tcp(Vec<u16>),
     Process(Command),
 }
@@ -197,12 +210,55 @@ async fn output(mut reader: impl tokio::io::AsyncBufRead + Unpin, tx: &Sender) -
     }
     Ok(())
 }
+
+const PING_COUNT: usize = 10;
+
+async fn ping_summary(tx: &Sender, replies: &[f64]) -> io::Result<()> {
+    let count = replies.len();
+    let loss = 100 * (PING_COUNT - count) / PING_COUNT;
+    let mut text = format!("ICMP {count}/{PING_COUNT}  loss={loss}%");
+    if count > 0 {
+        let min = replies.iter().copied().fold(f64::INFINITY, f64::min);
+        let max = replies.iter().copied().fold(0., f64::max);
+        let avg = replies.iter().sum::<f64>() / count as f64;
+        text.push_str(&format!("  RTT min/avg/max={min:.3}/{avg:.3}/{max:.3} ms"));
+    }
+    send(tx, json!({"type":"line","text":text})).await?;
+    send(
+        tx,
+        json!({"type":"done","returncode":i32::from(count == 0)}),
+    )
+    .await
+}
+
 async fn execute(job: Job, tx: &Sender, ip: IpAddr, running: &mut Option<Child>) -> io::Result<()> {
     match job {
         #[cfg(feature = "fixtures")]
         Job::Synthetic => {
             send(tx, json!({"type":"line","text":"synthetic reply"})).await?;
             send(tx, json!({"type":"done","returncode":0})).await
+        }
+        Job::Ping(permit) => {
+            let ip = ip.to_canonical();
+            let mut replies = Vec::with_capacity(PING_COUNT);
+            for seq in 1..=PING_COUNT {
+                let next = tokio::time::Instant::now() + Duration::from_secs(1);
+                let sample = crate::icmp::echo(ip, 1., &permit, running).await;
+                let result = match sample.rtt_ms {
+                    Some(ms) => {
+                        replies.push(ms);
+                        format!("RTT={ms:.3} ms")
+                    }
+                    None if sample.status == "down" => "no reply".into(),
+                    None => return send(tx, json!({"type":"error","text":sample.detail})).await,
+                };
+                let text = format!("{ip}  icmp_seq={seq}  {result}");
+                send(tx, json!({"type":"line","text":text})).await?;
+                if seq < PING_COUNT {
+                    tokio::time::sleep_until(next).await;
+                }
+            }
+            ping_summary(tx, &replies).await
         }
         Job::Tcp(ports) => {
             let mut opened = 0;
@@ -355,7 +411,7 @@ pub async fn diagnostic(app: App, access: Access, body: &[u8]) -> Result<Respons
             Ok((scope, runtime.graph.settings.timeout.min(5.)))
         })
         .await?;
-    let permit = app.diagnostics.reserve(scope.actor(), scope.id == 1)?;
+    let permit = Arc::new(app.diagnostics.reserve(scope.actor(), scope.id == 1)?);
     let ip = resolve(&req.target, secs, app.dns.clone()).await;
     let target = req.target;
     let node = req.node_id;
@@ -380,7 +436,7 @@ pub async fn diagnostic(app: App, access: Access, body: &[u8]) -> Result<Respons
     let job = match req.command.as_str() {
         #[cfg(feature = "fixtures")]
         "ping" if app.fixture => Job::Synthetic,
-        "ping" => Job::Process(ping_command(ip, "10", 1.)),
+        "ping" => Job::Ping(permit.clone()),
         "trace" => {
             let mut cmd = if cfg!(windows) {
                 let mut c = command("tracert.exe");
@@ -475,11 +531,7 @@ pub async fn diagnostic(app: App, access: Access, body: &[u8]) -> Result<Respons
             }
         };
         // Keep the reservation until the child is reaped, including after a disconnect.
-        if let Some(mut child) = running
-            && child.id().is_some()
-        {
-            let _ = child.kill().await;
-        }
+        reap(&mut running).await;
         if let Some(err) = err {
             // A stalled reader may have filled the entire queue. Never let the
             // final error keep a reaped process's reservation indefinitely.
@@ -502,6 +554,69 @@ pub async fn diagnostic(app: App, access: Access, body: &[u8]) -> Result<Respons
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn manual_ping_reports_loss_without_including_it_in_rtt() -> Result<()> {
+        let (tx, mut rx) = mpsc::channel(2);
+        for (replies, summary, code) in [
+            (
+                &[4., 1., 1.][..],
+                "ICMP 3/10  loss=70%  RTT min/avg/max=1.000/2.000/4.000 ms",
+                0,
+            ),
+            (&[][..], "ICMP 0/10  loss=100%", 1),
+        ] {
+            ping_summary(&tx, replies).await?;
+            let line: Value = serde_json::from_str(&rx.try_recv()?)?;
+            let done: Value = serde_json::from_str(&rx.try_recv()?)?;
+            assert_eq!(line, json!({"type":"line","text":summary}));
+            assert_eq!(done, json!({"type":"done","returncode":code}));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "sends ten ICMP echoes to loopback"]
+    async fn manual_ping_stream_does_not_change_map_measurements() -> Result<()> {
+        use crate::{Store, tests::request};
+        use std::path::Path;
+
+        let path = Path::new(":memory:");
+        let app = App::new(Store::open(path)?, path, false, chrono_tz::UTC, None)?;
+        app.core.lock().unwrap().clock = || 1200.;
+        let graph = json!({"nodes":[{"id":"local","name":"Fixture","x":0,"y":0,"addresses":["127.0.0.1"]}]});
+        let saved = request(&app, "PUT", "/api/map", graph, Some(&app.generation)).await;
+        assert_eq!(saved.0, 200);
+        let access = Access {
+            headers: Default::default(),
+            requested: Some(1),
+        };
+        let body = br#"{"node_id":"local","command":"ping","target":"127.0.0.1"}"#;
+        let response = diagnostic(app.clone(), access, body).await?;
+        assert_eq!(response.headers()["content-type"], "application/x-ndjson");
+        let bytes = timeout(
+            Duration::from_secs(25),
+            axum::body::to_bytes(response.into_body(), 8192),
+        )
+        .await??;
+        let events: Vec<Value> = serde_json::Deserializer::from_slice(&bytes)
+            .into_iter()
+            .collect::<Result<_, _>>()?;
+        assert_eq!(events.len(), 13);
+        assert_eq!(events[0]["type"], "start");
+        for (i, event) in events[1..=10].iter().enumerate() {
+            assert_eq!(event["type"], "line");
+            let prefix = format!("127.0.0.1  icmp_seq={}  RTT=", i + 1);
+            assert!(event["text"].as_str().unwrap().starts_with(&prefix));
+        }
+        assert!(events[11]["text"].as_str().unwrap().contains("loss=0%"));
+        assert_eq!(events[12], json!({"type":"done","returncode":0}));
+        let state = request(&app, "GET", "/api/state", Value::Null, None)
+            .await
+            .2;
+        assert_eq!(state["nodes"]["local"]["addresses"][0]["status"], "unknown");
+        Ok(())
+    }
 
     #[cfg(windows)]
     #[test]

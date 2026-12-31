@@ -1,14 +1,19 @@
 # Сервер Netmap Pinger на Rust
 
-Один исполняемый файл обслуживает карту, API, учётные записи, фоновые измерения и Netwatch. Python и Node.js для запуска не нужны. HTML, CSS, JavaScript и значки из [netmap/static](../netmap/static/) встраиваются при сборке.
+Один исполняемый файл обслуживает карту, API, учётные записи, фоновые измерения и Netwatch. Python и Node.js для запуска не нужны. В него входят файлы из [netmap/static](../netmap/static/) и модуль WebAssembly, собранный из [общей библиотеки Rust](../src/web/src/lib.rs).
 
 ## Запуск
 
 Для сборки нужны стабильный Rust с Cargo и компилятор C для SQLite и TLS. Для Linux подойдёт GCC, для Windows — MSVC с Windows SDK. Из корня репозитория выполните
 
 ```text
+rustup target add wasm32-unknown-unknown
 cargo build --release --locked
 ```
+
+Первую команду выполняют один раз для каждого комплекта Rust. При сборке Cargo отдельно компилирует браузерную библиотеку с профилем `browser` по тому же `Cargo.lock`. Готовый модуль хранится в каталоге сборки. Сервер отдаёт его по пути `static/netmap.wasm` с типом `application/wasm`. Браузеру нужна поддержка WebAssembly. Если прокси добавляет собственный CSP, проверьте, что `script-src` разрешает `'self'` и `'wasm-unsafe-eval'`. Разрешать `'unsafe-eval'` для JavaScript не требуется.
+
+В браузере Rust рассчитывает схему и маршруты, проверяет адреса в редакторе, сопоставляет инциденты Watch, готовит данные графиков и локальный экспорт. При смене языка и размера шрифта фактические размеры текста измеряет браузер. Проверки доступа, политик опроса и сохранённых данных остаются на сервере.
 
 Запустите `target/release/netmap-pinger` в Linux или `.\target\release\netmap-pinger.exe` в Windows. Далее в примерах `netmap-pinger` обозначает полный путь к этому файлу. После изменения интерфейса пересоберите сервер.
 
@@ -97,7 +102,7 @@ netmap-pinger comments --map preview.json --network network.yaml --output commen
 
 ## Опрос и уведомления
 
-Для фонового ICMP сервер использует Windows IP Helper или непривилегированные сокеты Linux. При локальной ошибке используется системный ping. В Linux проверьте `net.ipv4.ping_group_range`. DNS использует системный резолвер. Ручная диагностика сохранённых адресов использует `ping`, `traceroute` и `stdbuf` в Linux или `ping.exe` и `tracert.exe` в Windows. Для измерения пропускной способности нужен `iperf3` на обеих сторонах. TCP-порты проверяет сам сервер.
+Для фонового и ручного ICMP сервер использует Windows IP Helper или непривилегированные сокеты Linux. При локальной ошибке используется системный ping. В Linux проверьте `net.ipv4.ping_group_range`. DNS использует системный резолвер. Для трассировки нужны `traceroute` и `stdbuf` в Linux или `tracert.exe` в Windows. Для измерения пропускной способности нужен `iperf3` на обеих сторонах. TCP-порты проверяет сам сервер.
 
 Очередь Netwatch хранится в SQLite. Группировка событий, окна обслуживания, повторные попытки, пропуск письма и проверка SMTP доступны на исходной карте. Задайте `NETMAP_SMTP_*` или файл секрета `smtp_password` по [руководству](guide.ru.md). Внешний SMTP требует STARTTLS или TLS, локальный режим ограничен loopback. Учитываются `NETMAP_TIMEZONE`, `NETMAP_HISTORY_RETENTION_DAYS`, `NETMAP_AUDIT_RETENTION_DAYS` и `NETMAP_METRICS=1`.
 
@@ -180,6 +185,7 @@ sudo ./netmap-pinger release --archive-only --backup-dir /var/backups/netmap-pin
 ```powershell
 .\tools\windows-checks.ps1 -LlvmMinGW
 rustup toolchain install stable-x86_64-pc-windows-gnullvm --profile minimal --component rustfmt,clippy --no-update --no-self-update
+rustup target add wasm32-unknown-unknown
 rustc -vV
 cargo test --locked
 cargo build --locked

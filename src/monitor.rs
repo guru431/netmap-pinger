@@ -247,26 +247,6 @@ async fn probe(
     result
 }
 
-fn status(n: &Node, states: &[&str]) -> &'static str {
-    if !n.enabled {
-        "paused"
-    } else if states.is_empty() {
-        "unmonitored"
-    } else if states.iter().all(|s| *s == "up") {
-        "up"
-    } else if states.contains(&"up") {
-        "partial"
-    } else if states.iter().all(|s| *s == "down") {
-        "down"
-    } else if states.contains(&"stale") {
-        "stale"
-    } else if states.contains(&"error") {
-        "error"
-    } else {
-        "unknown"
-    }
-}
-
 impl Map<'_> {
     fn snapshot(
         self,
@@ -336,7 +316,7 @@ impl Map<'_> {
                 states.push(state);
                 items.push(json!({"target":t,"status":state,"checked_at":sample.map(|s|s.checked_at),"rtt_ms":sample.and_then(|s|s.rtt_ms),"detail":sample.map_or("",|s|s.detail.as_str())}));
             }
-            let state = if paused { "paused" } else { status(n, &states) };
+            let state = netmap_core::status(!paused && n.enabled, &states);
             *counts.entry(state).or_insert(0) += 1;
             nodes[&n.id] = json!({"status":state,"addresses":items});
         }
@@ -670,7 +650,7 @@ impl Runtime {
                     }
                 })
                 .collect();
-            let status = status(n, &states);
+            let status = netmap_core::status(n.enabled, &states);
             map.record((&n.id, &n.name, ""), status, ts, gap, "")?;
             if map.id == 1 && members.watched(n) {
                 let elapsed = m

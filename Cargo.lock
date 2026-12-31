@@ -851,6 +851,8 @@ checksum = "79f7d9f3c5adb32b20c91a75e49ba642d67cf8a0c3df7432e685f2bfefa14b78"
 dependencies = [
  "equivalent",
  "hashbrown 0.17.2",
+ "serde",
+ "serde_core",
 ]
 
 [[package]]
@@ -1013,6 +1015,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "743fb55ba31b18fb1ecef6bdc9aa2743314978ac084044301a7eee33fb99a20d"
 
 [[package]]
+name = "netmap-core"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "idna",
+ "indexmap",
+ "serde",
+ "serde_json",
+ "stringprep",
+ "unicode-case-mapping",
+ "unicode-normalization",
+]
+
+[[package]]
 name = "netmap-pinger"
 version = "0.1.0"
 dependencies = [
@@ -1029,12 +1045,12 @@ dependencies = [
  "getrandom 0.3.4",
  "httparse",
  "httpdate",
- "idna",
  "include_dir",
  "indexmap",
  "ipnet",
  "lettre",
  "listenfd",
+ "netmap-core",
  "ping-rs",
  "regex",
  "ring",
@@ -1049,13 +1065,11 @@ dependencies = [
  "serde_path_to_error",
  "shlex",
  "socket2 0.6.7",
- "stringprep",
  "tempfile",
  "tokio",
  "tower",
  "unicode-case-mapping",
  "unicode-casefold",
- "unicode-normalization",
  "windows-sys 0.61.2",
 ]
 

@@ -10,21 +10,6 @@ const playwrightPath = process.argv[2] || 'playwright';
 const {chromium, firefox, webkit} = require(playwrightPath);
 const {checkDiagramQuality} = require('./diagram-quality.cjs');
 const staticRoot = path.resolve(__dirname, '../netmap/static');
-const fixture = () => ({revision:1,name:'Layout test',source:'',import_notes:[],
-  settings:{interval:15,timeout:1,concurrency:32,netwatch_recipient:'alerts@example.org',netwatch_minutes:10},
-  nodes:[['a',100,100],['b',260,100],['c',550,240],['d',100,400]].map(([id,x,y])=>({
-    id,name:id,kind:{a:'Server',b:'Router',c:'Switch',d:'Firewall'}[id],x,y,addresses:{a:['192.0.2.1','router.example'],b:['192.0.2.2'],c:['192.0.2.3','192.0.2.4'],d:['192.0.2.5']}[id],notes:id==='a'?'Template notes':'',
-    enabled:id!=='a',allow_offline:id==='a',site:id==='a'?'Site B':'',
-    address_comments:id==='a'?{'192.0.2.1':'LAN','router.example':'DNS\nsecondary'}:{},
-    address_channels:id==='a'?{'192.0.2.1':'lan','router.example':'wan'}:{}})),
-  edges:[
-    {id:'internal',from_id:'a',to_id:'b',points:[[98,119],[180,50],[263,121]],label:'',color:'#7894a5'},
-    {id:'external',from_id:'b',to_id:'c',points:[[257,118],[420,120],[552,262]],label:'',color:'#7894a5'},
-    {id:'free',from_id:null,to_id:null,points:[[440,350],[500,400]],label:'',color:'#7894a5'},
-    {id:'partial-from',from_id:'c',to_id:null,points:[[552,262],[578,286],[620,310]],label:'',color:'#7894a5'},
-    {id:'partial-to',from_id:null,to_id:'d',points:[[50,460],[98,421]],label:'',color:'#7894a5'},
-    {id:'new',from_id:'a',to_id:'d',points:[],label:'',color:'#7894a5'}
-  ]});
 
 async function check(browserType, mobile=false) {
   const label=`${browserType.name()} ${mobile?'touch':'desktop'}`;
@@ -54,7 +39,6 @@ async function check(browserType, mobile=false) {
       };
     });
     const errors=[];page.on('pageerror',error=>errors.push(error.message));
-    let stored=fixture(),writes=0,rejectSave=false,diagnosticCalls=0,statisticsQuery;
     const networkTests=[];
     let partialAddress=false,stateUnavailable=false;
     const awaitingProbe=new Set();
@@ -68,11 +52,28 @@ async function check(browserType, mobile=false) {
     const maps=[{id:1,name:'Initial map',personal:false,access:'edit'},{id:2,name:'Shared map',personal:false,access:'edit'}];
     const grants=new Map();
     const policyPreviews=[];
-    const assets=new Map(await Promise.all((await fs.readdir(staticRoot,{recursive:true}))
-      .filter(file=>/\.(?:js|css|html|webmanifest)$/.test(file))
-      .map(async file=>[file.replaceAll(path.sep,'/'),await fs.readFile(path.join(staticRoot,file))])));
-    const translated=runInNewContext(assets.get('en.js').toString()+'\nnetmapEnglish');
-    for(const [name, asset] of assets){
+    // Keep HTML, JS, Wasm, MIME types and CSP from one compiled server.
+    const {assets,layoutData}=await require('./live.browser.cjs').withFixture(async url=>{
+      const cases=await fetch(url+'fixtures/diagrams.json',{signal:AbortSignal.timeout(10000)});
+      assert.ok(cases.ok,'diagram fixtures');
+      const layoutData=await cases.json();
+      const files=(await fs.readdir(staticRoot,{recursive:true}))
+        .filter(file=>/\.(?:js|css|html|webmanifest)$/.test(file));
+      files.push('netmap.wasm');
+      const assets=new Map(await Promise.all(files.map(async file=>{
+        const name=file.replaceAll(path.sep,'/');
+        const response=await fetch(url+(name==='index.html'?'':'static/'+name),{signal:AbortSignal.timeout(10000)});
+        assert.ok(response.ok,name);
+        const contentType=response.headers.get('content-type');
+        const headers={'content-security-policy':response.headers.get('content-security-policy')};
+        return [name,{body:Buffer.from(await response.arrayBuffer()),contentType,headers}];
+      })));
+      return {assets,layoutData};
+    });
+    const fixture=()=>structuredClone(layoutData.base);
+    let stored=fixture(),writes=0,rejectSave=false,diagnosticCalls=0,statisticsQuery;
+    const translated=runInNewContext(assets.get('en.js').body.toString()+'\nnetmapEnglish');
+    for(const [name,{body:asset}] of assets){
       if(!name.endsWith('.js')||name==='en.js')continue;
       for(const match of asset.toString().matchAll(/\btr\(\s*("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')/g)){
         const key=runInNewContext(match[1]);
@@ -169,10 +170,6 @@ async function check(browserType, mobile=false) {
         return route.fulfill({json:{...stored,name:map.name},
           headers:{'Content-Disposition':'attachment; filename="network-map.json"'}});
       }
-      if(name==='/api/map/addresses'){
-        return route.fulfill({json:{rows:route.request().postDataJSON().map(target=>
-          target.includes('/')?{error:'Invalid URL'}:{target:target.toLowerCase()})}});
-      }
       if(name==='/api/map'){
         if(heldSave)await heldSave;
         if(rejectSave){
@@ -267,10 +264,7 @@ async function check(browserType, mobile=false) {
         return route.fulfill({json:{since:0,until:10000,step:300,total,page_size:8,items}});
       }
       const file=name==='/'?'index.html':/^\/static\/(?:[a-z0-9.]+|pwa\/manifest(?:\.en)?\.webmanifest)$/.test(name)?name.slice(8):null;
-      if(file&&assets.has(file))return route.fulfill({body:assets.get(file),
-        headers:name==='/'?{'Content-Security-Policy':"default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'"}:{},
-        contentType:file.endsWith('.js')?'application/javascript':file.endsWith('.css')?'text/css':
-          file.endsWith('.webmanifest')?'application/manifest+json':'text/html'});
+      if(file&&assets.has(file))return route.fulfill(assets.get(file));
       return route.fulfill({status:404,body:'Not found'});
     });
     const reloadMap=async selector=>{
@@ -342,7 +336,7 @@ async function check(browserType, mobile=false) {
     ]);
     const singleMove=await page.evaluate(()=>{
       const before=JSON.stringify(graph),moved=structuredClone(graph);
-      const preview=edgePoints(graph.edges[1],new Map([['c',{dx:15,dy:10}]]));
+      const preview=movingPaths(new Set(['c']),15,10).get('external');
       moveGraphNodes(moved,['c'],15,10);
       return {preview,external:moved.edges[1].points,partial:moved.edges[3].points,unchanged:JSON.stringify(graph)===before};
     });
@@ -504,23 +498,27 @@ async function check(browserType, mobile=false) {
     assert.equal(await watchBox.locator('a').first().getAttribute('href'),fresh.url);
     assert.match(await page.locator('#watch-index-status').textContent(),/Последняя загрузка/);
     await page.locator('#close-details').click();
-    const incidentSources=await page.evaluate(()=>{
-      const row={day:'2026-11-15',url:'/watch/2026-11-15.html#object-0000000000000000',observed_from:0,observed_until:86400};
-      const index=readWatchNavigation({version:2,identities:{},objects:{host:[
-        {...row,source:'zabbix',start:100,end:120},{...row,source:'mikrotik',start:80000,end:80010},
-        {...row,source:'checks',start:85000,end:null}
-      ]}});
-      const old=readWatchNavigation({version:1,identities:{},objects:{host:[{...row,start:0,end:86400,sources:['zabbix']}]}});
-      return [
-        watchLinks(index,'host',{since:110,until:115}).map(issue=>issue.sources),
-        watchLinks(index,'host',{since:300,until:400}).map(issue=>issue.sources),
-        watchLinks(index,'host',{since:85010,until:85020}).map(issue=>issue.sources),
-        watchLinks(index,'host',{since:86410,until:86420}).map(issue=>issue.sources),
-        watchLinks(old,'host',{since:110,until:115}).map(issue=>issue.sources),
-        watchLinks(old,'host',null).map(issue=>issue.sources)
-      ];
+    const row={day:'2026-11-15',url:valid[0].url,observed_from:0,observed_until:86400};
+    availableWatch={version:2,identities:{'192.0.2.1':['host']},objects:{host:[
+      {...row,source:'zabbix',start:100,end:120},{...row,source:'mikrotik',start:80000,end:80010},
+      {...row,source:'checks',start:85000,end:null}
+    ]}};
+    const incidentSources=await page.evaluate(async()=>{
+      const sources=window=>webCore('watch-links',{addresses:['192.0.2.1'],window}).rows.map(issue=>issue.sources);
+      const old=[sources({since:110,until:115}),sources(null).slice(0,1)];
+      watchRetryAt=0;await loadWatchNavigation();
+      return [...old,sources({since:110,until:115}),sources({since:300,until:400}),
+        sources({since:85010,until:85020}),sources({since:86410,until:86420})];
     });
-    assert.deepEqual(incidentSources,[[['zabbix']],[],[['checks']],[],[],[['zabbix']]]);
+    assert.deepEqual(incidentSources,[[],[['check']],[['zabbix']],[],[['checks']],[]]);
+    availableWatch.objects.host[0].end=99;
+    await page.evaluate(async()=>{watchRetryAt=0;await loadWatchNavigation();});
+    assert.match(await page.locator('#watch-index-status').textContent(),/Последняя загрузка/);
+    assert.deepEqual(await page.evaluate(()=>webCore('watch-links',{addresses:['192.0.2.1']}).rows[0].sources),
+      ['checks','mikrotik','zabbix']);
+    await page.evaluate(()=>resetWatchNavigation());
+    await assert.rejects(page.evaluate(()=>webCore('watch-links',{addresses:['192.0.2.1']})),/Invalid input for watch-links/);
+    availableWatch=null;
     const historyBounds=await page.evaluate(()=>{
       historyItems=[{id:1,node_name:'a',target:'192.0.2.1',status:'down',started_at:100,ended_at:145,
         duration:45,display_start:112,display_end:120,display_duration:8},
@@ -1022,27 +1020,7 @@ async function check(browserType, mobile=false) {
     assert.deepEqual(errors,[]);
 
     // Several sites, stacked imported coordinates, long names and up to ten addresses per device.
-    const dense = fixture();
-    dense.revision = stored.revision+1;
-    dense.nodes = []; dense.edges = [];
-    const kinds = ['Router','Switch','Server','WorkStation','Firewall','NAS','Access point','Cloud','Network printer','Camera','Phone','Device'];
-    for (const [site,count] of [['North',1],['East',3],['South',8],['West',14],['Core',40],['',6]]) {
-      for (let i=0; i<count; i++) {
-        const n=dense.nodes.length, id=`n${n}`, kind=kinds[n%kinds.length];
-        const addresses=Array.from({length:n%11},(_,k)=>k%3===2?`interface-${k}.device-${n}.long-site-name.example`:`192.0.2.${(n*11+k)%250+1}`);
-        dense.nodes.push({id,name:`${site||'Unlabeled'} ${kind} ${i+1}`,kind,site,addresses,notes:'',enabled:true,allow_offline:false,
-          x:n%2?200:100+(n%7)*40,y:n%2?170:100+Math.floor(n/7)*35,address_comments:{},
-          address_channels:Object.fromEntries(addresses.slice(0,2).map((target,k)=>[target,k?'wan':'lan']))});
-      }
-    }
-    const firstOf = {};
-    dense.nodes.forEach((node,index)=>{
-      const previous=dense.nodes[index-1];
-      if (previous?.site===node.site) dense.edges.push({id:`e${index}`,from_id:previous.id,to_id:node.id,points:[],label:'',color:'#7894a5'});
-      firstOf[node.site] ??= node.id;
-    });
-    for (const site of Object.keys(firstOf)) if (site!=='Core') dense.edges.push({id:`up-${site}`,from_id:firstOf[site],to_id:firstOf.Core,points:[],label:'uplink',color:'#3b82f6'});
-    dense.edges.push({id:'loose',from_id:firstOf.North,to_id:null,points:[[100,100],[140,140]],label:'',color:'#7894a5'});
+    const dense={...layoutData.dense,revision:stored.revision+1};
     stored = dense;
     const firstLoad=await reloadMap('.diagram .map-node');
     const separate=(a,b)=>a[2]<=b[0]||b[2]<=a[0]||a[3]<=b[1]||b[3]<=a[1];
@@ -1067,17 +1045,16 @@ async function check(browserType, mobile=false) {
     const secondLoad=await reloadMap('.diagram .map-node');
     console.log(`  dense map reloads: ${firstLoad} ms, ${secondLoad} ms`);
     assert.deepEqual(await diagramBoxes(),placed);
-    const layoutTime=await page.evaluate(()=>{
-      const nodes=Array.from({length:500},(_,i)=>({id:`p${i}`,name:`Perf node ${i}`,kind:'Server',site:`Site ${i%8}`,
-        x:(i%25)*40,y:Math.floor(i/25)*40,addresses:['192.0.2.1','192.0.2.2'],address_channels:{}}));
-      const edges=nodes.slice(1).map((node,i)=>({id:`pe${i}`,from_id:nodes[i].id,to_id:node.id,points:[]}));
+    const layoutTime=await page.evaluate(({nodes,edges})=>{
       layoutDiagram(nodes,edges,svg);
       const samples=Array.from({length:3},()=>{const start=performance.now();layoutDiagram(nodes,edges,svg);return performance.now()-start;});
       return samples.sort((a,b)=>a-b)[1];
-    });
+    },layoutData.performance);
     console.log(`  diagram layout of 500 nodes: ${Math.round(layoutTime)} ms`);
     if(process.env.NETMAP_CHECK_PERF==='1')assert.ok(layoutTime<500,`diagram layout took ${layoutTime} ms`);
-    for (const {name,problems,time,used} of await page.evaluate(checkDiagramQuality,process.env.NETMAP_CHECK_PERF==='1'&&browserType.name()==='chromium'&&!mobile)) {
+    const runDensePerformance=process.env.NETMAP_CHECK_PERF==='1'&&browserType.name()==='chromium'&&!mobile;
+    const cases={families:layoutData.families,mesh:layoutData.mesh,runDensePerformance};
+    for (const {name,problems,time,used} of await page.evaluate(checkDiagramQuality,cases)) {
       if(['many-singles','dense-inter-site-performance'].includes(name))console.log(`  ${name} layout: ${time} ms`);
       assert.deepEqual(problems,[],`diagram rules broken on the "${name}" map (${time} ms, ${used}% filled)`);
     }

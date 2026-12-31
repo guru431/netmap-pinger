@@ -62,11 +62,25 @@ async fn conditional_requests_keep_asset_headers_and_never_hide_the_entry_page()
     assert_eq!(icon.status(), StatusCode::OK);
     assert_eq!(icon.headers()[header::CONTENT_TYPE], "image/png");
     assert_ne!(icon.headers()[header::ETAG], tag);
+    let wasm = app
+        .clone()
+        .oneshot(get("/static/netmap.wasm").body(Body::empty())?)
+        .await?;
+    assert_eq!(wasm.headers()[header::CONTENT_TYPE], "application/wasm");
+    assert_ne!(wasm.headers()[header::ETAG], tag);
+    assert!(
+        to_bytes(wasm.into_body(), usize::MAX)
+            .await?
+            .starts_with(b"\0asm")
+    );
     let root = get("/")
         .header(header::IF_NONE_MATCH, "*")
         .body(Body::empty())?;
     let index = app.oneshot(root).await?;
     assert_eq!(index.status(), StatusCode::OK);
+    let policy = index.headers()["content-security-policy"].to_str()?;
+    assert!(policy.contains("'wasm-unsafe-eval'"));
+    assert!(!policy.contains("'unsafe-eval'"));
     assert_eq!(index.headers()[header::CACHE_CONTROL], "no-store");
     assert_eq!(
         to_bytes(index.into_body(), usize::MAX).await?.as_ref(),

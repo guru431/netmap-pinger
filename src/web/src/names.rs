@@ -1,4 +1,4 @@
-//! DNS names are SQLite keys. Python's IDNA 2003 codec works label by label,
+//! DNS names are database keys. Python's IDNA 2003 codec works label by label,
 //! accepts unassigned code points for lookups and leaves ASCII labels alone.
 use idna::punycode;
 use stringprep::tables as t;

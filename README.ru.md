@@ -79,11 +79,12 @@ Netmap Pinger работает на вашем сервере и продолж�
 
 ## Начало работы
 
-Скачайте исполняемый файл для Linux из [выпусков](https://github.com/guru431/netmap-pinger/releases) или соберите его стабильным Rust, Cargo и компилятором C. Веб-интерфейс встроен в исполняемый файл.
+Скачайте исполняемый файл для Linux из [выпусков](https://github.com/guru431/netmap-pinger/releases) или соберите его стабильным Rust, Cargo и компилятором C. Веб-интерфейс встроен в исполняемый файл. Браузеру нужна поддержка WebAssembly. При сборке из исходников один раз установите цель WebAssembly для выбранного комплекта Rust.
 
 **Linux**
 
 ```sh
+rustup target add wasm32-unknown-unknown
 cargo build --release --locked
 ./target/release/netmap-pinger --port 55474
 ```
@@ -91,11 +92,12 @@ cargo build --release --locked
 **Windows · PowerShell**
 
 ```powershell
+rustup target add wasm32-unknown-unknown
 cargo build --release --locked
 .\target\release\netmap-pinger.exe --port 55474
 ```
 
-Для диагностики в Linux установите `iputils-ping`, `traceroute` и `coreutils`. Windows использует системные утилиты. Для тестов скорости установите `iperf3` на обеих сторонах.
+Сборщик и ручной ping используют сокеты ICMP в Linux или IP Helper в Windows. Для резервного запуска оставьте `iputils-ping` в Linux или `ping.exe` в Windows. Для трассировки нужны `traceroute` и `coreutils` в Linux или `tracert.exe` в Windows. Для тестов скорости установите `iperf3` на обеих сторонах.
 
 1. Откройте [http://127.0.0.1:55474/](http://127.0.0.1:55474/). Если порт занят, укажите `--port 0` и перейдите по адресу, который напечатает сервер.
 2. На пустой карте нажмите **Добавить узел**. Назовите его «Локальный сервер», укажите `127.0.0.1` и сохраните. Так вы проверите компьютер, на котором запущен Netmap Pinger.

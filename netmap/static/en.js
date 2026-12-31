@@ -1,6 +1,7 @@
 'use strict';
 
 const netmapEnglish = {
+  "Не удалось загрузить WebAssembly. Проверьте соединение и настройки браузера.": "Could not load WebAssembly. Check your connection and browser settings.",
   "Порт iperf3": "iperf3 port",
   "TCP-порты": "TCP ports",
   "TCP-порты через запятую": "TCP ports, separated by commas",
@@ -122,7 +123,7 @@ const netmapEnglish = {
   "Раунд № {0} завершён в {1} МСК": "Round #{0} completed at {1} MSK",
   "Выполняется раунд № {0}": "Round #{0} in progress",
   "Запрошен раунд № {0}": "Round #{0} requested",
-  "Проверка адресов…": "Checking addresses…",
+  "Проверьте не больше 5000 адресов за один раз": "Check up to 5,000 addresses at a time",
   "Повтор адреса": "Duplicate address",
   "Добавить проверенные адреса ({0})": "Add valid addresses ({0})",
   "Сейчас {0}, в последнем опросе {1} в {2} МСК": "Now {0}, last poll {1} at {2} MSK",

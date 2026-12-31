@@ -37,19 +37,33 @@ fn http_date(time: SystemTime) -> Option<HttpDate> {
 static STATIC: Dir<'_> = include_dir!("$CARGO_MANIFEST_DIR/netmap/static");
 static ASSETS: LazyLock<HashMap<&'static Path, Asset>> = LazyLock::new(|| {
     let mut files = HashMap::new();
+    let mut add = |name, data: &'static [u8], modified| {
+        let hash = URL_SAFE_NO_PAD.encode(digest(&SHA256, data).as_ref());
+        files.insert(
+            name,
+            Asset {
+                data,
+                etag: format!(r#""{hash}""#),
+                modified,
+            },
+        );
+    };
+    add(
+        Path::new("netmap.wasm"),
+        include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/wasm32-unknown-unknown/browser/netmap_core.wasm"
+        )),
+        None,
+    );
     let mut pending = vec![&STATIC];
     while let Some(dir) = pending.pop() {
         pending.extend(dir.dirs());
         for file in dir.files() {
-            let data = file.contents();
-            let hash = URL_SAFE_NO_PAD.encode(digest(&SHA256, data).as_ref());
-            files.insert(
+            add(
                 file.path(),
-                Asset {
-                    data,
-                    etag: format!(r#""{hash}""#),
-                    modified: file.metadata().and_then(|m| http_date(m.modified())),
-                },
+                file.contents(),
+                file.metadata().and_then(|m| http_date(m.modified())),
             );
         }
     }
@@ -95,6 +109,7 @@ pub(super) fn asset(path: &str, method: &Method, headers: &HeaderMap) -> Result<
     let mime = match name.rsplit('.').next() {
         Some("html") => "text/html; charset=utf-8",
         Some("js") => "text/javascript; charset=utf-8",
+        Some("wasm") => "application/wasm",
         Some("css") => "text/css; charset=utf-8",
         Some("png") => "image/png",
         Some("webmanifest") => "application/manifest+json",

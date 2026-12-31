@@ -79,11 +79,12 @@ Click any image to open it at full size. The [gallery](docs/screenshots/README.m
 
 ## Getting started
 
-Download the Linux executable from [Releases](https://github.com/guru431/netmap-pinger/releases), or build from source with stable Rust, Cargo and a C compiler. The executable includes the web UI.
+Download the Linux executable from [Releases](https://github.com/guru431/netmap-pinger/releases), or build from source with stable Rust, Cargo and a C compiler. The executable includes the web UI. The browser needs WebAssembly. Install the Rust WebAssembly target once per build toolchain.
 
 **Linux**
 
 ```sh
+rustup target add wasm32-unknown-unknown
 cargo build --release --locked
 ./target/release/netmap-pinger --port 55474
 ```
@@ -91,11 +92,12 @@ cargo build --release --locked
 **Windows · PowerShell**
 
 ```powershell
+rustup target add wasm32-unknown-unknown
 cargo build --release --locked
 .\target\release\netmap-pinger.exe --port 55474
 ```
 
-Linux uses `iputils-ping`, `traceroute` and `coreutils` for diagnostics. Windows uses the system utilities. Install `iperf3` on both ends for throughput tests.
+The collector and manual ping use Linux ICMP sockets or Windows IP Helper. Keep `iputils-ping` on Linux or `ping.exe` on Windows for fallback. Tracing uses `traceroute` and `coreutils` on Linux or `tracert.exe` on Windows. Install `iperf3` on both ends for throughput tests.
 
 1. Open [http://127.0.0.1:55474/](http://127.0.0.1:55474/) and choose **Настройки → Оформление → English**. If the port is busy, use `--port 0` and open the URL printed by the server.
 2. On the empty map, choose **Add a node**. Name it `Local server`, enter `127.0.0.1` and save. This checks the machine running Netmap Pinger.

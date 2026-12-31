@@ -117,27 +117,22 @@ function drawHistoryTimeline(){
   const ticks=$('history-ticks');ticks.replaceChildren();
   notice('timeline-status');
   timeline.toggleAttribute('hidden',!oneEntity||!historyWindow);timeline.replaceChildren();if(timeline.hasAttribute('hidden'))return;
-  const [start,until]=historyWindow,end=Math.min(until,historyDisplay?.server_time??until);
-  if(end<=start){timeline.setAttribute('hidden','');return;}
-  const items=historyDisplay?.timeline??historyItems.map(item=>[
-    Math.max(start,item.display_start??item.started_at),Math.min(end,item.display_end??item.ended_at??end),
-    item.status,item.id]);
-  for(const ts of [start,(start+end)/2,end])ticks.append(html('span','',historyTime(ts)));
-  const priority={up:0,paused:1,unmonitored:1,unknown:1,gap:2,stale:3,partial:4,error:5,down:6};
-  function bounds(left,right){
-    const width=Math.min(1000,Math.max(1,1000*(right-left)/(end-start)));
-    return {width,x:Math.max(0,Math.min(1000-width,1000*(left-start)/(end-start)))};
-  }
-  for(const [left,right,status,id] of [...items].reverse().sort((a,b)=>(priority[a[2]]??1)-(priority[b[2]]??1))){
-    if(!Number.isFinite(left)||!Number.isFinite(right)||right<left)continue;
-    const rect=elem('rect',{...bounds(left,right),y:0,height:42,fill:colors[status]||colors.unknown,tabindex:0,role:'button','aria-label':`${labels[status]}, ${historyTime(left)}`});
+  const [since,until]=historyWindow;
+  const intervals=historyDisplay?.timeline??historyItems.map(item=>[
+    item.display_start??item.started_at,item.display_end??item.ended_at,item.status,item.id]);
+  const [times,events,spans,coverage]=webCore('report-history',{since,until,server_time:historyDisplay?.server_time,
+    intervals,work:historyDisplay?.work_spans||[],summary:historyDisplay?.summary});
+  drawHistoryCoverage(coverage);
+  if(!times.length){timeline.setAttribute('hidden','');return;}
+  for(const ts of times)ticks.append(html('span','',historyTime(ts)));
+  for(const [left,right,status,id,x,width] of events){
+    const rect=elem('rect',{x,width,y:0,height:42,fill:colors[status]||colors.unknown,tabindex:0,role:'button','aria-label':`${labels[status]}, ${historyTime(left)}`});
     rect.append(elem('title',{},tr("{0}\n{1} — {2}\nВ выбранном окне: {3}", labels[status], historyTime(left), historyTime(right), historyDuration(right-left))));
     const focus=()=>{const row=$(`history-event-${id}`);notice('timeline-status',row?'':tr("Событие скрыто фильтром или находится на другой странице."));row?.scrollIntoView({block:'nearest'});row?.focus({preventScroll:true});};
     rect.addEventListener('click',focus);rect.addEventListener('keydown',e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();focus();}});timeline.append(rect);
   }
-  for(const [left,right] of historyDisplay?.work_spans||[]){
-    if(left>=right)continue;
-    const rect=elem('rect',{...bounds(left,right),y:34,height:8,fill:'var(--focus)',role:'note',
+  for(const [left,right,x,width] of spans){
+    const rect=elem('rect',{x,width,y:34,height:8,fill:'var(--focus)',role:'note',
       'aria-label':tr("Плановые работы")});
     rect.append(elem('title',{},historyTime(left)+' → '+historyTime(right)));timeline.append(rect);
   }
@@ -181,7 +176,7 @@ async function loadHistory(more=false){
       $('history-share').hidden=false;
       $('history-sites').hidden=false;
     }
-    if(!more){historyDisplay=data;drawHistoryCoverage(data.summary);}
+    if(!more)historyDisplay=data;
     historyItems=more?[...historyItems,...data.items]:data.items;historyCursor=data.next_cursor;
     historyWindow=[Number(query.get('since')),Number(query.get('until'))];
     $('history-summary').textContent=data.recorded_since===null?tr("История начнётся после первой проверки новым сборщиком."):tr("История ведётся с {0} МСК · показано событий: {1}{2}", historyTime(data.recorded_since), historyItems.length, historyCursor?tr(" · есть ещё"):'');
@@ -199,15 +194,12 @@ function drawHistoryCoverage(summary){
   const box=$('history-coverage');
   if(!summary)return;
   if(!summary.duration){box.textContent=tr("Этот период ещё не наступил");return;}
-  const percent=new Intl.NumberFormat(uiLocale,{style:'percent',maximumFractionDigits:1}).format(summary.observed/summary.duration);
+  const percent=new Intl.NumberFormat(uiLocale,{style:'percent',maximumFractionDigits:1}).format(summary.ratio);
   const title=html('strong','',tr("Наблюдалось {0} из {1} ({2})",historyDuration(summary.observed),historyDuration(summary.duration),percent));
-  const parts=['up','down','partial','error','paused','gap','unknown','unmonitored','stale'].filter(state=>summary.states[state])
-    .map(state=>labels[state]+' · '+historyDuration(summary.states[state]));
-  const covered=Object.values(summary.states).reduce((sum,time)=>sum+time,0);
-  if(covered<summary.duration)parts.push(tr("Вне интервалов наблюдения — {0}",historyDuration(summary.duration-covered)));
+  const parts=summary.states.map(([state,time])=>labels[state]+' · '+historyDuration(time));
+  if(summary.outside)parts.push(tr("Вне интервалов наблюдения — {0}",historyDuration(summary.outside)));
   if(summary.maintenance){
-    const during=Object.entries(summary.states_during_maintenance).filter(([,time])=>time>0)
-      .map(([state,time])=>labels[state]+' '+historyDuration(time));
+    const during=summary.during.map(([state,time])=>labels[state]+' '+historyDuration(time));
     parts.push(tr("Плановые работы — {0}",historyDuration(summary.maintenance))+(during.length?' ('+during.join(', ')+')':''));
   }
   box.replaceChildren(title,html('p','muted',parts.join(' · ')));
@@ -302,32 +294,29 @@ let sharedLinkOpened=false;
 function openSharedLink(){
   if(sharedLinkOpened||!graph)return;
   sharedLinkOpened=true;
-  const query=new URLSearchParams(location.search),node=query.get('node_id')||'';
-  if(node&&!/^[a-zA-Z0-9_-]{1,100}$/.test(node))return;
-  const viewMode=query.get('view'),site=query.get('site');
-  if(viewMode==='diagram'||viewMode==='classic'){
-    switchMapView(viewMode==='diagram');
-    if(diagramView&&site!==null&&site.length<=100){
+  if(!location.search)return;
+  const query=new URLSearchParams(location.search);
+  const time=key=>query.get(key)?.trim()?Number(query.get(key)):null;
+  const link=webCore('report-link',{
+    node:query.get('node_id')||'',view:query.get('view'),site:query.get('site'),history:query.get('history')==='1',
+    since:time('since'),until:time('until'),nodes:query.getAll('node_ids'),level:query.get('level'),
+    status:query.get('status'),target:query.get('target'),problems:query.get('problems')==='true',
+    server_time:state.server_time,history_since:state.history_since
+  });
+  if(!link)return;
+  const {node,view:mode,site}=link;
+  if(mode){
+    switchMapView(mode==='diagram');
+    if(diagramView&&site!==null){
       const group=diagramSites.find(group=>group.name===site);
       if(group)focusDiagramSite(group);
     }
   }
-  if(query.get('history')==='1'){
-    if(!query.get('since')?.trim()||!query.get('until')?.trim())return;
-    const since=Number(query.get('since')),until=Number(query.get('until'));
-    if(!Number.isFinite(since)||!Number.isFinite(until)||since>=until||Math.max(Math.abs(since),Math.abs(until))>8.63e12)return;
-    const level=query.get('level')==='node'?'node':'address';
-    const status=['down','error','gap'].includes(query.get('status'))?query.get('status'):null;
-    const nodes=[...new Set(query.getAll('node_ids'))];
-    if(nodes.length>200||nodes.some(id=>!/^[-a-zA-Z0-9_]{1,100}$/.test(id)))return;
-    openHistory(node,level==='address'?query.get('target'):null,{since,until,level,status,nodes,problems:query.get('problems')==='true'});
-  }else if(node){
+  if(link.history)openHistory(node,link.target,link.history);
+  else if(link.fallback){
     const found=graph.nodes.find(item=>item.id===node);
     if(found){selectNode(node);focusMapNodes([found]);if(mobileLayout.matches){detailsOpen=true;drawDetails();}}
-    else{
-      const until=Math.ceil(state.server_time)+1,since=Math.min(until-86400,state.history_since??Infinity);
-      openHistory(node,null,{since,until,level:'node'});
-    }
+    else openHistory(node,null,link.fallback);
   }
 }
 
@@ -429,7 +418,7 @@ async function loadMaintenance(refreshCoverage=false,savedId=null){
     if(!isCurrent())return;
     workItems=items;workGeneration=generation;workHint();
     form.hidden=!canEditMap();
-    if(coverage){historyDisplay=coverage;drawHistoryCoverage(coverage.summary);drawHistoryTimeline();}
+    if(coverage){historyDisplay=coverage;drawHistoryTimeline();}
     const future=$('maintenance-upcoming'),list=$('maintenance-items');
     future.replaceChildren();list.replaceChildren();
     for(const window of items){

@@ -115,13 +115,13 @@ function mayDiscard(dialog){
 function rebaseForm(dialog,current,fields,errorId){
   if(Number(dialog.dataset.revision)===graph.revision&&Number(dialog.dataset.generation)===topologyEpoch)return true;
   const changed=[];
-  for(const [id,value] of Object.entries(current)){
-    const input=$(id),base=fields[id],local=input.value,remote=String(value??'');
-    if(remote===base)continue;
-    if(local===base)input.value=remote;
-    else if(local!==remote){
+  const values=Object.entries(current).map(([id,value])=>[id,fields[id],$(id).value,String(value??'')]);
+  for(const [id,remote,conflict] of webCore('rebase',values)){
+    const input=$(id);
+    if(!conflict)input.value=remote;
+    else{
       const label=value=>input.tagName==='SELECT'&&nodesById.has(value)?nodeChoice(nodesById.get(value)):value;
-      changed.push(tr("На карте «{0}», в форме «{1}»",label(remote),label(local)));
+      changed.push(tr("На карте «{0}», в форме «{1}»",label(remote),label(input.value)));
     }
     fields[id]=remote;
   }
@@ -188,26 +188,12 @@ function formSubmission(dialog, form, errorId) {
     isCurrent:()=>dialog.open&&dialog.dataset.instance===instance};
 }
 
-function reconcileSavedStatus(previous, saved) {
+function reconcileSavedStatus(previous,saved){
   if(!state)return;
-  const before=new Map(previous.nodes.map(node=>[node.id,node]));
-  const updated=Object.create(null);
-  for(const node of saved.nodes){
-    const old=before.get(node.id), sample=own(state?.nodes,node.id);
-    const paused=!node.enabled||!!state.monitoring_paused;
-    if(sample&&old?.enabled===node.enabled&&JSON.stringify(old.addresses)===JSON.stringify(node.addresses)&&
-        old.allow_offline===node.allow_offline&&old.netwatch===node.netwatch){
-      updated[node.id]=sample;continue;
-    }
-    const checks=new Map((old?.enabled&&sample?.addresses||[]).map(row=>[row.target,row]));
-    const addresses=node.addresses.map(target=>paused?{target,status:'paused'}:checks.get(target)||{target,status:'unknown'});
-    const values=addresses.map(row=>row.status);
-    const status=paused?'paused':!values.length?'unmonitored':values.every(value=>value==='up')?'up':
-      values.includes('up')?'partial':values.every(value=>value==='down')?'down':
-      values.includes('stale')?'stale':values.includes('error')?'error':'unknown';
-    updated[node.id]={status,addresses};
-  }
-  state.nodes=updated;
+  const bindings=map=>map.nodes.map(({id,enabled,addresses,allow_offline,netwatch})=>
+    ({id,enabled,addresses,allow_offline,netwatch}));
+  state.nodes=webCore('reconcile',{previous:bindings(previous),saved:bindings(saved),
+    samples:state.nodes||{},paused:!!state.monitoring_paused});
 }
 
 async function change(mutator, revision = graph?.revision, importedBody = null, {errorId, onConflict, isCurrent = () => true, generation = topologyEpoch, form, undoable=false} = {}) {
@@ -243,7 +229,7 @@ async function change(mutator, revision = graph?.revision, importedBody = null, 
     reconcileSavedStatus(graph,saved);
     graph = saved; if (state) state.graph = saved;
     refreshAfterWrite=true;
-    drawGraph(); updateState(); toast(tr("Карта сохранена")); return true;
+    drawGraph(); toast(tr("Карта сохранена")); return true;
   } catch (error) {
     if(error.code==='revision-conflict'&&onConflict){saving=false;if(isCurrent())await onConflict();}
     else {
@@ -267,22 +253,21 @@ $('undo-map').onclick=async()=>{
   const conflict=()=>toast(tr("Карта изменилась. Отмена затронула бы чужие правки."));
   await change(g=>{g.nodes=nodes;g.edges=edges;},revision,null,{generation,onConflict:conflict});
 };
+let nodeIndex={},nodeSummary={nodes:{}};
 function rawStatusFor(id) {
-  const value = own(state?.nodes,id)?.status || 'unknown';
-  return !online && ['up','partial','down'].includes(value) ? 'stale' : value;
+  return own(nodeSummary.nodes,id)?.raw||'unknown';
 }
 function displayStatus(node,status) {
   return node?.allow_offline&&status!=='up'?'optional':status;
 }
 function statusFor(id) {
-  return displayStatus(nodesById.get(id),rawStatusFor(id));
+  return own(nodeSummary.nodes,id)?.visual||'unknown';
 }
 function nodeStatusLabel(node) {
   return labels[rawStatusFor(node.id)]+(node.allow_offline?tr(" · недоступность допускается"):'');
 }
 function nodeChoice(node){
-  if(!graph.nodes.some(other=>other!==node&&other.name===node.name))return node.name;
-  return [node.name,node.site,node.addresses[0],node.id].filter(Boolean).join(' · ');
+  return own(nodeIndex,node.id)?.choice||node.name;
 }
 function addressText(target){
   const decoded=own(state?.idna,target);
@@ -291,30 +276,10 @@ function addressText(target){
 function excludesOptional(status){
   return status==='partial'||status==='down';
 }
-function summaryStatus(node){
-  const status=rawStatusFor(node.id);
-  return excludesOptional(status)?displayStatus(node,status):status;
-}
 function filteredNodes() {
-  const query = $('search').value.trim().toLowerCase(), filter = $('filter').value;
-  return (graph?.nodes || []).filter(n => {
-    if(query&&![n.name, n.kind, n.notes, n.site, ...n.addresses.map(addressText), ...Object.values(n.address_comments||{})].join(' ').toLowerCase().includes(query))return false;
-    if(filter==='all')return true;
-    if(filter==='optional')return n.allow_offline;
-    if(filter==='problem')return !n.allow_offline&&['down','partial','error','stale'].includes(rawStatusFor(n.id));
-    if(filter.endsWith('-all'))return filter===rawStatusFor(n.id)+'-all';
-    return summaryStatus(n)===filter;
-  });
-}
-function iconFor(kind) {
-  const k = kind.toLowerCase();
-  if (/print/.test(k)) return 'printer';
-  if (/camera/.test(k)) return 'camera';
-  if (/phone|pda/.test(k)) return 'phone';
-  if (/router|switch|hub|modem|bridge|multiplex/.test(k)) return 'router';
-  if (/internet|city|town|satellite|network$/.test(k)) return 'globe';
-  if (/server|mainframe/.test(k)) return 'server';
-  return 'computer';
+  const query=$('search').value.trim().toLowerCase(),filter=$('filter').value;
+  return (graph?.nodes||[]).filter(({id})=>
+    (!query||nodeIndex[id].text.includes(query))&&(filter==='all'||nodeSummary.nodes[id].filters.includes(filter)));
 }
 function viewChanged() {
   $('diagram-export').hidden=!diagramView||!graph?.nodes.length;
@@ -334,10 +299,8 @@ function fullMapViewport() {
   }
   const layers=['node-layer','edge-layer'].filter(id=>$(id).childElementCount).map(id=>$(id).getBBox());
   if(!layers.length)return;
-  const left=Math.min(...layers.map(box=>box.x)),right=Math.max(...layers.map(box=>box.x+box.width));
-  const top=Math.min(...layers.map(box=>box.y)),bottom=Math.max(...layers.map(box=>box.y+box.height));
-  const w=Math.max(200,right-left+48),h=Math.max(150,bottom-top+48);
-  return {x:(left+right-w)/2,y:(top+bottom-h)/2,w,h};
+  return webCore('viewport',{boxes:layers.map(({x,y,width,height})=>[x,y,x+width,y+height]),
+    paths:[],padding:24,min:[200,150]});
 }
 function mapNodePosition(node) {
   return diagramLayout.get(node.id) ?? node;
@@ -347,15 +310,10 @@ function mapNodeTransform(node, dx=0, dy=0) {
   return `translate(${x+dx} ${y+dy})`;
 }
 function diagramViewport(nodes, edges = [], {padding=24,minWidth=200,minHeight=150,sites=[]} = {}) {
-  let left=Infinity,top=Infinity,right=-Infinity,bottom=-Infinity;
-  const include=([x1,y1,x2=x1,y2=y1])=>{
-    left=Math.min(left,x1);top=Math.min(top,y1);right=Math.max(right,x2);bottom=Math.max(bottom,y2);
-  };
-  for (const node of nodes) include(diagramLayout.get(node.id).bounds);
-  for (const edge of edges) for (const point of edgeElements.get(edge.id).points) include(point);
-  for (const site of sites) include(site.bounds);
-  const w=Math.max(minWidth,right-left+padding*2),h=Math.max(minHeight,bottom-top+padding*2);
-  return {x:(left+right-w)/2,y:(top+bottom-h)/2,w,h};
+  return webCore('viewport',{
+    boxes:[...nodes.map(node=>diagramLayout.get(node.id).bounds),...sites.map(site=>site.bounds)],
+    paths:edges.map(edge=>edgeElements.get(edge.id).points),padding,min:[minWidth,minHeight]
+  });
 }
 function focusDiagramSite(site) {
   followSite=true;
@@ -380,27 +338,20 @@ function showDiagramOverview(show){
 }
 function updateSiteOverview(){
   if(!diagramOverview||!graph)return;
-  const container=$('site-overview'),groups=new Map();
-  for(const node of graph.nodes){
-    const site=node.site||'';
-    if(!groups.has(site))groups.set(site,{nodes:[],counts:{}});
-    const summary=groups.get(site), status=displayStatus(node,rawStatusFor(node.id));
-    summary.nodes.push(node);summary.counts[status]=(summary.counts[status]||0)+1;
-  }
+  const container=$('site-overview');
   const previous=new Map(Array.from(container.children,button=>[button.dataset.site,button]));
-  const rows=[...groups].sort(([a],[b])=>a.localeCompare(b,uiLocale,{numeric:true}));
-  for(const [site,{nodes,counts}] of rows){
+  const rows=Object.entries(nodeSummary.sites).sort(([a],[b])=>a.localeCompare(b,uiLocale,{numeric:true}));
+  for(const [site,{ids,counts,status}] of rows){
     const existing=previous.get(site),button=existing||html('button','site-summary');
     previous.delete(site);
     button.dataset.site=site;
-    const status=['down','error','partial','stale','unknown','up','optional','paused','unmonitored'].find(key=>counts[key]);
     const detail=Object.entries(counts).map(([key,count])=>`${labels[key]} · ${count}`).join(', ');
     button.replaceChildren(html('i',`dot ${status}`),html('strong','',site||tr("Без площадки")),html('small','',detail));
     button.onclick=()=>{
       const block=diagramSites.find(item=>item.name===site);
       if(block)focusDiagramSite(block);
-      else{selectedSite=site;autoFit=false;followSite=true;showDiagramOverview(false);view=diagramViewport(nodes);viewChanged();}
-      nodeElements.get(nodes[0].id)?.group.focus({preventScroll:true});
+      else{selectedSite=site;autoFit=false;followSite=true;showDiagramOverview(false);view=diagramViewport(ids.map(id=>nodesById.get(id)));viewChanged();}
+      nodeElements.get(ids[0])?.group.focus({preventScroll:true});
     };
     if(!existing)container.append(button);
   }
@@ -428,7 +379,7 @@ function switchMapView(useDiagram) {
   redrawMapView();
 }
 function redrawMapView() {
-  drawGraph(); updateState();
+  drawGraph();
   if(typeof applyWatchIncident==='function')applyWatchIncident();
 }
 try { renderMapView(localStorage.getItem(mapViewKey) === 'diagram'); } catch { /* Use the classic view. */ }
@@ -442,28 +393,17 @@ document.documentElement.addEventListener('netmap-font-size-change',()=>{
 });
 diagramOrientation.addEventListener('change',refitDiagram);
 
-function edgePoints(edge, overrides = new Map(), from = graph.nodes.find(n=>n.id===edge.from_id), to = graph.nodes.find(n=>n.id===edge.to_id)) {
-  if (edge.points.length >= 2) {
-    const pts = edge.points.map(p => [...p]);
-    const fromMove = overrides.get(edge.from_id), toMove = overrides.get(edge.to_id);
-    if(fromMove&&toMove&&fromMove.dx===toMove.dx&&fromMove.dy===toMove.dy){
-      for(const point of pts){point[0]+=fromMove.dx;point[1]+=fromMove.dy;}
-    }
-    for (const [node, index] of [[from,0],[to,pts.length-1]]) {
-      if (node) {
-        const d = overrides.get(node.id) || {dx:0,dy:0};
-        pts[index] = [node.x+d.dx,node.y+d.dy];
-      }
-    }
-    return pts;
-  }
-  return [from,to].map(n => {
-    const d = overrides.get(n.id) || {dx:0,dy:0};
-    return [n.x+d.dx,n.y+d.dy];
-  });
+function classicPaths(edges,moving,dx=0,dy=0){
+  const endpoint=id=>{
+    const node=nodesById.get(id);
+    return node?[node.x,node.y,!!moving?.has(id)]:null;
+  };
+  return new Map(webCore('edges',[[dx,dy],edges.map(e=>[e.id,e.points,endpoint(e.from_id),endpoint(e.to_id)])]));
 }
-function updateEdgeGeometry(edge, refs, overrides = new Map()) {
-  const pts = diagramView ? diagramEdgePoints(edge,refs.from,refs.to,diagramLayout,diagramRoutes) : edgePoints(edge,overrides,refs.from,refs.to);
+function movingPaths(ids,dx,dy){
+  return classicPaths(graph.edges.filter(e=>ids.has(e.from_id)||ids.has(e.to_id)),ids,dx,dy);
+}
+function updateEdgeGeometry(refs,pts) {
   const path = pts.map((p,i) => `${i?'L':'M'}${p[0]} ${p[1]}`).join(' ');
   refs.points = pts;
   refs.path.setAttribute('d',path); refs.hit.setAttribute('d',path);
@@ -472,7 +412,7 @@ function updateEdgeGeometry(edge, refs, overrides = new Map()) {
 }
 function drawClassicNode(group, node) {
   const box = elem('rect',{class:'node-box',x:-18,y:-18,width:36,height:36,rx:9});
-  const icon = elem('use',{class:'node-icon',href:`#icon-${iconFor(node.kind)}`,x:-11,y:-11,width:22,height:22});
+  const icon = elem('use',{class:'node-icon',href:`#icon-${nodeIndex[node.id].icon}`,x:-11,y:-11,width:22,height:22});
   const dot = elem('circle',{cx:15,cy:-15,r:4,stroke:'#fff','stroke-width':1.4});
   const name = elem('text',{class:'node-name',y:30,'text-anchor':'middle'},node.name.length>24?node.name.slice(0,23)+'…':node.name);
   const address = elem('text',{class:'node-address',y:41,'text-anchor':'middle'},displayTarget(node.addresses[0])||'');
@@ -490,6 +430,7 @@ function drawClassicAddress(node, index) {
 function drawGraph() {
   if (!graph) return;
   nodesById=new Map(graph.nodes.map(node=>[node.id,node]));
+  nodeIndex=webCore('node-index',[graph.nodes,state?.idna||{}]);
   $('diagram-export').hidden=!diagramView||!graph.nodes.length;
   if($('export-dialog').open)updateExportDialog();
   const first = renderedRevision < 0;
@@ -502,9 +443,7 @@ function drawGraph() {
   const layout=diagramView ? layoutDiagram(graph.nodes,graph.edges,svg) : {positions:new Map(),sites:[]};
   diagramLayout=layout.positions; diagramSites=layout.sites; diagramRoutes=layout.routes||new Map();
   // Links between sites may run outside the sites; "Fit map" keeps them on screen.
-  const linkPoints=[...(layout.siteLinks||[]).flatMap(link=>link.points),...(layout.siteBars||[]).flatMap(bar=>[...bar.points,...bar.bar])];
-  diagramLinkBounds=linkPoints.length?[{bounds:[Math.min(...linkPoints.map(p=>p[0])),Math.min(...linkPoints.map(p=>p[1])),
-    Math.max(...linkPoints.map(p=>p[0])),Math.max(...linkPoints.map(p=>p[1]))]}]:[];
+  diagramLinkBounds=layout.linkBounds||[];
   const sitePicker=$('diagram-site');
   sitePicker.disabled=!diagramSites.length;
   const siteNames=diagramSites.map(({name})=>name).sort((a,b)=>a.localeCompare(b,uiLocale,{numeric:true}));
@@ -518,9 +457,9 @@ function drawGraph() {
   for(const site of diagramSites){
     $('site-layer').append(drawDiagramSite(site,()=>focusDiagramSite(site)));
   }
-  const nodes = new Map(graph.nodes.map(node=>[node.id,node]));
+  const paths=diagramView?null:classicPaths(graph.edges);
   for (const edge of graph.edges) {
-    const from = nodes.get(edge.from_id) ?? null, to = nodes.get(edge.to_id) ?? null;
+    const from = nodesById.get(edge.from_id) ?? null, to = nodesById.get(edge.to_id) ?? null;
     if (diagramView && (!from || !to)) continue;
     const group = elem('g'), path = elem('path',{class:'edge-path',stroke:edge.color});
     const hit = elem('path',{class:'edge-hit',tabindex:'0',role:'button','data-map-edit':'','aria-label':edge.label || tr("Изменить связь")});
@@ -531,7 +470,8 @@ function drawGraph() {
     if (diagramView) group.classList.add(diagramRoutes.has(edge.id)?'diagram-wire':(from.site||'')===(to.site||'')?'diagram-link-extra':'diagram-link-remote');
     group.append(path);
     group.append(hit,label); $('edge-layer').append(group);
-    const refs = {from,to,group,path,hit,label}; edgeElements.set(edge.id,refs); updateEdgeGeometry(edge,refs);
+    const refs = {from,to,group,path,hit,label}; edgeElements.set(edge.id,refs);
+    updateEdgeGeometry(refs,diagramView?diagramEdgePoints(edge,from,to,diagramLayout,diagramRoutes):paths.get(edge.id));
   }
   for (const node of graph.nodes) {
     const group = elem('g',{class:'map-node',transform:mapNodeTransform(node),tabindex:'0',role:'button','data-id':node.id});
@@ -563,7 +503,7 @@ function drawGraph() {
   }
   if (selected && !graph.nodes.some(n=>n.id===selected)) selected = null;
   for(const id of layoutSelection)if(!nodeElements.has(id))layoutSelection.delete(id);
-  drawList(true); drawDetails();
+  updateState(true);
   const focusedNode=nodeElements.get(mapFocus);
   const replacement=mapFocus?(focusedNode?.endpoints.get(addressFocus)?.point??focusedNode?.group):
     listFocus?listElements.get(listFocus)?.button:null;
@@ -672,7 +612,7 @@ function drawDetails() {
       show.onclick=()=>focusMapNodes([node,other]);
       row.append(open,show);
     }else{
-      row.append(html('p','muted',edgePoints(edge).map(point=>point.join(', ')).join(' → ')));
+      row.append(html('p','muted',classicPaths([edge]).get(edge.id).map(point=>point.join(', ')).join(' → ')));
     }
     if(canEditMap()){
       const edit=html('button','text-button',tr("Изменить связь"));
@@ -736,11 +676,12 @@ function drawSummary(counts){
   extra.querySelector('summary').textContent=labels.join(' · ')||tr('Другие состояния');
   updateSummaryFilter();
 }
-function updateState() {
+function updateState(rebuild=false) {
   if (!graph || !state) return;
+  nodeSummary=webCore('node-summary',[online,graph.nodes.map(n=>
+    [n.id,n.site||'',!!n.allow_offline,own(state.nodes,n.id)?.status||'unknown'])]);
   updateSiteOverview();
-  const counts = {}; for (const node of graph.nodes) {const s=summaryStatus(node);counts[s]=(counts[s]||0)+1;}
-  drawSummary(counts);
+  drawSummary(nodeSummary.counts);
   for (const node of graph.nodes) {
     const refs = nodeElements.get(node.id); if (!refs) continue;
     const status = statusFor(node.id);
@@ -768,7 +709,7 @@ function updateState() {
       endpoint.title.textContent=tr("{0}\n{1}\n{2}{3}\nНажмите для истории", target, metadata, labels[endpointStatus], sample?.rtt_ms!=null?' · '+Number(sample.rtt_ms.toFixed(2))+tr(" мс"):'');
     }
   }
-  drawList(); drawDetails(); updateEditorAddressStates();
+  drawList(rebuild); drawDetails(); updateEditorAddressStates();
   if($('settings-dialog').open)syncTestMail();
 }
 function updateDiagramLinks() {
@@ -830,6 +771,14 @@ async function refreshConflict(){
   return refresh();
 }
 async function readState(){
+  if(!coreExports){
+    try{await loadWebCore();initDiagnosticLimits();}
+    catch{
+      $('connection').classList.add('error');
+      $('connection').textContent=tr("Не удалось загрузить WebAssembly. Проверьте соединение и настройки браузера.");
+      return false;
+    }
+  }
   const afterWrite=refreshAfterWrite;
   refreshAfterWrite=false;
   const writes=localWrites;
@@ -856,10 +805,9 @@ async function readState(){
     applyAccountState(data);
     if(!data.graph)return;
     $('export-button').hidden=$('map-export').hidden=$('import-export').hidden=false;
-    if (!drag&&!touchPointers.size) {
-      graph=data.graph;
-      if(labelsChanged||generationChanged||graph.revision!==renderedRevision)drawGraph();
-    }
+    const redraw=!drag&&!touchPointers.size&&(labelsChanged||generationChanged||data.graph.revision!==renderedRevision);
+    if(!drag&&!touchPointers.size)graph=data.graph;
+    if(redraw)drawGraph();
     const info=data.monitor, age=info.last_completed?Math.max(0,Math.round(data.server_time-info.last_completed)):null;
     if(requestedRound!==null){
       const completed=info.manual_completions?.[requestedRound],done=completed!=null;
@@ -880,7 +828,7 @@ async function readState(){
       data.monitoring_paused==='quota'?tr("Опрос приостановлен. Уменьшите число активных карт или целей."):'') || (info.clock_error?tr("Часы сервера переведены назад"):info.ping_error?tr("Сервер не может выполнить ping"):'') ||
       serverMessage(info.last_error) || (!info.running?tr("Сборщик остановлен"):
       tr("{0} · {1}/{2} адресов · период {3} с{4}", info.last_completed?tr("Последний цикл: {0} с назад · {1} с", age, info.duration.toFixed(1)):tr("Первый опрос"), info.completed, info.targets, data.graph.settings.interval, stale?tr(" · данные устарели"):''));
-    if(!unchanged)updateState();
+    if(!unchanged&&!redraw)updateState();
     restoreDrafts();
     if(!$('watch-section').hidden){loadWatchNavigation();applyWatchIncident();}
     if(!$('history-dialog').open)openSharedLink();
@@ -897,38 +845,15 @@ async function refreshLoop() {
   if(!passwordChanged)setTimeout(refreshLoop,2000);
 }
 
-const editorTargets=new WeakMap();
-function editorTarget(input,samples){
-  const value=input.value.trim();
-  const previous=editorTargets.get(input);
-  if(previous){
-    if(previous.value===value)return previous.target;
-    clearTimeout(previous.timer);
-    editorTargets.delete(input);
-  }
-  if(!value.includes(':')&&!/[^\x00-\x7f]/.test(value))return value.toLowerCase().replace(/\.+$/,'');
-  if(!samples.size||samples.has(value))return value;
-  // Use the same IPv6 and IDNA rules as saving. Never show a previous address's result while typing.
-  const lookup={value};
-  editorTargets.set(input,lookup);
-  lookup.timer=setTimeout(async()=>{
-    if(!input.isConnected||!$('node-dialog').open)return;
-    try{
-      const {rows}=await api('api/map/addresses',jsonOptions('POST',[value]));
-      lookup.target=rows[0].target;
-    }catch{
-      if(editorTargets.get(input)===lookup)editorTargets.delete(input);
-      return;
-    }
-    if(input.isConnected&&editorTargets.get(input)===lookup)updateEditorAddressStates();
-  },250);
-}
 function updateEditorAddressStates() {
   const dialog=$('node-dialog');if(!dialog.open)return;
   const samples=new Map((own(state?.nodes,dialog.dataset.id)?.addresses||[]).map(sample=>[sample.target,sample]));
   const shortLabels={unknown:tr("Нет данных"),stale:tr("Устарело"),paused:tr("Пауза"),error:tr("Ошибка")};
-  for(const row of $('node-addresses').children){
-    const target=editorTarget(row.querySelector('.address-input'),samples);
+  const rows=Array.from($('node-addresses').children);
+  const values=rows.map(row=>row.querySelector('.address-input').value.trim());
+  const resolved=webCore('addresses',{values,saved:[...samples.keys()]});
+  for(const [index,row] of rows.entries()){
+    const {target}=resolved[index];
     const sample=samples.get(target)||{status:'unknown'};
     const status=!online&&['up','partial','down'].includes(sample.status)?'stale':sample.status;
     const visual=displayStatus({allow_offline:$('node-allow-offline').checked},status);
@@ -1010,44 +935,42 @@ function addAddress(target='',comment='',channel='') {
   actions.append(remove);fields.append(addressLabel,commentLabel,channelLabel);row.append(fields,actions);$('node-addresses').append(row);
   return input;
 }
-async function previewAddresses(input,lines){
-  const box=$('paste-preview'),form=$('node-form'),version=++pasteVersion;
+function previewAddresses(input,lines){
+  const box=$('paste-preview'),form=$('node-form');
   const existing=[...form.querySelectorAll('.address-input')].map(field=>field.value.trim()).filter(Boolean);
-  box.hidden=false;box.textContent=tr("Проверка адресов…");
+  box.hidden=false;
+  if(existing.length+lines.length>5000){
+    box.textContent=tr("Проверьте не больше 5000 адресов за один раз");
+    return;
+  }
   const snapshot=JSON.stringify(formValues(form));
-  try{
-    const {rows}=await api('api/map/addresses',jsonOptions('POST',[...existing,...lines]));
-    if(version!==pasteVersion||!input.isConnected)return;
-    const known=new Set(rows.slice(0,existing.length).map(row=>row.target));
-    const list=html('ol'),accepted=[];
-    rows.slice(existing.length).forEach(({target,error},index)=>{
-      const problem=error?serverMessage(error):known.has(target)?tr("Повтор адреса"):'';
-      list.append(html('li','',lines[index]+(problem?' — '+problem:'')));
-      if(!problem){accepted.push(lines[index]);known.add(target);}
-    });
-    const apply=html('button','',tr("Добавить проверенные адреса ({0})",accepted.length)),cancel=html('button','text-button',tr("Отмена"));
-    apply.type=cancel.type='button';apply.disabled=!accepted.length;
-    cancel.onclick=()=>{box.hidden=true;input.focus();};
-    apply.onclick=()=>{
-      if(snapshot!==JSON.stringify(formValues(form))){previewAddresses(input,lines);return;}
-      let row=input.closest('.address-editor');
-      if(!input.value.trim())input.value=accepted.shift();
-      for(const value of accepted){
-        const next=addAddress(value).closest('.address-editor');row.after(next);row=next;
-      }
-      updateAddressOrder();updateEditorAddressStates();box.hidden=true;input.focus();
-    };
-    box.replaceChildren(list,apply,cancel);box.scrollIntoView({block:'nearest'});
-  }catch(error){if(version===pasteVersion)box.textContent=error.message;}
+  const rows=webCore('addresses',{values:[...existing,...lines]});
+  const list=html('ol'),accepted=[];
+  rows.slice(existing.length).forEach(({duplicate,error},index)=>{
+    const problem=error?serverMessage(error):duplicate!=null?tr("Повтор адреса"):'';
+    list.append(html('li','',lines[index]+(problem?' — '+problem:'')));
+    if(!problem)accepted.push(lines[index]);
+  });
+  const apply=html('button','',tr("Добавить проверенные адреса ({0})",accepted.length)),cancel=html('button','text-button',tr("Отмена"));
+  apply.type=cancel.type='button';apply.disabled=!accepted.length;
+  cancel.onclick=()=>{box.hidden=true;input.focus();};
+  apply.onclick=()=>{
+    if(snapshot!==JSON.stringify(formValues(form))){previewAddresses(input,lines);return;}
+    let row=input.closest('.address-editor');
+    if(!input.value.trim())input.value=accepted.shift();
+    for(const value of accepted){
+      const next=addAddress(value).closest('.address-editor');row.after(next);row=next;
+    }
+    updateAddressOrder();updateEditorAddressStates();box.hidden=true;input.focus();
+  };
+  box.replaceChildren(list,apply,cancel);box.scrollIntoView({block:'nearest'});
 }
-let pasteVersion=0;
+
 let draftBase=null,draftReview=null,nodeEditor=0;
 const nodeFields={name:tr("Название"),kind:tr("Тип устройства"),site:tr("Площадка"),notes:tr("Заметки"),
   enabled:tr("Мониторить этот узел"),allow_offline:tr("Допускается недоступность"),netwatch:'Netwatch',
   iperf_port:tr("Порт iperf3"),tcp_ports:tr("TCP-порты"),
   addresses:tr("Адреса, комментарии и каналы")};
-const draftValue=(node,key)=>key==='addresses'?node?.addresses.map(target=>
-  [target,own(node.address_comments,target)||'',own(node.address_channels,target)||'']):node?.[key];
 const different=(a,b)=>JSON.stringify(a)!==JSON.stringify(b);
 
 function clearDraftReview(){
@@ -1056,11 +979,10 @@ function clearDraftReview(){
   $('node-form').querySelector('[type=submit]').textContent=tr("Сохранить");
 }
 
-function reviewNodeDraft(node, current, merged){
+function reviewNodeDraft(node,current,merged){
   const review=$('node-conflict'),submit=$('node-form').querySelector('[type=submit]');
-  const fields=value=>Object.fromEntries(Object.keys(nodeFields).map(key=>[key,draftValue(value,key)]));
-  const remote=draftBase&&current?importFields(fields(draftBase),fields(current),nodeFields):null;
-  const local=importFields(fields(current),fields(merged),nodeFields);
+  const remote=draftBase&&current?importFields(merged.base,merged.current,nodeFields):null;
+  const local=importFields(merged.current,merged.changes,nodeFields);
   review.replaceChildren();
   if(remote){
     remote.querySelector('summary').textContent=tr("Что изменилось на сервере");
@@ -1081,7 +1003,7 @@ function openNode(id=null, duplicate=false) {
   if(!graph||!canEditMap())return;
   const node=graph.nodes.find(n=>n.id===id);if(duplicate&&!node)return;
   nodeEditor++;
-  pasteVersion++;$('paste-preview').hidden=true;$('paste-preview').replaceChildren();
+  $('paste-preview').hidden=true;$('paste-preview').replaceChildren();
   draftBase=(!duplicate&&node)?structuredClone(node):null;
   clearDraftReview();$('node-edit-error').textContent='';
   const dialog=$('node-dialog');resetEditor(dialog,$('node-form'));dialog.dataset.id=duplicate?'':id||'';dialog.dataset.revision=graph.revision;dialog.dataset.generation=topologyEpoch;
@@ -1164,24 +1086,8 @@ for(const close of document.querySelectorAll('[data-close]'))close.addEventListe
 });
 
 function placeNode(node){
-  const extent=item=>({
-    width:Math.max(46,Math.min(item.name.length,24)*8,(item.addresses[0]?.length||0)*6)+16,
-    height:74+Math.ceil(item.addresses.length/8)*8
-  });
-  const occupied=graph.nodes.map(item=>({...extent(item),x:item.x,y:item.y}));
-  const {width,height}=extent(node);
-  const fits=(x,y)=>Math.abs(x)<=1e7&&Math.abs(y)<=1e7&&occupied.every(other=>
-    Math.abs(other.x-x)>=(width+other.width)/2||y>=other.y+other.height||other.y>=y+height);
-  for(const key of ['x','y'])node[key]=Number.isFinite(node[key])?Math.max(-1e7,Math.min(1e7,node[key])):0;
-  if(fits(node.x,node.y))return;
-  for(let radius=1;radius<=Math.min(64,Math.ceil(Math.sqrt(occupied.length))+4);radius++){
-    for(let i=0;i<=radius;i++){
-      for(const [dx,dy] of [[i,radius],[i,-radius],[radius,i],[-radius,i],[-i,radius],[-i,-radius],[radius,-i],[-radius,-i]]){
-        const x=node.x+dx*width,y=node.y+dy*height;
-        if(fits(x,y)){node.x=x;node.y=y;return;}
-      }
-    }
-  }
+  const dimensions=({x,y,name,addresses})=>({x,y,name,addresses});
+  [node.x,node.y]=webCore('place-node',[dimensions(node),graph.nodes.map(dimensions)]);
 }
 $('node-form').addEventListener('submit',async event=>{
   event.preventDefault();
@@ -1200,15 +1106,18 @@ $('node-form').addEventListener('submit',async event=>{
       row.querySelector('.address-input').focus();
       return;
     }
-    const key=target.toLowerCase().replace(/\.$/,'');
-    const duplicate=addresses.find(a=>a.toLowerCase().replace(/\.$/,'')===key);
-    if(duplicate){
-      $('node-edit-error').textContent=tr("Эти строки адресов обозначают одну цель: {0}",[duplicate,target].join(', '));
-      return;
-    }
     addresses.push(target);comments[target]=comment;
     const channel=row.querySelector('.address-channel').value;
     if(channel)channels[target]=channel;
+  }
+  const validated=webCore('addresses',{values:addresses});
+  const index=validated.findIndex(row=>row.error||row.duplicate!=null);
+  if(index>=0){
+    const {error,duplicate}=validated[index];
+    $('node-edit-error').textContent=error?serverMessage(error):
+      tr("Эти строки адресов обозначают одну цель: {0}",[addresses[duplicate],addresses[index]].join(', '));
+    const input=$('node-addresses').children[index].querySelector('.address-input');
+    input.setAttribute('aria-invalid','true');input.focus();return;
   }
   const old=graph.nodes.find(n=>n.id===id),template=graph.nodes.find(n=>n.id===dialog.dataset.templateId);
   const site=$('node-site').value.trim();
@@ -1225,26 +1134,14 @@ $('node-form').addEventListener('submit',async event=>{
     placeNode(node);
   }
   const revision=Number(dialog.dataset.revision);
-  const merge=current=>{
-    if(!current||!draftBase)return node;
-    const merged={...current};
-    for(const key of Object.keys(nodeFields)){
-      if(!different(draftValue(node,key),draftValue(draftBase,key)))continue;
-      merged[key]=node[key];
-      if(key==='addresses'){
-        merged.address_comments=node.address_comments;
-        merged.address_channels=node.address_channels;
-      }
-    }
-    return merged;
-  };
+  const merge=current=>webCore('merge-node',[draftBase,current,node]);
   const generation=Number(dialog.dataset.generation);
   if((revision!==graph.revision||generation!==topologyEpoch||draftReview)&&
       (draftReview?.revision!==graph.revision||draftReview?.generation!==topologyEpoch||different(draftReview.node,node))){
     reviewNodeDraft(node,old,merge(old));
     return;
   }
-  const next=merge(old);
+  const next=merge(old).node;
   if(draftBase&&!old)next.id=newId();
   let conflict=false;
   const editor=nodeEditor,isCurrent=()=>dialog.open&&editor===nodeEditor;
@@ -1390,6 +1287,9 @@ $('password-relogin').addEventListener('click',()=>location.reload());
 $('add-node').addEventListener('click',()=>openNode());$('edit-node').addEventListener('click',()=>openNode(selected));$('add-edge').addEventListener('click',()=>openEdge());$('settings-button').addEventListener('click',openSettings);
 $('duplicate-node').addEventListener('click',()=>openNode(selected,true));
 $('close-details').addEventListener('click',()=>{selected=null;detailsOpen=false;drawList();drawDetails();});
+function classicFocus(nodes,incident=false){
+  return webCore('focus',[incident,nodes.map(({x,y})=>[x,y])]);
+}
 function focusMapNodes(nodes){
   if(!nodes.length)return;
   followSite=false;
@@ -1401,10 +1301,7 @@ function focusMapNodes(nodes){
     $('diagram-site').value=diagramSites.some(item=>item.name===selectedSite)?'site:'+site:'';
     view=diagramViewport(nodes,[],{minWidth:260,minHeight:180});
   }
-  else{
-    const xs=nodes.map(node=>node.x),ys=nodes.map(node=>node.y);
-    view={x:Math.min(...xs)-250,y:Math.min(...ys)-200,w:Math.max(...xs)-Math.min(...xs)+500,h:Math.max(...ys)-Math.min(...ys)+400};
-  }
+  else view=classicFocus(nodes);
   viewChanged();
   if(mobileLayout.matches){detailsOpen=false;drawDetails();}
   nodeElements.get(nodes[0].id)?.group.focus({preventScroll:true});
@@ -1477,12 +1374,9 @@ $('group-select').addEventListener('click',()=>{
   drawLayoutSelection();
 });
 function moveGraphNodes(g,ids,dx,dy) {
-  const moving=new Set(ids),overrides=new Map(ids.map(id=>[id,{dx,dy}]));
+  const moving=new Set(ids),paths=movingPaths(moving,dx,dy);
   for(const node of g.nodes)if(moving.has(node.id)){node.x+=dx;node.y+=dy;}
-  for(const edge of g.edges){
-    if(edge.points.length<2)continue;
-    if(moving.has(edge.from_id)||moving.has(edge.to_id))edge.points=edgePoints(edge,overrides);
-  }
+  for(const edge of g.edges)if(edge.points.length>=2&&paths.has(edge.id))edge.points=paths.get(edge.id);
 }
 async function flushKeyboardMoves() {
   if(movingWithKeyboard||saving||!keyboardMoves.length)return;
@@ -1517,7 +1411,7 @@ function cancelMapDrag() {
   const done=drag;drag=null;svg.classList.remove('dragging');
   if(done?.id&&graph){
     for(const node of graph.nodes)if(done.ids.includes(node.id))nodeElements.get(node.id)?.group.setAttribute('transform',mapNodeTransform(node));
-    for(const edge of graph.edges)if(done.ids.includes(edge.from_id)||done.ids.includes(edge.to_id))updateEdgeGeometry(edge,edgeElements.get(edge.id));
+    for(const [id,points] of movingPaths(new Set(done.ids),0,0))updateEdgeGeometry(edgeElements.get(id),points);
   }
   if(done?.box){done.box.remove();layoutSelection.clear();for(const id of done.previousSelection)layoutSelection.add(id);drawList();drawDetails();}
   if(done&&!touchPointers.has(done.pointerId)&&svg.hasPointerCapture(done.pointerId))svg.releasePointerCapture(done.pointerId);
@@ -1599,8 +1493,7 @@ svg.addEventListener('pointermove',event=>{
     drag.dx=p.x-drag.start.x;drag.dy=p.y-drag.start.y;
     layoutSelection.clear();for(const id of drag.ids)layoutSelection.add(id);drawLayoutSelection();
     for(const node of graph.nodes)if(layoutSelection.has(node.id))nodeElements.get(node.id).group.setAttribute('transform',mapNodeTransform(node,drag.dx,drag.dy));
-    const overrides=new Map(drag.ids.map(id=>[id,{dx:drag.dx,dy:drag.dy}]));
-    for(const edge of graph.edges)if(layoutSelection.has(edge.from_id)||layoutSelection.has(edge.to_id))updateEdgeGeometry(edge,edgeElements.get(edge.id),overrides);
+    for(const [id,points] of movingPaths(layoutSelection,drag.dx,drag.dy))updateEdgeGeometry(edgeElements.get(id),points);
   }else{
     if(drag.moved){autoFit=false;followSite=false;}
     const matrix=svg.getScreenCTM();view.x=drag.view.x-(event.clientX-drag.clientX)/matrix.a;view.y=drag.view.y-(event.clientY-drag.clientY)/matrix.d;viewChanged();
@@ -1638,7 +1531,7 @@ async function endMapPointer(event,cancelled=false) {
     autoFit=false;
     selected=done.id;
     const ok=await change(g=>moveGraphNodes(g,done.ids,done.dx,done.dy),done.revision,null,{undoable:true});
-    if(!ok){drawGraph();updateState();}
+    if(!ok)drawGraph();
     if(editLayout)nodeElements.get(selected)?.group.focus({preventScroll:true});
   }else if(done.id)selectNode(done.id,done.additive,true);
   else if(editLayout&&!done.moved){layoutSelection.clear();selected=null;drawList();drawDetails();}
@@ -1686,17 +1579,11 @@ function importFields(before,after,names,geometry=false){
   if(!rows.children.length&&!geometry)return null;
   detail.append(html('summary','',tr("Сравнить поля")),rows);
   if(geometry){
-    const old=before.geometry||[], next=after.geometry||[];
-    let left=Infinity,top=Infinity,right=-Infinity,bottom=-Infinity;
-    for(const [x,y] of [...old,...next]){
-      left=Math.min(left,x);right=Math.max(right,x);top=Math.min(top,y);bottom=Math.max(bottom,y);
-    }
-    const width=Math.max(1,right-left), height=Math.max(1,bottom-top);
-    const scale=Math.min(270/width,98/height);
+    const [old,next]=webCore('edge-preview',[before.geometry||[],after.geometry||[]]);
     const fragment=elem('svg',{viewBox:'0 0 300 128',class:'import-geometry',role:'img',
       'aria-label':tr("Геометрия связи до и после импорта")});
     for(const [points,color,dash] of [[old,'#5478aa','5 3'],[next,'#c24b2b','none']]){
-      fragment.append(elem('polyline',{points:points.map(([x,y])=>`${15+(x-left)*scale},${15+(y-top)*scale}`).join(' '),
+      fragment.append(elem('polyline',{points:points.map(point=>point.join(',')).join(' '),
         fill:'none',stroke:color,'stroke-width':2,'stroke-dasharray':dash}));
     }
     detail.append(fragment,html('p','muted',tr("Пунктир — было, сплошная линия — стало")));

@@ -31,6 +31,7 @@ From the repository root, build the Rust fixture server and install Playwright f
 В корне репозитория соберите сервер тестовых данных на Rust и установите Playwright для Node.js.
 
 ```sh
+rustup target add wasm32-unknown-unknown
 cargo build --locked --features fixtures
 npm install --no-save --no-package-lock playwright@1.65.2
 node node_modules/playwright/cli.js install chromium

@@ -8,8 +8,8 @@ use std::{
 };
 
 pub mod coerce;
-mod names;
-pub use names::display_name;
+use netmap_core::valid_label;
+pub use netmap_core::{Iperf, address, display_name, ports};
 
 // serde accepts positional arrays for structs, including [] for a struct with
 // defaults. A graph or settings object sent as [] must never clear saved data.
@@ -117,15 +117,6 @@ pub const CHANNELS: [&str; 7] = [
     "internet",
 ];
 
-fn valid_label(label: &str, dns: bool) -> bool {
-    (1..=63).contains(&label.len())
-        && !label.starts_with('-')
-        && !label.ends_with('-')
-        && label
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || c == b'-' || (dns && c == b'_'))
-}
-
 /// Shared syntax of Python's ip_interface and ip_network. Inventories
 /// retain the host part. Probe policies separately require a network base.
 pub(crate) fn ip_interface(raw: &str) -> Result<IpNet> {
@@ -151,41 +142,6 @@ pub(crate) fn ip_interface(raw: &str) -> Result<IpNet> {
     })
 }
 
-pub fn address(raw: &str) -> Result<String> {
-    let message = "Нужен IP-адрес или DNS-имя без порта, URL и пробелов";
-    ensure!(
-        raw.chars().count() <= 512 && !raw.contains('%') && !raw.bytes().any(|b| b < 32),
-        message
-    );
-    let s = raw.trim();
-    if let Ok(ip) = s.parse::<IpAddr>() {
-        // Keep the original Netmap format for new keys. Existing databases
-        // may also have keys with a dotted IPv4 suffix from newer Python versions.
-        if let IpAddr::V6(v6) = ip
-            && v6.to_ipv4_mapped().is_some()
-        {
-            let words = v6.segments();
-            return Ok(format!("::ffff:{:x}:{:x}", words[6], words[7]));
-        }
-        return Ok(ip.to_string());
-    }
-    ensure!(
-        !s.contains([':', '/', '\\', '@', '[', ']', '?', '#']),
-        message
-    );
-    let s = names::ascii(s.trim_end_matches('.'))
-        .ok_or_else(|| anyhow::anyhow!("Некорректное DNS-имя"))?;
-    ensure!(
-        s.len() <= 253 && s.split('.').all(|l| valid_label(l, true)),
-        message
-    );
-    ensure!(
-        !s.bytes().all(|b| b.is_ascii_digit() || b == b'.'),
-        "Некорректный IP-адрес"
-    );
-    Ok(s)
-}
-
 pub fn text(s: &str, max: usize, multiline: bool) -> Result<()> {
     ensure!(s.chars().count() <= max, "Проверьте значения полей");
     ensure!(
@@ -196,19 +152,14 @@ pub fn text(s: &str, max: usize, multiline: bool) -> Result<()> {
     Ok(())
 }
 fn check_id(s: &str) -> Result<()> {
-    ensure!(
-        (1..=100).contains(&s.len())
-            && s.bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')),
-        "Некорректный идентификатор"
-    );
+    ensure!(netmap_core::valid_id(s), "Некорректный идентификатор");
     Ok(())
 }
 fn yes() -> bool {
     true
 }
 fn port() -> u16 {
-    5201
+    netmap_core::IPERF_PORT
 }
 fn default_port(p: &u16) -> bool {
     *p == port()
@@ -251,16 +202,6 @@ pub struct Node {
     pub allow_offline: bool,
     #[serde(default = "yes", deserialize_with = "coerce::boolean")]
     pub netwatch: bool,
-}
-
-pub fn ports(values: &mut Vec<u16>) -> Result<()> {
-    ensure!(
-        values.len() <= 16 && !values.contains(&0),
-        "Некорректные TCP-порты"
-    );
-    let mut seen = HashSet::new();
-    values.retain(|p| seen.insert(*p));
-    Ok(())
 }
 
 impl Node {
@@ -374,61 +315,13 @@ pub struct Edge {
 
 impl Edge {
     pub fn geometry(&self, nodes: &HashMap<&str, &Node>) -> Vec<[f64; 2]> {
-        let mut points = if self.points.len() >= 2 {
-            self.points.clone()
-        } else {
-            vec![[0.; 2]; 2]
-        };
-        for (idx, id) in [(0, &self.from_id), (points.len() - 1, &self.to_id)] {
-            if let Some(n) = id.as_deref().and_then(|i| nodes.get(i)) {
-                points[idx] = [n.x, n.y]
-            }
-        }
-        points
-    }
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-#[serde(default, deny_unknown_fields)]
-pub struct Iperf {
-    pub protocol: String,
-    pub streams: u8,
-    pub duration: u16,
-    pub bandwidth_mbps: f64,
-    pub block_size: Option<u32>,
-}
-
-impl Default for Iperf {
-    fn default() -> Self {
-        Self {
-            protocol: "tcp".into(),
-            streams: 1,
-            duration: 10,
-            bandwidth_mbps: 10.,
-            block_size: None,
-        }
-    }
-}
-impl Iperf {
-    pub fn validate(&self) -> Result<()> {
-        ensure!(
-            matches!(self.protocol.as_str(), "tcp" | "udp")
-                && (1..=16).contains(&self.streams)
-                && (1..=300).contains(&self.duration)
-                && (0.0..=1e6).contains(&self.bandwidth_mbps),
-            "Проверьте параметры iperf3"
-        );
-        if let Some(b) = self.block_size {
-            ensure!((1..=1048576).contains(&b), "Проверьте значения полей");
-            ensure!(
-                self.protocol != "udp" || (16..=65507).contains(&b),
-                "Размер пакета UDP должен быть от 16 до 65507 байт"
-            );
-        }
-        Ok(())
-    }
-    fn is_default(&self) -> bool {
-        self == &Self::default()
+        let endpoint =
+            |id: &Option<String>| id.as_deref().and_then(|i| nodes.get(i)).map(|n| [n.x, n.y]);
+        netmap_core::edge_points(
+            self.points.clone(),
+            endpoint(&self.from_id),
+            endpoint(&self.to_id),
+        )
     }
 }
 
@@ -531,16 +424,7 @@ impl Graph {
     }
 
     pub fn mapped_keys(&self) -> HashMap<String, String> {
-        self.nodes
-            .iter()
-            .flat_map(|n| &n.addresses)
-            .filter(|s| s.starts_with("::ffff:") && s.contains('.'))
-            .filter_map(|s| {
-                let ip = s.parse::<std::net::Ipv6Addr>().ok()?;
-                let key = address(s).ok()?;
-                (ip.to_string() == *s).then(|| (key, s.clone()))
-            })
-            .collect()
+        netmap_core::mapped_keys(self.nodes.iter().flat_map(|n| &n.addresses))
     }
 
     pub fn retain_keys(&mut self, saved: &HashMap<String, String>) {

@@ -83,6 +83,17 @@ pub(super) async fn request(
     data: Value,
     generation: Option<&str>,
 ) -> (u16, HeaderMap, Value) {
+    request_with_headers(app, method, url, data, generation, &[]).await
+}
+
+async fn request_with_headers(
+    app: &App,
+    method: &str,
+    url: &str,
+    data: Value,
+    generation: Option<&str>,
+    headers: &[(&str, &str)],
+) -> (u16, HeaderMap, Value) {
     let mut req = Request::builder()
         .method(method)
         .uri(url)
@@ -92,6 +103,9 @@ pub(super) async fn request(
         req = req
             .header("x-netmap-request", "1")
             .header("x-netmap-generation", g)
+    }
+    for &(key, value) in headers {
+        req = req.header(key, value);
     }
     let res = api::router(app.clone())
         .oneshot(req.body(Body::from(data.to_string())).unwrap())
@@ -104,6 +118,310 @@ pub(super) async fn request(
         parts.headers,
         serde_json::from_slice(&raw).unwrap_or_default(),
     )
+}
+
+fn managed_fixture() -> Result<App> {
+    let path = Path::new(":memory:");
+    let mut store = Store::open(path)?;
+    accounts::init_at(&mut store.db, 1200.)?;
+    let hash = "10$000102030405060708090a0b0c0d0e0feb3bf4596fb1cadf901952987b5cc5c542514894ce6803e616afb74ef9ac8da4";
+    store.db.execute(
+        "INSERT INTO users(username,password_hash,admin) VALUES('admin',?1,1),('member',?1,0)",
+        [hash],
+    )?;
+    let app = App::new(store, path, false, chrono_tz::UTC, None)?;
+    app.core.lock().unwrap().clock = || 1200.;
+    Ok(app)
+}
+
+struct Session<'a> {
+    app: &'a App,
+    cookie: String,
+}
+
+impl<'a> Session<'a> {
+    async fn login(app: &'a App, name: &str) -> Result<Self> {
+        // A direct client cannot opt into the private proxy's cookie scope.
+        let (status, headers, _) = request_with_headers(
+            app,
+            "POST",
+            "/api/login",
+            json!({"username":name,"password":"synthetic-user"}),
+            Some(&app.generation),
+            &[
+                ("x-forwarded-proto", "https"),
+                ("x-forwarded-prefix", "/other"),
+                ("x-forwarded-for", "192.0.2.77"),
+            ],
+        )
+        .await;
+        assert_eq!(status, 200);
+        let cookie = headers["set-cookie"].to_str()?;
+        assert!(cookie.starts_with("netmap_session="));
+        assert!(cookie.ends_with("; Path=/; Max-Age=43200; HttpOnly; SameSite=Lax"));
+        Ok(Self {
+            app,
+            cookie: cookie.split(';').next().unwrap().to_owned(),
+        })
+    }
+
+    async fn call(&self, method: &str, path: &str, data: Value, expected: u16) -> Value {
+        let (status, headers, response) = request_with_headers(
+            self.app,
+            method,
+            path,
+            data,
+            Some(&self.app.generation),
+            &[("cookie", &self.cookie)],
+        )
+        .await;
+        assert_eq!(status, expected, "{method} {path}: {response}");
+        if expected == 404 {
+            assert_eq!(headers["x-netmap-error"], "map-unavailable", "{path}");
+        }
+        response
+    }
+
+    async fn get(&self, path: &str) -> Value {
+        self.call("GET", path, Value::Null, 200).await
+    }
+}
+
+#[tokio::test]
+async fn shared_edits_protect_mail_and_revocation_blocks_cached_reads() -> Result<()> {
+    let app = managed_fixture()?;
+    for path in ["/api/state", "/api/export", "/api/watch"] {
+        assert_eq!(request(&app, "GET", path, Value::Null, None).await.0, 401);
+    }
+    let (status, _, health) = request(&app, "GET", "/api/health", Value::Null, None).await;
+    assert_eq!(status, 503);
+    let public = [
+        "alive",
+        "ready",
+        "status",
+        "last_completed",
+        "last_progress",
+    ];
+    assert_eq!(health.as_object().unwrap().len(), public.len());
+    assert!(public.iter().all(|key| health.get(key).is_some()));
+
+    let admin = Session::login(&app, "admin").await?;
+    let member = Session::login(&app, "member").await?;
+    let mut draft = graph();
+    draft["settings"] =
+        json!({"netwatch_recipient":"private@example.invalid","netwatch_minutes":15});
+    let saved = admin.call("PUT", "/api/map", draft, 200).await;
+    let access = "/api/admin/maps/1/access";
+    let grant = |level: Value| json!({"kind":"user","principal_id":2,"access":level});
+    admin.call("PUT", access, grant(json!("view")), 200).await;
+    let mut state = member.get("/api/state").await;
+    assert_eq!(state["graph"]["settings"]["netwatch_recipient"], "");
+    assert_eq!(
+        member.get("/api/export").await["settings"]["netwatch_recipient"],
+        ""
+    );
+    let operations = member.get("/api/operations").await;
+    assert!(operations["storage"].is_null() && operations["mail"].is_null());
+    for (method, path) in [
+        ("GET", "/api/map/versions"),
+        ("POST", "/api/diagnostics"),
+        ("POST", "/api/netwatch/test"),
+    ] {
+        member.call(method, path, json!({}), 403).await;
+    }
+    admin.call("PUT", access, grant(json!("edit")), 200).await;
+    let draft = &mut state["graph"];
+    draft["name"] = json!("Edited");
+    draft["nodes"][0]["netwatch"] = json!(false);
+    draft["settings"]["netwatch_recipient"] = json!("ignored@example.invalid");
+    draft["settings"]["netwatch_minutes"] = json!(42);
+    let edited = member
+        .call("PUT", "/api/map?import_revision=1", draft.take(), 200)
+        .await;
+    assert_eq!(edited["nodes"][0]["netwatch"], true);
+    assert_eq!(edited["settings"]["netwatch_recipient"], "");
+    assert_eq!(
+        member.get("/api/map/versions/1").await["settings"]["netwatch_recipient"],
+        ""
+    );
+    assert_eq!(
+        admin.get("/api/export").await["settings"],
+        saved["settings"]
+    );
+    let window =
+        json!({"site":"HQ","reason":"Fixture","since":1000,"until":1300,"suppress_mail":true});
+    member
+        .call("POST", "/api/maintenance", window.clone(), 403)
+        .await;
+    let id = admin.call("POST", "/api/maintenance", window, 201).await["id"].clone();
+    member
+        .call(
+            "DELETE",
+            &format!("/api/maintenance/{id}"),
+            Value::Null,
+            403,
+        )
+        .await;
+
+    let latest = member.get("/api/state").await;
+    let cached = format!(
+        "/api/state?map_id=1&generation={}&revision={}&state_version={}",
+        app.generation,
+        latest["revision"],
+        latest["state_version"].as_str().unwrap()
+    );
+    assert!(member.get(&cached).await.get("graph").is_none());
+    admin.call("PUT", access, grant(Value::Null), 200).await;
+    member.call("GET", &cached, Value::Null, 404).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn personal_reports_stay_private_and_over_quota_imports_roll_back() -> Result<()> {
+    let app = managed_fixture()?;
+    let admin = Session::login(&app, "admin").await?;
+    let owner = Session::login(&app, "member").await?;
+    let created = owner
+        .call("POST", "/api/maps", json!({"name":"Private"}), 201)
+        .await;
+    let id = created["id"].as_i64().unwrap();
+    let before = owner.get("/api/export").await;
+    let quota = owner.get("/api/maps").await["quota"].clone();
+    assert_eq!(before["name"], "Private");
+    for path in [
+        "state",
+        "statistics",
+        "history",
+        "history/sites",
+        "map/versions",
+        "export",
+        "maintenance",
+        "watch",
+    ] {
+        admin
+            .call("GET", &format!("/api/{path}?map_id={id}"), Value::Null, 404)
+            .await;
+    }
+    let limit = quota["target_limit"].as_u64().unwrap();
+    let mut proposed = graph();
+    proposed["nodes"][0]["address_channels"] = json!({});
+    proposed["nodes"][0]["addresses"] = json!(
+        (0..=limit)
+            .map(|i| format!("host{i}.invalid"))
+            .collect::<Vec<_>>()
+    );
+    let preview = owner
+        .call("POST", "/api/map/preview", proposed.clone(), 200)
+        .await;
+    assert_eq!(preview["quota"]["blocked"], true);
+    let refused = owner
+        .call("PUT", "/api/map?import_revision=0", proposed, 409)
+        .await;
+    assert_eq!(refused["detail"]["params"], json!([limit]));
+    assert_eq!(owner.get("/api/map/versions").await["versions"], json!([]));
+    assert_eq!(owner.get("/api/export").await, before);
+    assert_eq!(owner.get("/api/maps").await["quota"], quota);
+    let audit = admin
+        .get(&format!("/api/admin/audit?map_id={id}&action=import"))
+        .await;
+    assert_eq!(audit["entries"], json!([]));
+    let c = app.core.lock().unwrap();
+    for table in ["probe_bindings", "probe_memberships", "node_context"] {
+        assert!(
+            !c.store
+                .db
+                .prepare(&format!("SELECT 1 FROM {table} WHERE map_id=?"))?
+                .exists([id])?
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn personal_maps_require_explicit_local_access_and_suspend_checks_on_archive() -> Result<()> {
+    let app = managed_fixture()?;
+    let admin = Session::login(&app, "admin").await?;
+    let owner = Session::login(&app, "member").await?;
+    let created = owner
+        .call("POST", "/api/maps", json!({"name":"Private"}), 201)
+        .await;
+    let id = created["id"].as_i64().unwrap();
+    let policy = format!("/api/admin/maps/{id}/probe-policy");
+    let check = "/api/map/target-check";
+    let target = |ip: &str| json!({"target":ip});
+    let local = "::ffff:127.0.0.1";
+    assert_eq!(
+        owner.call("POST", check, target("192.0.2.1"), 200).await["status"],
+        "denied"
+    );
+    let update = admin
+        .call("PUT", &policy, json!({"revision":0,"networks":null}), 200)
+        .await;
+    for ip in [local, "::1", "169.254.1.1", "fe80::1", "ff02::1", "0.0.0.0"] {
+        assert_eq!(
+            owner.call("POST", check, target(ip), 200).await["status"],
+            "denied",
+            "{ip}"
+        );
+    }
+    assert_eq!(
+        owner.call("POST", check, target("192.0.2.1"), 200).await["status"],
+        "allowed"
+    );
+    let explicit = json!({"revision":update["revision"],"networks":["127.0.0.0/8"]});
+    admin.call("PUT", &policy, explicit, 200).await;
+    assert_eq!(
+        owner.call("POST", check, target(local), 200).await["status"],
+        "allowed"
+    );
+    let refused = owner.call("PUT", "/api/map", graph(), 422).await;
+    assert_eq!(refused["detail"]["params"], json!(["192.0.2.1"]));
+    owner
+        .call(
+            "PUT",
+            &format!("/api/maps/{id}/archive"),
+            json!({"archived":true}),
+            200,
+        )
+        .await;
+    owner
+        .call("POST", &format!("{check}?map_id={id}"), target(local), 409)
+        .await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn cross_site_access_and_deployment_during_upload_block_writes() -> Result<()> {
+    let mut app = fixture();
+    let dir = tempfile::tempdir()?;
+    let guard = dir.path().join("fixture.sqlite.deploying");
+    app.guard = Some(guard.clone());
+    for (method, path) in [("GET", "/api/history?download=true"), ("PUT", "/api/map")] {
+        let result = request_with_headers(
+            &app,
+            method,
+            path,
+            graph(),
+            Some(&app.generation),
+            &[("sec-fetch-site", "cross-site")],
+        )
+        .await;
+        assert_eq!(result.0, 403);
+    }
+    let req = Request::put("/api/map")
+        .header("host", "localhost")
+        .header("x-netmap-request", "1")
+        .header("content-type", "application/json")
+        .body(Body::from_stream(futures_util::stream::once(async move {
+            std::fs::write(guard, "")?;
+            Ok::<_, std::io::Error>(graph().to_string())
+        })))?;
+    let response = api::router(app.clone()).oneshot(req).await?;
+    assert_eq!(response.status(), 503);
+    let (status, _, graph) = request(&app, "GET", "/api/export", Value::Null, None).await;
+    assert_eq!(status, 200);
+    assert_eq!(graph["revision"], 0);
+    Ok(())
 }
 #[tokio::test]
 async fn declared_size_and_streamed_body_use_the_same_route_limit() {
@@ -633,5 +951,73 @@ async fn collector_round_end_to_end() -> Result<()> {
     .await
     .2;
     assert_eq!(history["items"][0]["status"], "up");
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "opens a TCP listener on loopback"]
+async fn manual_tcp_uses_the_saved_port_and_never_publishes_a_measurement() -> Result<()> {
+    let app = fixture();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    let map = json!({"nodes":[{"id":"local","name":"Local","x":0,"y":0,"tcp_ports":[port],"addresses":["127.0.0.1"]}]});
+    let saved = request(&app, "PUT", "/api/map", map, Some(&app.generation)).await;
+    assert_eq!(saved.0, 200);
+    let diagnostic = Request::post("/api/diagnostics")
+        .header("host", "localhost")
+        .header("x-netmap-request", "1")
+        .header("content-type", "application/json")
+        .body(Body::from(
+            r#"{"node_id":"local","command":"tcp","target":"127.0.0.1"}"#,
+        ))?;
+    let bytes = tokio::time::timeout(Duration::from_secs(5), async {
+        let response = api::router(app.clone()).oneshot(diagnostic).await.unwrap();
+        assert_eq!(response.status(), 200);
+        to_bytes(response.into_body(), 8192).await
+    })
+    .await??;
+    let events: Vec<Value> = serde_json::Deserializer::from_slice(&bytes)
+        .into_iter()
+        .collect::<Result<_, _>>()?;
+    assert_eq!(events.len(), 3);
+    assert_eq!(events[0]["type"], "start");
+    assert_eq!(
+        events[1],
+        json!({"type":"port","port":port,"status":"open"})
+    );
+    assert_eq!(events[2]["type"], "done");
+    assert_eq!(events[2]["open_ports"], 1);
+    let stats = request(&app, "GET", "/api/statistics", Value::Null, None).await;
+    assert_eq!(stats.2["items"][0]["summary"]["sent"], 0);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "writes to a second SQLite connection"]
+async fn external_writer_blocks_cached_reads_and_writes_even_at_the_same_revision() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("fixture.sqlite");
+    let app = App::new(Store::open(&path)?, &path, false, chrono_tz::UTC, None)?;
+    app.core.lock().unwrap().clock = || 1200.;
+    let external = rusqlite::Connection::open(path)?;
+    external.execute(
+        "UPDATE topology SET body=json_set(body,'$.name','External') WHERE id=1",
+        [],
+    )?;
+    for (method, path) in [("GET", "/api/state"), ("PUT", "/api/map")] {
+        assert_eq!(
+            request(&app, method, path, graph(), Some(&app.generation))
+                .await
+                .0,
+            503
+        );
+    }
+    let stored = Map {
+        db: &external,
+        id: 1,
+    }
+    .graph()?;
+    assert_eq!(stored.name, "External");
+    assert_eq!(stored.revision, 0);
     Ok(())
 }
