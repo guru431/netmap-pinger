@@ -7,18 +7,16 @@ const {readFile}=require('node:fs/promises');
 const path=require('node:path');
 const assert=require('node:assert/strict');
 
-async function liveCheck(chromium, native=false){
+async function liveCheck(chromium){
   const root=path.dirname(__dirname);
-  const localPython=path.join(root,'.venv',process.platform==='win32'?'Scripts/python.exe':'bin/python');
-  const python=process.env.VIRTUAL_ENV||!require('node:fs').existsSync(localPython)?'python':localPython;
   const rust=process.env.NETMAP_RUST_BIN||path.join(root,'target','debug',
     process.platform==='win32'?'netmap-pinger.exe':'netmap-pinger');
   const env=Object.fromEntries(Object.entries(process.env).filter(([name])=>!name.startsWith('NETMAP_')));
-  const child=spawn(native?rust:python,native?['fixture','login']:['-m','tests.browser_server'],
+  const child=spawn(rust,['fixture','login'],
     {cwd:root,env,stdio:['pipe','pipe','inherit'],windowsHide:true});
   const exit=once(child,'exit');
   const lines=createInterface({input:child.stdout});
-  const label=native?'Rust':'FastAPI';
+  const label='Rust';
   const started=performance.now();
   // Use the layout suite's overall budget, keeping the per-action limit below.
   const deadline=setTimeout(()=>{
@@ -106,6 +104,6 @@ async function liveCheck(chromium, native=false){
 module.exports={liveCheck};
 
 if(require.main===module){
-  liveCheck(require(process.argv[2]||'playwright').chromium,true)
+  liveCheck(require(process.argv[2]||'playwright').chromium)
     .catch(error=>{console.error(error);process.exitCode=1;});
 }

@@ -139,18 +139,24 @@ def test_native_database_round_trip_and_guards(binary, tmp_path):
 
 def test_native_editor_follows_python_json_and_idna_forms(binary, tmp_path):
     names = ["ſite.example", "ͅ.test", "пример。рф", "✈️.test", "STRAẞE.example", "xn--a.example",
+             "xn--strae-301b.example",
              "Μάϊος.test", "Ꭰ.test", "Ⴀ.test", "גיל.example", "Сеть_1.test", "💻.test"]
     rejected = ["foo。", "name..test", "xn--я.test", "אabc.test", "bad\ue000.example"]
+    # Rust pins the modern mapping. Older Python IDNA kept the capital sharp S
+    # as a Punycode label, which must also remain a valid stored key.
+    rust_addresses = {"STRAẞE.example": "strasse.example"}
+
     def row(value):
         try:
-            return {"target": address(value)}
+            return {"target": address(rust_addresses.get(value, value))}
         except ValueError as exc:
             return {"error": str(exc)}
     data = {"revision": "0.0", "settings": {"timeout": ".4", "concurrency": 3.0},
             "nodes": [{"id": "test", "x": "1_000", "y": "-3e1", "name": "Office", "addresses": names,
                        "enabled": "YES", "netwatch": 0, "allow_offline": "on"}],
             "edges": [{"id": "line", "points": [["-5", 2], [1, "7.0"]]}]}
-    graph = Graph.model_validate(data)
+    normalized_node = {**data["nodes"][0], "addresses": [rust_addresses.get(name, name) for name in names]}
+    graph = Graph.model_validate({**data, "nodes": [normalized_node]})
     graph.revision = 1
     with serve(binary, tmp_path / "forms.sqlite") as call:
         assert call("api/map/addresses", names + rejected)["rows"] == [row(n) for n in names + rejected]
@@ -159,8 +165,9 @@ def test_native_editor_follows_python_json_and_idna_forms(binary, tmp_path):
         assert call("api/map?import_revision=0.0", data, "PUT",
                     **{"Content-Type": "application/vnd.netmap+json"}) == graph.model_dump(mode="json")
         state = call("api/state?map_id=1.0")
+        assert "xn--strae-301b.example" not in state["idna"]
         for key in graph.nodes[0].addresses:
-            if "xn--" in key:
+            if "xn--" in key and key != "xn--strae-301b.example":
                 try:
                     displayed = key.encode("ascii").decode("idna")
                 except UnicodeError:

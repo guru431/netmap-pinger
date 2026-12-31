@@ -17,7 +17,7 @@
 
 <p align="center">
   <img alt="Self-hosted" src="https://img.shields.io/badge/self--hosted-your_server-c45100">
-  <img alt="Rust and FastAPI" src="https://img.shields.io/badge/backend-Rust%20%2F%20FastAPI-009688">
+  <img alt="Rust" src="https://img.shields.io/badge/backend-Rust-009688">
   <img alt="SQLite" src="https://img.shields.io/badge/storage-SQLite-356891">
   <img alt="ICMP · IPv4 / IPv6" src="https://img.shields.io/badge/ICMP-IPv4_%2F_IPv6-5265a2">
 </p>
@@ -57,7 +57,7 @@ Netmap Pinger runs on your server and keeps checking devices when every browser 
 - Import a prepared Friendly Pinger JSON bundle into a new database file. The file must not already exist. Preview changes before loading a Netmap JSON export, including which addresses will stop being checked.
 - Give users or groups view or edit access to shared maps. Personal maps are visible only to their owners. Each map has its own topology, history and statistics.
 - Concurrent edits are checked against the map revision. Preview and restore one of the last five topology snapshots saved before bulk replacements.
-- Export topology and settings as JSON. To transfer a map with its history and ICMP statistics use [`netmap-pinger map-backup`](docs/rust.ru.md#проверка-и-перенос-данных) or [`netmap.map_backup`](netmap/map_backup.py).
+- Export topology and settings as JSON. To transfer a map with its history and ICMP statistics use [`netmap-pinger map-backup`](docs/rust.ru.md#проверка-и-перенос-данных).
 
 ## Screenshots
 
@@ -79,70 +79,55 @@ Click any image to open it at full size. The [gallery](docs/screenshots/README.m
 
 ## Getting started
 
-The [Rust server](docs/rust.ru.md) embeds the web UI and runs without Python. Build with `cargo build --release --locked` and start `target/release/netmap-pinger --port 55474`. It defaults to a separate local SQLite file. For multiple maps and sign-in, run `target/release/netmap-pinger --create-admin` before starting the server. To check a Python database without upgrading the original, run `target/release/netmap-pinger rehearse --db var/netmap.sqlite`.
-
-For Linux installations the native `release` command checks a pinned Git commit, stages the executable, verifies a SQLite backup and rolls back a failed upgrade. See the [Rust deployment guide](docs/rust.ru.md#обновление-службы-на-rust) and the [systemd drop-in](netmap/deploy/rust.conf). Check `NETMAP_DB` before running either server. Both read this variable when you omit `--db`.
-
-To run the [live browser check](tests/live.browser.cjs) against Rust without Python, install Node.js Playwright and Chromium, then run `cargo build --locked --features fixtures` and `node tests/live.browser.cjs`. The test uses an in-memory map and a synthetic diagnostic reply. Use the default build for deployment.
-
-The following instructions cover the Python server and its separate release installer.
-
-| Component | Requirement |
-| --- | --- |
-| Server | Python 3.11 or later on Linux or Windows, with local disk space for SQLite. |
-| Monitoring and diagnostics | Linux uses `iputils-ping`, `traceroute` and `coreutils`. Windows uses the built-in `ping.exe` and `tracert.exe`. Hostnames are resolved with `getent` on Linux when available, otherwise with the system resolver. |
-| Optional throughput tests | Install `iperf3` on the monitoring server and run `iperf3 -s` on the target. For a custom port, use `iperf3 -s -p 5521` and set **iperf3 port** to `5521` in the node editor. |
-| Interface | A modern browser. No frontend build step is required. |
-
-Clone the [repository](https://github.com/guru431/netmap-pinger) and run the commands for your system from the repository root.
+Download the Linux executable from [Releases](https://github.com/guru431/netmap-pinger/releases), or build from source with stable Rust, Cargo and a C compiler. The executable includes the web UI.
 
 **Linux**
 
 ```sh
-python3 -m venv .venv
-.venv/bin/python -m pip install -r netmap/requirements.txt
-.venv/bin/python -m netmap.app --port 55474
+cargo build --release --locked
+./target/release/netmap-pinger --port 55474
 ```
 
 **Windows · PowerShell**
 
 ```powershell
-python -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r netmap/requirements.txt
-.\.venv\Scripts\python.exe -m netmap.app --port 55474
+cargo build --release --locked
+.\target\release\netmap-pinger.exe --port 55474
 ```
 
-1. Open [http://127.0.0.1:55474/](http://127.0.0.1:55474/) and choose **Настройки → Оформление → English**. If the port is busy, use `--port 0` and open the URL printed by Uvicorn.
+Linux uses `iputils-ping`, `traceroute` and `coreutils` for diagnostics. Windows uses the system utilities. Install `iperf3` on both ends for throughput tests.
+
+1. Open [http://127.0.0.1:55474/](http://127.0.0.1:55474/) and choose **Настройки → Оформление → English**. If the port is busy, use `--port 0` and open the URL printed by the server.
 2. On the empty map, choose **Add a node**. Name it `Local server`, enter `127.0.0.1` and save. This checks the machine running Netmap Pinger.
 3. Choose **Poll now** or wait for the next round. Open the node and choose **Statistics** to see the first measurements.
 
-The default port is 8766. The database defaults to `var/netmap.sqlite`. Override it with `NETMAP_DB` or `--db`. Run **one Uvicorn worker per database**. A lock prevents two collectors from writing to the same database. Install `requirements-tools.txt` for offline YAML enrichment.
+The default port is 8766 and the default database is `var/netmap-rust.sqlite`. Use `--db` or `NETMAP_DB` to choose another file. Run one collector per database. Before migrating an existing installation, run `netmap-pinger rehearse --db var/netmap.sqlite` to verify a copy.
 
 ### Shared access
 
-The local launch listens on loopback. For a shared installation, create the first administrator with `python -m netmap.accounts --db var/netmap.sqlite` in the active virtual environment. Point the service at the same database, set `NETMAP_ACCOUNTS=1` and list the allowed hostnames in `NETMAP_HOSTS`.
+The local launch listens on loopback. For a shared installation, create the first administrator with `netmap-pinger --db var/netmap-rust.sqlite --create-admin`. Point the service at the same database, set `NETMAP_ACCOUNTS=1` and list the allowed hostnames in `NETMAP_HOSTS`.
 
-New personal maps start with all probes blocked unless the administrator sets a default policy. Serve the app over HTTPS, keep the backend socket private and grant access to each shared map. The [Linux examples](netmap/deploy/) include systemd units and an Apache virtual host. In legacy single-map mode, require Apache Basic Auth for both the page and the API.
+New personal maps start with all probes blocked unless the administrator sets a default policy. Serve the app over HTTPS, keep the backend socket private and grant access to each shared map. The [Linux examples](netmap/deploy/) include systemd units and an Apache virtual host. Follow the [pinned release procedure](docs/rust.ru.md#обновление-службы-на-rust) to install and update the binary. In legacy single-map mode, require Apache Basic Auth for both the page and the API.
 
 ### Development
 
 On Windows, run `.\tools\windows-checks.ps1` in a fresh PowerShell session before installing dependencies. This keeps temporary files, browsers and package caches in the checkout's ignored `.tmp` directory. Use [the LLVM-MinGW option](docs/rust.ru.md#проверки) for that toolchain.
 
-With the virtual environment active, install the development dependencies and run the fast tests.
+Run `cargo test --locked` for the server. Python is used by the legacy compatibility tests and screenshot tools. To run the compatibility suite, install its dependencies in a virtual environment.
 
 ```sh
 python -m pip install -r requirements-dev.txt
 python -m pytest -q --durations=5
 ```
 
-Run `python -m pytest -q -m "not manual" --timeout=300` to include integration tests. Run the separate browser suite with `node tests/layout.browser.cjs` after installing Playwright for Node.js, Chromium, Firefox and WebKit.
+Run `python -m pytest -q -m "not manual" --timeout=300` to include integration tests. Build with `cargo build --locked --features fixtures` before running `node tests/layout.browser.cjs` with Playwright for Node.js, Chromium, Firefox and WebKit.
 
 ## Architecture
 
 ```mermaid
 flowchart LR
     UI["Browser"] -->|HTTPS| Proxy["Apache"]
-    Proxy -->|Unix socket| API["Rust (Axum) or FastAPI"]
+    Proxy -->|Unix socket| API["Rust (Axum)"]
     API --> Collector["ICMP collector"]
     API <--> DB[("Local SQLite")]
     Collector -->|ping| Nodes["Devices"]
@@ -151,7 +136,7 @@ flowchart LR
     Mail -->|STARTTLS| SMTP["SMTP server"]
 ```
 
-The [Rust](src/main.rs) and [FastAPI](netmap/app.py) servers share this Linux deployment model. Run one server per database. It serves the web UI, schedules measurements and delivers queued notifications when mail is configured. Topology, history and statistics share one local SQLite file. The [module guide](docs/architecture.md) covers both implementations.
+The [Rust server](src/main.rs) uses this deployment model on Linux. Run one server per database. It serves the web UI, schedules measurements and delivers queued notifications when mail is configured. Topology, history and statistics share one local SQLite file. The [module guide](docs/architecture.md) describes the server internals.
 
 ## Documentation
 

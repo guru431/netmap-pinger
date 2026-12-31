@@ -9,12 +9,11 @@ After=netmap-pinger.socket
 Type=simple
 User=netmap-pinger
 Group=netmap-pinger
-WorkingDirectory=/opt/netmap-pinger
-Environment=PYTHONDONTWRITEBYTECODE=1
+WorkingDirectory=/opt/netmap-pinger/current
 Environment=NETMAP_HOSTS=netmap.example.org,localhost
 Environment=NETMAP_ACCOUNTS=1
 EnvironmentFile=-/etc/netmap-pinger/netmap-pinger.env
-ExecStart=/opt/netmap-pinger/venv/bin/python -m netmap.app --db /var/lib/netmap-pinger/netmap.sqlite --fd 3
+ExecStart=/opt/netmap-pinger/current/netmap-pinger --db /var/lib/netmap-pinger/netmap.sqlite --fd 3
 Restart=on-failure
 RestartSec=5
 TimeoutStopSec=45
