@@ -139,12 +139,17 @@ def test_native_database_round_trip_and_guards(binary, tmp_path):
 
 def test_native_editor_follows_python_json_and_idna_forms(binary, tmp_path):
     names = ["ſite.example", "ͅ.test", "пример。рф", "✈️.test", "STRAẞE.example", "xn--a.example",
-             "xn--strae-301b.example",
+             "xn--strae-301b.example", "xn--58d.test", "xn--7md.test",
              "Μάϊος.test", "Ꭰ.test", "Ⴀ.test", "גיל.example", "Сеть_1.test", "💻.test"]
     rejected = ["foo。", "name..test", "xn--я.test", "אabc.test", "bad\ue000.example"]
-    # Rust pins the modern mapping. Older Python IDNA kept the capital sharp S
-    # as a Punycode label, which must also remain a valid stored key.
-    rust_addresses = {"STRAẞE.example": "strasse.example"}
+    # Rust pins the Unicode mapping independently of the Python interpreter.
+    # Older Python IDNA produced different keys for these Unicode spellings.
+    rust_addresses = {
+        "STRAẞE.example": "strasse.example",
+        "Ꭰ.test": "xn--kz9a.test",
+        "Ⴀ.test": "xn--rkj.test",
+    }
+    legacy_keys = {"xn--strae-301b.example", "xn--58d.test", "xn--7md.test"}
 
     def row(value):
         try:
@@ -165,15 +170,20 @@ def test_native_editor_follows_python_json_and_idna_forms(binary, tmp_path):
         assert call("api/map?import_revision=0.0", data, "PUT",
                     **{"Content-Type": "application/vnd.netmap+json"}) == graph.model_dump(mode="json")
         state = call("api/state?map_id=1.0")
-        assert "xn--strae-301b.example" not in state["idna"]
+        assert legacy_keys.isdisjoint(state["idna"])
         for key in graph.nodes[0].addresses:
-            if "xn--" in key and key != "xn--strae-301b.example":
+            if not key.startswith("xn--") or key in legacy_keys:
+                continue
+            if key in rust_addresses.values():
+                label, _, domain = key.partition(".")
+                displayed = label[4:].encode("ascii").decode("punycode") + "." + domain
+            else:
                 try:
                     displayed = key.encode("ascii").decode("idna")
                 except UnicodeError:
                     assert key not in state["idna"]
-                else:
-                    assert state["idna"][key] == displayed
+                    continue
+            assert state["idna"][key] == displayed
         assert "graph" not in call("api/state?revision=1.0&generation=" + state["generation"])
 
 
